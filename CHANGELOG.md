@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Changed
+
+- bs hands release builds to upstream zig of the same release instead of refusing them, so their binaries are zig's: `bs build-exe -OReleaseFast` and the like, `bs build --release`, `bs build -Doptimize=fast`, and a step that `build.zig` itself makes in a release mode, for every target zig has. bs prints `note: upstream zig compiles '<name>' (-OReleaseFast): <zig>`, and `bs build` lists the steps at the end. bs still compiles a Debug program's dependency in a release mode itself.
+
 ### Fixed
 
 - Copying a large local value through a pointer argument, as in `out.key = key`, no longer leaves a second copy on the stack, which a program that wipes `key` could not reach. crypto's ML-KEM key generation left its secret there.

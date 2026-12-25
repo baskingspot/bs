@@ -47,12 +47,10 @@ until then).
   inlining within a budget). Output stays debuggable: line tables, frame
   pointers, inlined frames; a request to omit frame pointers
   (`-fomit-frame-pointer`) is accepted and changes nothing in Debug.
-- bs compiles Debug only (owner, 2026-12-24) and refuses every release mode
-  (the root module's decides) with an error that names the `zig` command to
-  use: `bs build-exe -OReleaseFast`, `bs build --release` or a release
-  `-Doptimize`, and a step that build.zig itself makes in a release mode. bs
-  had its own LLVM step from 2026-12-23 to 2026-12-24.
-- Upstream zig of the same release compiles any Debug compilation with
+- bs compiles Debug only. Upstream zig of the same release compiles every
+  release mode (the root module's decides; owner, 2026-12-25; bs refused
+  them for a day, and had its own LLVM step from 2026-12-23 to 2026-12-24),
+  any Debug compilation with
   `-fllvm` (what `.use_llvm = true` becomes; owner, 2026-11-14), and
   `-ffuzz` for a target other than x86_64-linux, where bs places no coverage
   points. bs says so: a `note: upstream zig compiles …` on the command line,

@@ -9942,15 +9942,10 @@ change.
 - **`-ffuzz`** for a target other than x86_64-linux, where bs places no
   coverage points.
 
-A release mode of the root module is an error, also for a program of C only,
-and names the `zig` command to use (`Options.releaseMode`; owner,
-2026-12-24). A release-mode dependency of a Debug program stays with bs's
-backend. `bs build` refuses the arguments that ask for a release build, `--release`
-and `-Doptimize=` or `-Drelease` with a release mode, and names the
-`zig build` command to use (`BuildRunner.releaseRequest`; owner, 2026-12-24).
-A step that build.zig itself makes in a release mode fails when it compiles,
-with an error that says to run `zig build`. Steps that nothing asks for do
-not run, so they do not fail a build.
+Upstream zig compiles a release mode of the root module, also for a program
+of C only or a target that bs does not support (`Options.handOff`; owner,
+2026-12-25). A release-mode dependency of a Debug program stays with bs's
+backend.
 
 `cli.handToZig` execs zig of the release (`toolchain.findZig`,
 version-checked by `CSource.checkZig`, as for C) with the same arguments
@@ -9967,12 +9962,12 @@ with the flag in the file, in the directory `BS_HANDOFF_DIR` names, which `bs bu
 the global cache for its runner (`BuildRunner.startHandoffs`; the runner
 is now bs's child instead of its replacement) and
 reads when the runner ends: `note: upstream zig 0.17.1 compiled 3
-steps: a (-fllvm), b (-ffuzz), c (-fllvm)`. upstream's
+steps: a (-fllvm), b (-OReleaseFast), c (-ffuzz)`. upstream's
 `zig build` writes nothing there, so a step that runs a nested build
 (fastmem's two-packages) shows the note as its stderr, which does not
 fail it. With
-`BS_FALLBACK=off` bs compiles the step itself if it can, and otherwise
-fails and says why. test/build/check.sh sets it to have bs report the
+`BS_FALLBACK=off` bs compiles the step itself if it can, and otherwise,
+as in a release mode, fails and says why. test/build/check.sh sets it to have bs report the
 error of a step that would go to zig.
 No zig of the release is an `[unsupported]` error naming where bs looked. A `-l` or `-framework` that bs does not
 find is reported after the decision (`Options.link_error`), so a

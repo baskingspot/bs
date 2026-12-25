@@ -123,12 +123,9 @@ pub fn run(init_std: std.process.Init) !void {
     const opts = try options.parseOptions(arena, init.io, init.environ_map, .modes, command, args[2..]);
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
-    if (opts.releaseMode()) |flag| try refuse(init, &opts, if (opts.listen)
-        try arena.print("bs builds only Debug, and build.zig asks for a release build of this step ('{s}'); run it with upstream zig {s}: zig build", .{ flag, toolchain.version })
-    else
-        try arena.print("bs builds only Debug, and '{s}' asks for a release build; run it with upstream zig {s}: zig {s}", .{ flag, toolchain.version, try std.mem.join(arena, " ", args[1..]) }));
-    if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) {
-        if (opts.handOff()) |why| try handToZig(init, args[1..], &opts, why);
+    if (opts.handOff()) |why| {
+        if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
+        if (opts.optimize != .debug) try refuse(init, &opts, try arena.print("bs builds only Debug, and '{s}' asks for a release build", .{why}));
     }
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     if (opts.listen) return protocol.serve(init, args, opts);

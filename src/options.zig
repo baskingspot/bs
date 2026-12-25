@@ -35,8 +35,8 @@ pub const Command = enum {
     }
 };
 
-/// What compiles the Zig code: `modes` is bs for a Debug root module, and
-/// refuses a release mode; `own` is bs in every mode, for upstream's
+/// What compiles the Zig code: `modes` is bs for a Debug root module and
+/// upstream zig for a release mode; `own` is bs in every mode, for upstream's
 /// programs that bs compiles and runs itself.
 pub const Codegen = enum { modes, own };
 
@@ -268,21 +268,17 @@ pub const Options = struct {
     }
 
     /// Why upstream zig of the same release compiles this rather than bs,
-    /// as the flag that asks for it, or null: a Debug build with `-fllvm`
-    /// (owner, 2026-11-14: "any step with -fllvm or use_llvm goes to zig"),
-    /// or coverage points that bs does not place.
+    /// as the flag that asks for it, or null: a release mode (owner,
+    /// 2026-12-25), a Debug build with `-fllvm` (owner, 2026-11-14: "any
+    /// step with -fllvm or use_llvm goes to zig"), or coverage points that
+    /// bs does not place.
     pub fn handOff(opts: *const Options) ?[]const u8 {
         if (opts.codegen == .own) return null;
+        if (releaseFlag(opts.optimize)) |flag| return flag;
         if (opts.use_llvm == true) return "-fllvm";
         // Only bs's x86_64-linux code has coverage points; upstream fuzzes
         // on aarch64 in Debug, with LLVM.
         return if (opts.fuzz and opts.bs_target != .x86_64_linux) "-ffuzz" else null;
-    }
-
-    /// The root module's release mode, as its flag, which bs refuses (owner,
-    /// 2026-12-24), or null.
-    pub fn releaseMode(opts: *const Options) ?[]const u8 {
-        return if (opts.codegen == .modes) releaseFlag(opts.optimize) else null;
     }
 
     fn releaseFlag(o: std.lang.Optimize) ?[]const u8 {
@@ -1329,23 +1325,25 @@ fn nextArg(args: []const []const u8, i: *usize, flag: []const u8) []const u8 {
     return args[i.*];
 }
 
-test "bs refuses release modes, and upstream zig compiles what else bs does not" {
+test "upstream zig compiles the release modes and what else bs does not" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const env: std.process.Environ.Map = .init(a);
-    const Case = struct { args: []const []const u8, backend: std.lang.CompilerBackend = .stage2_x86_64, refused: ?[]const u8 = null, handed: ?[]const u8 = null, release: ?[]const u8 = null };
+    const Case = struct { args: []const []const u8, backend: std.lang.CompilerBackend = .stage2_x86_64, refused: ?[]const u8 = null, handed: ?[]const u8 = null };
     for ([_]Case{
         .{ .args = &.{"main.zig"} },
         .{ .args = &.{ "-fllvm", "main.zig" }, .backend = .stage2_llvm, .handed = "-fllvm" },
         .{ .args = &.{ "-fllvm", "-fno-llvm", "main.zig" } },
-        .{ .args = &.{ "-fllvm", "-Ofast", "main.zig" }, .backend = .stage2_llvm, .handed = "-fllvm", .release = "-OReleaseFast" },
-        .{ .args = &.{ "-OReleaseSmall", "main.zig" }, .release = "-OReleaseSmall" },
-        .{ .args = &.{ "-fno-llvm", "-Osafe", "main.zig" }, .release = "-OReleaseSafe" },
+        .{ .args = &.{ "-fllvm", "-Ofast", "main.zig" }, .backend = .stage2_llvm, .handed = "-OReleaseFast" },
+        .{ .args = &.{ "-OReleaseSmall", "main.zig" }, .handed = "-OReleaseSmall" },
+        .{ .args = &.{ "-fno-llvm", "-Osafe", "main.zig" }, .handed = "-OReleaseSafe" },
+        // What bs does not support is zig's to judge.
+        .{ .args = &.{ "-Ofast", "-target", "wasm32-freestanding", "-fno-entry", "main.zig" }, .refused = "bs does not support the target 'wasm32-freestanding'; it supports x86_64-linux, aarch64-linux, and aarch64-macos", .handed = "-OReleaseFast" },
         // The root module's mode decides.
         .{ .args = &.{ "--dep", "dep", "-Mroot=main.zig", "-Ofast", "-Mdep=dep.zig" } },
-        .{ .args = &.{ "--dep", "dep", "-Ofast", "-Mroot=main.zig", "-ODebug", "-Mdep=dep.zig" }, .release = "-OReleaseFast" },
-        .{ .args = &.{ "-Ofast", "-lc", "-target", "x86_64-linux-gnu", "main.c" }, .release = "-OReleaseFast" },
+        .{ .args = &.{ "--dep", "dep", "-Ofast", "-Mroot=main.zig", "-ODebug", "-Mdep=dep.zig" }, .handed = "-OReleaseFast" },
+        .{ .args = &.{ "-Ofast", "-lc", "-target", "x86_64-linux-gnu", "main.c" }, .handed = "-OReleaseFast" },
         .{ .args = &.{ "-ffuzz", "-target", "aarch64-linux", "main.zig" }, .backend = .stage2_llvm, .refused = "bs does not instrument code for fuzzing on aarch64-linux yet ('-ffuzz'); build this step with upstream zig", .handed = "-ffuzz" },
         .{ .args = &.{ "-ffuzz", "main.zig" } },
     }) |case| {
@@ -1353,13 +1351,10 @@ test "bs refuses release modes, and upstream zig compiles what else bs does not"
         const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, case.args });
         const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, args);
         try testing.expectEqualDeep(case.handed, opts.handOff());
-        try testing.expectEqualDeep(case.release, opts.releaseMode());
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
         // The build runner and translate-c, whose mode is a release mode, stay.
-        const own = try parseOptions(a, testing.io, &env, .own, .build_exe, args);
-        try testing.expectEqual(null, own.handOff());
-        try testing.expectEqual(null, own.releaseMode());
+        try testing.expectEqual(null, (try parseOptions(a, testing.io, &env, .own, .build_exe, args)).handOff());
     }
 }
 

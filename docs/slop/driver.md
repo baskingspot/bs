@@ -12,9 +12,9 @@ Two things changed for people who used `bs` before:
 - **Lint is off** (owner, 2026-12-23), so a `lint` section in `.bs.zon` changes nothing. The rules, their driver code and their tests are still there: `zig build -Dlint` builds a bs with them, and `zig build test-lint -Dlint` tests it.
 - **std is checked for edits like the project,** because people edit it too. That costs `bs build` about 10 ms with nothing changed and 20 ms after an edit, and `--watch` sees those edits.
 
-## bs refuses release modes
+## Upstream zig compiles release modes
 
-bs compiles Debug only (owner, 2026-12-24; architecture.md, "Hand-off to upstream zig"). `bs build-exe -OReleaseFast`, `bs build --release`, `bs build -Doptimize=fast` and a step that build.zig itself makes in a release mode are errors that name the `zig` command to use. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety.
+bs compiles Debug only (architecture.md, "Hand-off to upstream zig"). `bs build-exe -OReleaseFast`, `bs build --release`, `bs build -Doptimize=fast` and a step that build.zig itself makes in a release mode go to upstream zig (owner, 2026-12-25). From 2026-12-24 to 2026-12-25 they were errors, so that one compiler built all of a project, but then `bs build test` failed in projects whose tests include a release build. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety.
 
 For a day bs had an LLVM step of its own on x86_64 Linux: it wrote LLVM IR from the typed IR and ran LLVM 23.1.8's `opt` and `llc` (`src/llvm_ir/`, last in `b48c2798`). It built all 14 real programs with Zig's output, took 5 to 10% less CPU than Zig through the same LLVM, and its programs ran as fast as Zig's: 1.00 of the time in ReleaseFast and 0.97 in ReleaseSafe over 11 programs. That was too little for a second backend, with its own C calling convention, to be worth keeping while the goals are correctness, Debug compile speed and Debug run time.
 
