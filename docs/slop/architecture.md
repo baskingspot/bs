@@ -5884,9 +5884,16 @@ The other direction, bs's own relocatable output, is new:
   compiler_rt sees `is_test = true`; it reads it only in declarations bs
   does not analyze (exports, its panic handler) and in `@setRuntimeSafety`
   arguments, which bs ignores there.
-- In a program that defines its own `memcpy`, `memmove` or `memset` in
-  Zig (since 2026-11-14; `Emit.own_mem`), a runtime-length `@memcpy` or
-  `@memmove` (a slice destination, not volatile), and on aarch64 a byte
+- `@memmove` calls `memmove` (since 2026-12-25; `CodeGen.memCall`): the
+  program's, libc's or libSystem's, or compiler_rt's. It stays inline only
+  when volatile, after `@disableIntrinsics()` and in `-fno-builtin`
+  modules. The inline code is `rep movsb` on x86_64, which copies a byte at
+  a time when the memory overlaps, and on aarch64 a byte loop when it goes
+  backward. Moving 4 KB up by 8 bytes went from 1263 to 59 ns on x86_64 and
+  from 916 to 92 ns on an M-series Mac; 13 bytes from 70 to 5 ns on x86_64.
+- In a program that defines its own `memcpy` or `memset` in Zig (since
+  2026-11-14; `Emit.own_mem`), a runtime-length `@memcpy` (a slice
+  destination, not volatile), and on aarch64 a byte
   `@memset`, calls that function, as upstream's code does
   (`CodeGen.memCall`): a direct `bl` or `call` the link binds to the
   program's export (fastmem's `exportSymbols`). On x86_64 `@memset` stays
@@ -5921,15 +5928,14 @@ The other direction, bs's own relocatable output, is new:
     computed export name the guess misses and the cold build takes two,
     219 → 438 ms; an edit build 16 → 114 ms (eager instead of lazy). The
     ZIR scan only runs without a manifest.
-- Otherwise `@memcpy`, `@memset`, and `@memmove` are inlined by CodeGen,
+- Otherwise `@memcpy` and `@memset` are inlined by CodeGen,
   not calls. On x86_64 a copy of known size (a struct copy, or `@memcpy` into
   a `*[N]T`) is straight 16-byte moves up to 256 bytes, a loop of 64-byte
   blocks and an overlapping last block up to 1 KB, and `rep movsb` above,
   where its start (about 8 ns) stops mattering. A runtime-length
   `@memcpy` branches on the length: two overlapping moves up to 16 bytes,
   a loop of 16-byte moves and an overlapping last one up to 256, `rep
-  movsb` above. `@memset` is `rep stosb` and `@memmove` `rep movsb` with
-  a direction check for overlap. aarch64 copies of known size are a loop
+  movsb` above. `@memset` is `rep stosb` above 1 KB. aarch64 copies of known size are a loop
   of 32-byte `ldp`/`stp` blocks above 128 bytes, and runtime-length ones
   a loop of 8-byte words and a loop of bytes.
 - On x86_64-linux the link swaps in LLVM's code for these functions

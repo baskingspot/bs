@@ -6042,18 +6042,20 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
 /// Loads the pointer of `@memcpy`/`@memset` destination `dest` (a slice
 /// or `*[N]T`) into `ptr` and its length in elements into `len`, and
 /// returns the element size. May use rax.
-/// Whether `@memcpy` or `@memmove` `inst` calls `memcpy` or `memmove`, as
-/// upstream's self-hosted x86_64 backend does for a slice destination
-/// (`@memset` stays `rep stosb`, as there), when the program defines the
-/// function itself (`Emit.own_mem`): it is the one called. Else, and when
-/// volatile, in `@disableIntrinsics()` functions and in `-fno-builtin`
-/// modules (compiler_rt among them), the copy stays inline.
+/// Whether `@memcpy` or `@memmove` `inst` calls `memcpy` or `memmove`.
+/// `@memmove` does: `rep movsb` copies overlapping memory a byte at a
+/// time, 30 times slower at 4 KB. `@memcpy` does for a slice destination,
+/// as in upstream's self-hosted x86_64 backend, when the program defines
+/// the function itself (`Emit.own_mem`): it is the one called. Else, and
+/// when volatile, in `@disableIntrinsics()` functions and in
+/// `-fno-builtin` modules (compiler_rt among them), the copy stays inline.
 fn memCall(cg: *CodeGen, inst: Inst.Index) bool {
     const ip = cg.ip;
-    if (!cg.emit.own_mem.has(@tagName(cg.ir.instructions.items(.tag)[@backingInt(inst)]))) return false;
     const data = cg.ir.instructions.items(.data)[@backingInt(inst)];
     const dst = Type.ptrInfo(ip, cg.typeOf(data.bin_op.lhs));
-    if (dst.flags.size != .slice or dst.flags.is_volatile) return false;
+    if (cg.ir.instructions.items(.tag)[@backingInt(inst)] != .memmove and
+        (dst.flags.size != .slice or !cg.emit.own_mem.has("memcpy"))) return false;
+    if (dst.flags.is_volatile) return false;
     if (Type.ptrInfo(ip, cg.typeOf(data.bin_op.rhs)).flags.is_volatile) return false;
     if (cg.ir.disable_intrinsics) return false;
     const func = ip.keyPayload(.func, cg.ir.func);

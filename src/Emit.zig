@@ -116,9 +116,9 @@ entry: ?SymbolKey = null,
 /// no entry, its exports are symbols for other objects, and symbols it
 /// does not define are imported from them.
 obj: bool,
-/// Which of `memcpy`, `memmove` and `memset` the program defines in Zig
-/// (`ownMemDefined`): only those do `@memcpy`, `@memmove` and `@memset`
-/// call (`CodeGen.memCall`); the others stay inline. Fixed for the whole
+/// Which of `memcpy` and `memset` the program defines in Zig
+/// (`ownMemDefined`): only those do `@memcpy` and `@memset` call
+/// (`CodeGen.memCall`); the others stay inline. Fixed for the whole
 /// compilation, before analysis: `compilation.compileReplaying` predicts it
 /// (`predictOwnMem`, or the last build's manifest), and builds again
 /// with the real set when analysis finds another.
@@ -477,30 +477,28 @@ pub const ImportFlags = struct {
     }
 };
 
-/// `Emit.own_mem`: a set of the memory functions.
-pub const OwnMem = packed struct(u3) {
+/// `Emit.own_mem`: a set of `memcpy` and `memset`.
+pub const OwnMem = packed struct(u2) {
     memcpy: bool = false,
-    memmove: bool = false,
     memset: bool = false,
 
     pub fn has(m: OwnMem, name: []const u8) bool {
         const b = bit(name) orelse return false;
-        return @as(u3, @bitCast(m)) & b != 0;
+        return @as(u2, @bitCast(m)) & b != 0;
     }
 
     fn add(m: *OwnMem, name: []const u8) void {
-        if (bit(name)) |b| m.* = @bitCast(@as(u3, @bitCast(m.*)) | b);
+        if (bit(name)) |b| m.* = @bitCast(@as(u2, @bitCast(m.*)) | b);
     }
 
-    fn bit(name: []const u8) ?u3 {
+    fn bit(name: []const u8) ?u2 {
         if (std.mem.eql(u8, name, "memcpy")) return 1;
-        if (std.mem.eql(u8, name, "memmove")) return 2;
-        if (std.mem.eql(u8, name, "memset")) return 4;
+        if (std.mem.eql(u8, name, "memset")) return 2;
         return null;
     }
 };
 
-/// The memory functions the program exports from Zig, under any linkage:
+/// Which of `memcpy` and `memset` the program exports from Zig, under any linkage:
 /// what `own_mem` must be once analysis is done. Exports are effects that
 /// an edit build always analyzes again, so the list is complete then.
 pub fn ownMemDefined(zcu: *const Zcu) OwnMem {

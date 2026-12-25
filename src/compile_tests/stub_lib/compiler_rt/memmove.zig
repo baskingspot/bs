@@ -1,9 +1,14 @@
-//! compiler_rt's `memmove`, for a program that has its own: this one is the
-//! wrong one to call, and copies nothing.
+//! compiler_rt's `memmove`, which `@memmove` calls.
 comptime {
     @export(&memmoveFast, .{ .name = "memmove", .linkage = .weak });
 }
 
-fn memmoveFast(dest: ?[*]u8, _: ?[*]const u8, _: usize) callconv(.c) ?[*]u8 {
+fn memmoveFast(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+    @disableIntrinsics();
+    const down = @intFromPtr(dest) < @intFromPtr(src);
+    for (0..len) |n| {
+        const i = if (down) n else len - 1 - n;
+        dest.?[i] = src.?[i];
+    }
     return dest;
 }

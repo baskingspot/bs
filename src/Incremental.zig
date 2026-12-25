@@ -307,7 +307,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
 pub fn prevOwnMem(inc: *const Incremental) ?Emit.OwnMem {
     if (inc.donor != null) return null;
     const m = if (inc.prev) |*m| m else return null;
-    return @bitCast(@as(u3, @truncate(m.own_mem)));
+    return @bitCast(@as(u2, @truncate(m.own_mem)));
 }
 
 /// Sets the build's `Emit.own_mem`, before `useDonor` and `beginReplay`:
@@ -320,7 +320,7 @@ pub fn setOwnMem(inc: *Incremental, m: Emit.OwnMem) void {
         inc.donor = null;
     }
     inc.own_mem = m;
-    const bits: u3 = @bitCast(m);
+    const bits: u2 = @bitCast(m);
     if (bits == 0) {
         inc.store_seed = inc.base_store_seed;
         inc.donor_key = inc.base_donor_key;
@@ -1752,7 +1752,7 @@ pub const ReplayMode = enum {
 pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emit, mode: ReplayMode) !void {
     const m = if (inc.prev) |*m| m else return;
     if (mode == .off or inc.verify == .full) return;
-    if (m.own_mem != @as(u3, @bitCast(inc.own_mem))) {
+    if (m.own_mem != @as(u2, @bitCast(inc.own_mem))) {
         if (inc.timing) print("cache: not replaying: the last build called other memory functions of the program's\n", .{});
         return;
     }
@@ -1773,7 +1773,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // Nor does it follow a donor of another kind of output: its log would
     // keep that kind, and an object may leave symbols undefined that an
     // executable's link must report.
-    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and @as(u3, @bitCast(inc.own_mem)) == 0 and
+    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and @as(u2, @bitCast(inc.own_mem)) == 0 and
         (!has_inputs or (!inc.link_objects_pending and if (inc.donor == null) !try inc.linkInputsChanged(m) else try inc.donorSharesLinkInputs(m)));
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -4756,7 +4756,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     b.item_starts = enc.starts.items;
     b.entry = if (emit.entry) |e| @backingInt(e) else 0;
     b.output = inc.output;
-    b.own_mem = @as(u3, @bitCast(inc.own_mem));
+    b.own_mem = @as(u2, @bitCast(inc.own_mem));
     b.compilation = inc.key;
     for (emit.exports.items) |x| try b.addLinkSymbol(.@"export", @backingInt(x.key), x.name, @as(u32, @intFromBool(x.visibility == .hidden)) | @as(u32, @intFromBool(x.weak)) << 1 | @as(u32, @intFromBool(x.visibility == .protected)) << 2);
     if (inc.output != .obj) {

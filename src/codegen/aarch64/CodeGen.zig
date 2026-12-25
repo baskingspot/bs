@@ -3646,7 +3646,8 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
 }
 
 /// Whether `@memcpy`, `@memmove` or `@memset` `inst` calls `memcpy`,
-/// `memmove` or `memset`, as upstream's backends do for a length known
+/// `memmove` or `memset`. `@memmove` does: `copyBytes` goes backward a byte
+/// at a time. The others do as upstream's backends do for a length known
 /// only at run time (its self-hosted aarch64 backend for every length,
 /// LLVM for those it does not expand): a slice destination, of bytes for
 /// `memset`, not volatile, outside `@disableIntrinsics()` functions and
@@ -3655,11 +3656,12 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
 /// the one called. Else the copy stays inline.
 fn memCall(cg: *CodeGen, inst: Inst.Index) bool {
     const ip = cg.ip;
-    if (!cg.emit.own_mem.has(@tagName(cg.ir.instructions.items(.tag)[@backingInt(inst)]))) return false;
+    const tag = cg.ir.instructions.items(.tag)[@backingInt(inst)];
     const data = cg.ir.instructions.items(.data)[@backingInt(inst)];
     const dst = Type.ptrInfo(ip, cg.typeOf(data.bin_op.lhs));
-    if (dst.flags.size != .slice or dst.flags.is_volatile) return false;
-    switch (cg.ir.instructions.items(.tag)[@backingInt(inst)]) {
+    if (tag != .memmove and (dst.flags.size != .slice or !cg.emit.own_mem.has(@tagName(tag)))) return false;
+    if (dst.flags.is_volatile) return false;
+    switch (tag) {
         .memset => if (Type.abiSize(ip, dst.child) != 1) return false,
         else => if (Type.ptrInfo(ip, cg.typeOf(data.bin_op.rhs)).flags.is_volatile) return false,
     }

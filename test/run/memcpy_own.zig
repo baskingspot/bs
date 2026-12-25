@@ -4,7 +4,7 @@
 //! A program that exports its own `memcpy` and `memmove` gets calls of
 //! them from runtime-length `@memcpy` and `@memmove`, as upstream's code
 //! does; bs used to inline every copy, so fastmem's functions never ran
-//! for Zig's. `memmove`'s name is computed, so bs's guess before
+//! for Zig's. `memcpy`'s name is computed, so bs's guess before
 //! analysis misses it and the build runs again with it (`Emit.own_mem`).
 //! Not on aarch64-macos, where upstream's link refuses a second `memcpy`
 //! beside compiler_rt's.
@@ -13,14 +13,14 @@ const std = @import("std");
 var copies: usize = 0;
 var moves: usize = 0;
 
-export fn memcpy(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+fn copyBytes(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
     @disableIntrinsics();
     for (0..len) |i| dest.?[i] = src.?[i];
     copies += 1;
     return dest;
 }
 
-fn move(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+export fn memmove(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
     @disableIntrinsics();
     if (@intFromPtr(dest) < @intFromPtr(src)) {
         for (0..len) |i| dest.?[i] = src.?[i];
@@ -36,7 +36,7 @@ fn move(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
 }
 
 comptime {
-    @export(&move, .{ .name = "mem" ++ "move" });
+    @export(&copyBytes, .{ .name = "mem" ++ "cpy" });
 }
 
 noinline fn copy(dest: []u8, src: []const u8) void {
