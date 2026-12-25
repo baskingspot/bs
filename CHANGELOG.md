@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Copying a large local value through a pointer argument, as in `out.key = key`, no longer leaves a second copy on the stack, which a program that wipes `key` could not reach. crypto's ML-KEM key generation left its secret there.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added

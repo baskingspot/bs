@@ -1,12 +1,13 @@
 //! exit: 0
-//! stdout: "16932\n47532\n48232\n78132\n1632\n327828\n16932\n22730\n7620\n78134\n2496\n2983\n"
+//! stdout: "16932\n47532\n48232\n78132\n1632\n327828\n16932\n22730\n7620\n78134\n2496\n2983\n0\n"
 //! A large load whose only user is a store, or a call, is copied straight
 //! from its memory to the destination when nothing between them writes
 //! memory, also across a bounds check, if the destination is the source or
 //! does not overlap it. Each case writes the source or the destination
 //! where it could change the result if the copy moved past the write, or
 //! copies between overlapping memory, which upstream's ReleaseSafe build
-//! copies with `memmove`. Each case prints what that build prints.
+//! copies with `memmove`. Each case but the last prints what that build prints:
+//! it looks for a second copy left on the stack.
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 
@@ -111,6 +112,33 @@ noinline fn passChecked(i: usize) u64 {
     return sum(c) +% arr[(i + 1) % 8].a[2];
 }
 
+const secret = 0x5ec7_e700_dead_beef;
+
+/// Copies a local through pointer arguments, then wipes it. A second copy
+/// on the stack would keep what the program cannot wipe, as crypto's test
+/// of ML-KEM key generation found.
+noinline fn wipedCopies(field: *struct { x: u64, c: C }, elems: []C, i: usize) void {
+    var c: C = undefined;
+    for (&c.a) |*x| x.* = secret;
+    field.c = c;
+    elems[i] = c;
+    for (&c.a) |*x| @as(*volatile u64, x).* = 0;
+}
+
+/// Counts the secrets in the stack below the caller, which earlier calls
+/// used, and clears it.
+noinline fn residue() u64 {
+    @setRuntimeSafety(false);
+    var stack: [512]u64 = undefined;
+    var n: u64 = 0;
+    for (&stack) |*x| {
+        const p: *volatile u64 = x;
+        if (p.* == secret) n += 1;
+        p.* = 0;
+    }
+    return n;
+}
+
 fn main() callconv(.c) noreturn {
     for (&arr, 0..) |*c, i| fill(c, 100 * i);
     fill(&g, 7);
@@ -136,5 +164,9 @@ fn main() callconv(.c) noreturn {
     out(wordSum());
     overlapCopy(0, 3);
     out(wordSum());
+    _ = residue();
+    var holder: @typeInfo(@typeInfo(@TypeOf(wipedCopies)).@"fn".param_types[0].?).pointer.child = undefined;
+    wipedCopies(&holder, &arr, 3);
+    out(residue());
     rt.exit(0);
 }

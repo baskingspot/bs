@@ -465,7 +465,7 @@ pub fn planDeferred(cg: anytype, pred: []u32) Error!void {
                     // Not the initializer of a `*const` alloc that is its
                     // memory (`initializers`), which needs a slot.
                     if (bin.rhs.toIndex()) |l| if (tags[@backingInt(l)] == .load and !cg.copy_private.contains(@backingInt(l)) and
-                        sameOrDisjoint(ir, cg.ip, datas[@backingInt(l)].ty_op.operand, bin.lhs))
+                        sameOrDisjoint(cg, datas[@backingInt(l)].ty_op.operand, bin.lhs))
                         deferLoad(cg, bin.rhs, values[0..k], prev, f.live.items(.def)[@backingInt(u)]);
                     try storeInPlace(cg, u, values[0..k]);
                 },
@@ -718,10 +718,12 @@ pub fn planRetCalls(cg: anytype) Error!void {
 }
 
 /// Whether pointers `a` and `b` to values of one type point to the same
-/// memory or to memory that does not overlap: elements of one array, or
-/// memory in different locals or global variables.
-fn sameOrDisjoint(ir: *const Ir, ip: *const InternPool, a: Ref, b: Ref) bool {
+/// memory or to memory that does not overlap: elements of one array,
+/// memory in different locals or global variables, or a local and what a
+/// pointer argument points to, which was there before the local.
+fn sameOrDisjoint(cg: anytype, a: Ref, b: Ref) bool {
     if (a == b) return true;
+    const ir = cg.ir;
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
     if (a.toIndex()) |ai| if (b.toIndex()) |bi| {
@@ -730,17 +732,23 @@ fn sameOrDisjoint(ir: *const Ir, ip: *const InternPool, a: Ref, b: Ref) bool {
             ir.extraData(Ir.Bin, datas[@backingInt(ai)].ty_pl.payload).data.lhs == ir.extraData(Ir.Bin, datas[@backingInt(bi)].ty_pl.payload).data.lhs)
             return true;
     };
-    const ra = ptrRoot(ir, ip, a);
-    const rb = ptrRoot(ir, ip, b);
+    const ra = ptrRoot(cg, a);
+    const rb = ptrRoot(cg, b);
     if (ra == .none or rb == .none) return false;
+    if (ra == .arg or rb == .arg) return ra == .alloc or rb == .alloc;
     return !std.meta.eql(ra, rb);
 }
 
 /// The object pointer `ref` points into, if `sameOrDisjoint` can tell:
-/// a local (an `alloc`) or a global variable or constant.
-const PtrRoot = union(enum) { none, alloc: u32, nav: InternPool.NavIndex, uav: Index };
+/// a local (an `alloc`), a global variable or constant, or any object that
+/// is not a local of this function (`arg`).
+const PtrRoot = union(enum) { none, arg, alloc: u32, nav: InternPool.NavIndex, uav: Index };
 
-fn ptrRoot(ir: *const Ir, ip: *const InternPool, ref: Ref) PtrRoot {
+fn ptrRoot(cg: anytype, ref: Ref) PtrRoot {
+    const ir = cg.ir;
+    const ip = cg.ip;
+    const tags = ir.instructions.items(.tag);
+    const fwd = cg.ssa.live.items(.fwd);
     var cur = ref;
     for (0..8) |_| {
         if (cur.toInterned()) |v0| {
@@ -766,12 +774,15 @@ fn ptrRoot(ir: *const Ir, ip: *const InternPool, ref: Ref) PtrRoot {
             }
             return .none;
         }
-        const i = cur.toIndex() orelse return .none;
+        var i = cur.toIndex() orelse return .none;
+        // A load of a parameter reads the argument itself.
+        if (tags[@backingInt(i)] == .load and fwd[@backingInt(i)] != Ssa.no_tie) i = @fromBackingInt(fwd[@backingInt(i)]);
         const data = ir.instructions.items(.data)[@backingInt(i)];
-        switch (ir.instructions.items(.tag)[@backingInt(i)]) {
+        switch (tags[@backingInt(i)]) {
             .alloc => return .{ .alloc = @backingInt(i) },
+            .arg => return .arg,
             .struct_field_ptr => cur = ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
-            .ptr_elem_ptr, .ptr_add => cur = ir.extraData(Ir.Bin, data.ty_pl.payload).data.lhs,
+            .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => cur = ir.extraData(Ir.Bin, data.ty_pl.payload).data.lhs,
             else => return .none,
         }
     }
