@@ -5,6 +5,8 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
 ### Changed
 
 - In an object (`build-obj`) or a static library, `@memcpy` of a slice calls `memcpy`, and `@memset` of bytes calls `memset` on aarch64, as zig's do, so the linked program's own versions run. Executables still copy inline.
@@ -237,7 +239,8 @@ The first release.
 - Copying a struct that the optimizer splits into a global variable no longer crashes bs (upstream's `lib/c.zig` `drand48` does).
 - `callconv` takes a `std.builtin.CallingConvention` value computed at comptime, such as `callconv(cc orelse .c)`.
 
-[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/baskingspot/bs/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/baskingspot/bs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/baskingspot/bs/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/baskingspot/bs/compare/v0.1.2...v0.1.3
