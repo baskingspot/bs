@@ -1100,9 +1100,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         for (options.local_symbols, local_atoms) |ls, atom| {
             writeStruct(buf[sym_off..], nlist(@intCast(str_off), macho.N_SECT, sect_index[places[atom].section], 0, l.atomAddr(atom) + ls.offset));
             sym_off += @sizeOf(macho.nlist_64);
-            buf[strtab_off + str_off] = '_';
-            @memcpy(buf[strtab_off + str_off + 1 ..][0..ls.name.len], ls.name);
-            buf[strtab_off + str_off + 1 + ls.name.len] = 0;
+            putName(buf[strtab_off + str_off ..], ls.name);
             str_off += 1 + ls.name.len + 1;
         }
         if (dylib == null) {
@@ -1117,9 +1115,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
             const atom = e.atom;
             writeStruct(buf[sym_off..], nlist(@intCast(str_off), macho.N_SECT | macho.N_EXT, sect_index[places[atom].section], if (x.weak) macho.N_WEAK_DEF else 0, l.atomAddr(atom) + x.offset));
             sym_off += @sizeOf(macho.nlist_64);
-            buf[strtab_off + str_off] = '_';
-            @memcpy(buf[strtab_off + str_off + 1 ..][0..x.name.len], x.name);
-            buf[strtab_off + str_off + 1 + x.name.len] = 0;
+            putName(buf[strtab_off + str_off ..], x.name);
             str_off += 1 + x.name.len + 1;
         }
         for (bind_imports, 0..) |imp, i| {
@@ -1127,9 +1123,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
             // Two-level namespace: the library's ordinal, libSystem's 1.
             writeStruct(buf[sym_off..], nlist(@intCast(str_off), macho.N_UNDF | macho.N_EXT, 0, (@as(u16, imp.lib) + 1) << 8, 0));
             sym_off += @sizeOf(macho.nlist_64);
-            buf[strtab_off + str_off] = '_';
-            @memcpy(buf[strtab_off + str_off + 1 ..][0..imp.name.len], imp.name);
-            buf[strtab_off + str_off + 1 + imp.name.len] = 0;
+            putName(buf[strtab_off + str_off ..], imp.name);
             str_off += 1 + imp.name.len + 1;
             // Indirect symbols: the stubs' entries, then the GOT's.
             if (i == n_imports) break;
@@ -2085,9 +2079,7 @@ fn LinkOf(comptime Input: type) type {
                 if (a.name.len > 0) {
                     // Darwin's names have a leading underscore, which
                     // DW_AT_linkage_name and the atom's name leave out.
-                    l.buf[l.strtab_off + str_off] = '_';
-                    @memcpy(l.buf[l.strtab_off + str_off + 1 ..][0..a.name.len], a.name);
-                    l.buf[l.strtab_off + str_off + 1 + a.name.len] = 0;
+                    putName(l.buf[l.strtab_off + str_off ..], a.name);
                     writeStruct(l.buf[sym_off..], nlist(str_off, macho.N_SECT, l.sect_index[place.section], 0, place_addr));
                     sym_off += @sizeOf(macho.nlist_64);
                     str_off += @intCast(1 + a.name.len + 1);
@@ -2502,6 +2494,24 @@ fn bindPointer(ordinal: u24, addend: u8) u64 {
     return (1 << 63) | (@as(u64, addend) << 24) | ordinal;
 }
 
+/// Starts the name of a symbol without Darwin's leading underscore, which
+/// is written after it as it is. Other names get the underscore.
+pub const raw_mark = 1;
+
+/// The two parts of the symbol table's spelling of `name`.
+pub fn symbolName(name: []const u8) [2][]const u8 {
+    return if (name.len > 0 and name[0] == raw_mark) .{ "", name[1..] } else .{ "_", name };
+}
+
+/// Writes `name` as `symbolName` spells it to the `name.len + 2` bytes of
+/// a string table that every name takes, padded with zeros.
+fn putName(out: []u8, name: []const u8) void {
+    const prefix, const rest = symbolName(name);
+    @memcpy(out[0..prefix.len], prefix);
+    @memcpy(out[prefix.len..][0..rest.len], rest);
+    @memset(out[prefix.len + rest.len .. name.len + 2], 0);
+}
+
 fn nlist(strx: u32, n_type: u8, sect: u8, desc: u16, value: u64) macho.nlist_64 {
     return .{ .n_strx = strx, .n_type = @bitCast(n_type), .n_sect = sect, .n_desc = @bitCast(desc), .n_value = value };
 }
@@ -2596,7 +2606,7 @@ fn buildExportsTrie(gpa: Allocator, entries: []const TrieEntry) Allocator.Error!
         }
     };
     const names = try arena.alloc([]const u8, entries.len);
-    for (names, entries) |*n, e| n.* = try std.mem.concat(arena, u8, &.{ "_", e.name });
+    for (names, entries) |*n, e| n.* = try std.mem.concat(arena, u8, &symbolName(e.name));
     if (entries.len > 0) {
         const b: Builder = .{ .nodes = &nodes, .edges = &edges, .arena = arena, .names = names, .entries = entries };
         _ = try b.node(0, entries.len, 0);
@@ -2761,8 +2771,7 @@ const ChainedFixupsLayout = struct {
         var name_off: u32 = 1;
         for (imports, 0..) |imp, i| {
             put32(out, cf.imports_off + 4 * i, (@as(u32, imp.lib) + 1) | (name_off << 9));
-            out[cf.symbols_off + name_off] = '_';
-            @memcpy(out[cf.symbols_off + name_off + 1 ..][0..imp.name.len], imp.name);
+            putName(out[cf.symbols_off + name_off ..], imp.name);
             name_off += @intCast(1 + imp.name.len + 1);
         }
     }

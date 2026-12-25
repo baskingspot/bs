@@ -21,6 +21,7 @@ const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
 const MachO = @import("MachO.zig");
+const raw_mark = MachO.raw_mark;
 
 const MachOInput = @This();
 
@@ -118,7 +119,9 @@ pub const Object = struct {
         return std.mem.sliceTo(o.strtab[sym.n_strx..], 0);
     }
 
-    /// An external symbol's name, without Darwin's leading underscore.
+    /// An external symbol's name, without Darwin's leading underscore. One
+    /// that has none, which only assembly makes, is another name than the
+    /// one that C spells the same: `load` starts it with `raw_mark`.
     pub fn linkName(o: *const Object, sym: Sym) []const u8 {
         const n = o.symName(sym);
         return if (n.len > 0 and n[0] == '_') n[1..] else n;
@@ -307,8 +310,44 @@ pub fn addArchive(in: *MachOInput, path: []const u8, bytes: []const u8) Error!vo
     try in.archives.append(in.arena, .{ .path = path, .reader = try .init(in.arena, bytes) });
 }
 
-fn load(in: *MachOInput, o: Object) Error!void {
+/// Rewrites the names of `o`'s symbols that have no leading underscore,
+/// except the assembler's labels, to start with `raw_mark`.
+fn markRawNames(arena: Allocator, o: *Object) Allocator.Error!void {
+    const isRaw = struct {
+        fn f(obj: *const Object, sym: Sym) bool {
+            if (sym.isStab()) return false;
+            const n = obj.symName(sym);
+            return n.len > 0 and n[0] != '_' and (sym.isExternal() or n[0] != 'l' and n[0] != 'L');
+        }
+    }.f;
+    for (o.syms) |sym| {
+        if (isRaw(o, sym)) break;
+    } else return;
+    const syms = try arena.alloc(Sym, o.syms.len);
+    var strtab: std.ArrayList(u8) = .empty;
+    try strtab.appendSlice(arena, o.strtab);
+    // The last name may run to the end of the table.
+    try strtab.append(arena, 0);
+    for (syms, o.syms) |*out, sym| {
+        out.* = sym;
+        if (!isRaw(o, sym)) continue;
+        out.n_strx = @intCast(strtab.items.len);
+        try strtab.print(arena, "{c}{s}\x00", .{ raw_mark, o.symName(sym) });
+    }
+    o.syms = syms;
+    o.strtab = strtab.items;
+}
+
+/// A name for an error, which tells `foo` from C's `foo`, `_foo` to the
+/// linker.
+fn shownName(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    return if (name.len > 0 and name[0] == raw_mark) arena.print("{s} (without a leading underscore)", .{name[1..]}) else name;
+}
+
+fn load(in: *MachOInput, parsed: Object) Error!void {
     const index: u32 = @intCast(in.objects.items.len);
+    var o = parsed;
+    try markRawNames(in.arena, &o);
     try in.objects.append(in.arena, o);
     const obj = &in.objects.items[index];
     for (obj.syms, 0..) |sym, s| {
@@ -335,7 +374,7 @@ fn load(in: *MachOInput, o: Object) Error!void {
         if (gop.found_existing) {
             const prev = gop.value_ptr.*;
             if (!prev.weak and !weak) {
-                try in.errors.append(in.arena, try in.arena.print("duplicate symbol: {s}, defined in {s} and {s}", .{ name, in.objects.items[prev.object].path, obj.path }));
+                try in.errors.append(in.arena, try in.arena.print("duplicate symbol: {s}, defined in {s} and {s}", .{ try shownName(in.arena, name), in.objects.items[prev.object].path, obj.path }));
             } else if (prev.weak and !weak) gop.value_ptr.* = .{ .object = index, .sym = @intCast(s), .weak = false };
             continue;
         }
@@ -378,7 +417,7 @@ pub fn pull(in: *MachOInput, wanted: []const []const u8, ctx: anytype) !usize {
     while (changed) {
         changed = false;
         for (in.archives.items) |*ar| for (ar.reader.symbols) |sym| {
-            const name = if (sym.name.len > 0 and sym.name[0] == '_') sym.name[1..] else sym.name;
+            const name = if (sym.name.len > 0 and sym.name[0] == '_') sym.name[1..] else try in.arena.print("{c}{s}", .{ raw_mark, sym.name });
             if (!in.undefs.contains(name) or in.defs.contains(name) or in.commons.contains(name)) continue;
             if (try ctx.zigExport(name) != null) continue;
             if ((try ar.pulled.getOrPut(in.arena, sym.member)).found_existing) continue;
@@ -611,7 +650,7 @@ pub fn convert(in: *MachOInput, ctx: anytype) !Converted {
     var c: Converter(@TypeOf(ctx)) = .{ .in = in, .ctx = ctx, .atoms = &atoms, .weak_used = &weak_used };
     var defs = in.defs.iterator();
     while (defs.next()) |d| if (!d.value_ptr.weak) if (try ctx.zigExport(d.key_ptr.*) != null) {
-        try in.errors.append(arena, try arena.print("duplicate symbol: {s}, defined by the Zig code and in {s}", .{ d.key_ptr.*, in.objects.items[d.value_ptr.object].path }));
+        try in.errors.append(arena, try arena.print("duplicate symbol: {s}, defined by the Zig code and in {s}", .{ try shownName(arena, d.key_ptr.*), in.objects.items[d.value_ptr.object].path }));
     };
     for (in.objects.items) |*o| {
         c.o = o;
@@ -704,7 +743,7 @@ fn Converter(comptime Ctx: type) type {
             const max_listed = 8;
             for (c.undefs.keys(), c.undefs.values()) |name, objects| {
                 var msg: std.ArrayList(u8) = .empty;
-                try msg.print(c.in.arena, "undefined symbol: {s} (referenced by ", .{name});
+                try msg.print(c.in.arena, "undefined symbol: {s} (referenced by ", .{try shownName(c.in.arena, name)});
                 for (objects.items[0..@min(objects.items.len, max_listed)], 0..) |path, i| {
                     if (i != 0) try msg.appendSlice(c.in.arena, ", ");
                     try msg.appendSlice(c.in.arena, path);
@@ -1228,6 +1267,33 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     }
     try testing.expectEqual(4, got_loads);
     try testing.expectEqual(1, calls);
+}
+
+// Assembly may define `foo` beside C's `foo`, which is `_foo` here, as
+// crypto's does for its callers on Linux and Darwin.
+test "a name without the leading underscore is another symbol" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var in: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    const main = @embedFile("macho_input_main.o");
+    try in.addObject("main.o", main);
+    // The same object, its global definitions' names without underscores.
+    const raw = try arena.dupe(u8, main);
+    const o = try parseObject(arena, "", raw);
+    const syms = @constCast(o.syms);
+    for (syms) |*sym| if (!sym.isStab() and sym.isExternal() and sym.kind() != macho.N_UNDF) {
+        sym.n_strx += 1;
+    };
+    try in.addObject("raw.o", raw);
+    try testing.expectEqual(0, in.errors.items.len);
+    try testing.expectEqual(0, in.defs.get("read_second").?.object);
+    try testing.expectEqual(1, in.defs.get("\x01read_second").?.object);
+    // A second definition of either is still a duplicate.
+    try in.addObject("again.o", raw);
+    try testing.expectStringStartsWith(in.errors.items[0], "duplicate symbol: ");
+    try testing.expect(std.mem.find(u8, in.errors.items[0], " (without a leading underscore), defined in raw.o and again.o") != null);
 }
 
 test "Objective-C sections keep their names, and the image infos merge into one" {

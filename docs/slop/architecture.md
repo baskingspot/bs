@@ -5502,6 +5502,9 @@ at `MachO.link`'s entry and `Options`.
   symbol table (`zig ar` and upstream's static libraries write it).
 - Names: Darwin's leading underscore is stripped on reading, since
   atom and import names are platform-neutral and the writer adds it.
+  A name without one, which only assembly makes, starts with
+  `MachO.raw_mark` instead, so `foo` and C's `foo` (`_foo`) stay two
+  symbols; `MachO.symbolName` spells both.
 
 **Sections to atoms.** One atom per section, keyed as ELF's, except
 where noted. bs does not dead-strip, so MH_SUBSECTIONS_VIA_SYMBOLS
