@@ -19,8 +19,8 @@ pub const version = "0.17.1";
 
 pub const Found = struct { found: ?[]const u8, looked: []const u8 };
 
-/// Upstream zig: `BS_ZIG`, else `zig` on PATH, else where `.agents/setup`
-/// installs it.
+/// Upstream zig: `BS_ZIG`, else the first `zig` on PATH that is not bs
+/// under that name, else where `.agents/setup` installs it.
 pub fn findZig(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
     if (environ.get("BS_ZIG")) |p| return .{ .found = p, .looked = p };
     return onPath(arena, io, environ) orelse installed(arena, io, environ);
@@ -31,9 +31,27 @@ fn onPath(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) ?Fo
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |dir| {
         const p = Io.Dir.path.join(arena, &.{ dir, "zig" }) catch continue;
-        if (Io.Dir.cwd().access(io, p, .{ .execute = true })) |_| return .{ .found = p, .looked = p } else |_| {}
+        Io.Dir.cwd().access(io, p, .{ .execute = true }) catch continue;
+        if (!isBs(arena, io, p)) return .{ .found = p, .looked = p };
     }
     return null;
+}
+
+/// Whether `zig` runs bs, which people put on PATH as `zig` too: a link to
+/// a `bs`, a copy of this one, or a script that runs one. bs as its own
+/// upstream zig cannot compile C, and a script would start bs without end.
+fn isBs(arena: Allocator, io: Io, zig: []const u8) bool {
+    const cwd = Io.Dir.cwd();
+    const real = cwd.realPathFileAlloc(io, zig, arena) catch return false;
+    if (std.mem.eql(u8, Io.Dir.path.basename(real), "bs")) return true;
+    if (std.process.executablePathAlloc(io, arena)) |self| {
+        if (std.mem.eql(u8, real, cwd.realPathFileAlloc(io, self, arena) catch self)) return true;
+    } else |_| {}
+    var start: [2]u8 = undefined;
+    if (!std.mem.eql(u8, cwd.readFile(io, real, &start) catch return false, "#!")) return false;
+    // Upstream zig has no `--version`. bs answers it before it looks for zig.
+    const res = std.process.run(arena, io, .{ .argv = &.{ zig, "--version" } }) catch return false;
+    return std.mem.startsWith(u8, res.stdout, "bs ");
 }
 
 fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
@@ -127,4 +145,30 @@ fn defaultLibDir(arena: Allocator, io: Io, environ: *const std.process.Environ.M
         try arena.print("{s}, and {s}; {s}", .{ need, why, fix })
     else
         try arena.print("{s}, and found no zig in BS_ZIG, on PATH, or at {s}; {s}", .{ need, zig.looked, fix }) };
+}
+
+test "bs on PATH as zig is not upstream zig" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const self = try std.process.executablePathAlloc(io, arena);
+    for ([_][]const u8{ "bs", "link", "self", "upstream" }) |d| try tmp.dir.createDirPath(io, d);
+    for ([_][]const u8{ "bs/bs", "upstream/zig" }) |f| {
+        const file = try tmp.dir.createFile(io, f, .{ .permissions = .executable_file });
+        file.close(io);
+    }
+    try tmp.dir.symLink(io, "../bs/bs", "link/zig", .{});
+    try tmp.dir.symLink(io, self, "self/zig", .{});
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("PATH", try arena.print("{0s}/link:{0s}/self:{0s}/upstream", .{root}));
+    try testing.expectEqualStrings(try arena.print("{s}/upstream/zig", .{root}), findZig(arena, io, &environ).found.?);
+    // One the user names is used as it is.
+    const named = try arena.print("{s}/link/zig", .{root});
+    try environ.put("BS_ZIG", named);
+    try testing.expectEqualStrings(named, findZig(arena, io, &environ).found.?);
 }

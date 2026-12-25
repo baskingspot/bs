@@ -9205,7 +9205,9 @@ so static links compile as before.
   as `b.graph.zig_exe`, which is bs under `bs build`) exec upstream
   `zig` with the same arguments: they are Clang and LLVM tools, which bs
   never runs itself. `objcopy` stays `[unsupported]` until needed.
-- **Finding upstream zig**: `BS_ZIG`, else `zig` on PATH, else
+- **Finding upstream zig**: `BS_ZIG`, else the first `zig` on PATH that
+  is not bs (a link to a `bs`, a copy of the running one, or a script
+  whose `--version` says so), else
   `~/.cache/bs/zig-<host>-0.17.1/zig` (`toolchain.findZig`), accepted
   only if it reports 0.17.1 (`zig version`, when something must
   compile). Without

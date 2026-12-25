@@ -9,6 +9,7 @@ Changes a user of bs notices, newest first, in the
 
 - Copying a large local value through a pointer argument, as in `out.key = key`, no longer leaves a second copy on the stack, which a program that wipes `key` could not reach. crypto's ML-KEM key generation left its secret there.
 - On aarch64-macos, `foo` in assembly and C's `foo`, whose symbol is `_foo`, are two symbols. bs took them for one and stopped at `duplicate symbol`, so crypto did not link, and an undefined `foo` was linked to `_foo`.
+- With bs on `PATH` under the name `zig`, bs finds the upstream zig that comes after it. It took itself for upstream zig: C sources failed with `unknown command: clang`, and a `zig` script that ran bs started it without end.
 
 ## [0.2.1] - 2026-12-25
 

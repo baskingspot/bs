@@ -47,7 +47,7 @@ zig build -Doptimize=fast
 
 The compiler is `zig-out/bin/bs`. A debug build of bs is about ten times slower, so time only a fast one.
 
-C and C++ sources and `-lc` go through upstream's `zig cc`. bs looks for upstream `zig` in `BS_ZIG`, then on `PATH`. bs compiles the std library of that zig, which must be 0.17.1; a bs built from source falls back to the lib directory of the zig that built it.
+C and C++ sources and `-lc` go through upstream's `zig cc`. bs looks for upstream `zig` in `BS_ZIG`, then on `PATH`, where it passes over a `zig` that is bs itself. bs compiles the std library of that zig, which must be 0.17.1; a bs built from source falls back to the lib directory of the zig that built it.
 
 ## Use it
 
