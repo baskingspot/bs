@@ -5,6 +5,8 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
 ### Added
 
 - On aarch64, the 12 LLVM NEON intrinsics that baskingspot's utf and encoding declare as extern functions (`llvm.aarch64.neon.` and `tbl1`, `tbl2`, `tbl4` and `tbx4` of `v16i8`; `addp`, `umaxp`, `uaddlv` and `vsli`). Libraries call them where `builtin.zig_backend` is `.stage2_llvm`, which it is there, and bs stopped at `undefined symbol`.
@@ -223,7 +225,8 @@ The first release.
 - Copying a struct that the optimizer splits into a global variable no longer crashes bs (upstream's `lib/c.zig` `drand48` does).
 - `callconv` takes a `std.builtin.CallingConvention` value computed at comptime, such as `callconv(cc orelse .c)`.
 
-[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/baskingspot/bs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/baskingspot/bs/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/baskingspot/bs/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/baskingspot/bs/compare/v0.1.1...v0.1.2
