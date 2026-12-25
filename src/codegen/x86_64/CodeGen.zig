@@ -7345,8 +7345,8 @@ fn asmXmmFits(cg: *CodeGen, ty: Index) Error!void {
 /// for a type without runtime bits, and a vector's elements without the
 /// padding to its 16-byte size. Fails for a type no register holds.
 fn asmRegSize(cg: *CodeGen, ty: Index) Error!u64 {
-    const size = if (cg.ip.keyAs(.vector_type, ty)) |v| blk: {
-        const bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len * Type.abiSize(cg.ip, v.child);
+    const size = if (cg.ip.keyTag(ty) == .vector_type) blk: {
+        const bytes = Type.laneBytes(cg.ip, ty);
         break :blk if (bytes == 0) 0 else std.math.ceilPowerOfTwoAssert(u64, bytes);
     } else Type.abiSize(cg.ip, ty);
     return switch (size) {

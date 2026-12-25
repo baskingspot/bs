@@ -13,6 +13,7 @@
 // std.simd index searches. Each line folds one group's results; floats
 // avoid zeros and NaNs, whose min and quotient bits differ by target.
 const std = @import("std");
+const builtin = @import("builtin");
 
 var seed: u64 = 0x9e3779b97f4a7c15;
 
@@ -192,7 +193,24 @@ noinline fn renamed(from: @Vector(4, u32)) bool {
     return std.mem.eql(bool, &eq, &@as([4]bool, @splat(true)));
 }
 
+/// Whether a copy, a sum and a splat stored through a pointer to `n`
+/// lanes in an array leave the byte after them alone.
+noinline fn storesLanesOnly(comptime n: usize, buf: *[n + 1]u8, from: *align(1) const @Vector(n, u8)) bool {
+    const to: *align(1) @Vector(n, u8) = @ptrCast(buf[0..n]);
+    to.* = from.*;
+    if (buf[n] != 0xee or buf[n - 1] != 7) return false;
+    to.* = from.* +% from.*;
+    if (buf[n] != 0xee or buf[n - 1] != 14) return false;
+    to.* = @splat(from[0]);
+    return buf[n] == 0xee and buf[n - 1] == 7;
+}
+
 pub fn main() void {
+    // Of these, x86_64 pads the one of 3 bytes, and Zig writes its padding.
+    inline for (.{ 48, 3 }) |n| if (n == 48 or builtin.cpu.arch == .aarch64) {
+        var buf: [n + 1]u8 = @splat(0xee);
+        if (!storesLanesOnly(n, &buf, &@splat(7))) @panic("a vector's padding was written");
+    };
     if (!renamed(.{ 1, 2, 3, 0xffffffff })) @panic("a renamed vector lost its lanes");
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
         inline for (.{ 2, 3, 4, 16, 33 }) |n| {

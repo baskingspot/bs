@@ -418,10 +418,8 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             break :blk a.lenIncludingSentinel() *| abiSize(ip, a.child);
         },
         .vector => blk: {
-            // Upstream's stage2_x86_64 layout: bools are bits, other
-            // elements are laid out like an array.
             const v = ip.keyPayload(.vector_type, ty);
-            var bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len *| abiSize(ip, v.child);
+            var bytes = laneBytes(ip, ty);
             // As LLVM on aarch64, a vector rounds up to a power of two
             // bytes, except one of soft floats (`softFloat`).
             if (ip.target.arch() == .aarch64 and bytes != 0 and !softFloat(ip, v.child))
@@ -682,6 +680,14 @@ pub fn fieldOffset(ip: *const InternPool, ty: Index, i: usize) u64 {
 pub fn log2IntBits(bits: u16) u16 {
     if (bits <= 1) return 0;
     return std.math.log2_int_ceil(u16, bits);
+}
+
+/// The bytes the elements of vector type `ty` take, to which `abiSize`
+/// adds padding. Upstream's stage2_x86_64 layout: bools are bits, other
+/// elements are laid out like an array.
+pub fn laneBytes(ip: *const InternPool, ty: Index) u64 {
+    const v = ip.keyPayload(.vector_type, ty);
+    return if (v.child == .bool_type) (v.len + 7) / 8 else v.len *| abiSize(ip, v.child);
 }
 
 /// Whether `@bitSizeOf` accepts `ty`: upstream's `hasBitRepresentation`,

@@ -1466,7 +1466,14 @@ pub fn placed(cg: *CodeGen, inst: Inst.Index) bool {
 }
 
 pub fn loadsInPlace(cg: *CodeGen, ty: Index) bool {
-    return !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.inVec(ty) and !cg.extendsWide(ty);
+    return !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.inVec(ty) and !cg.extendsWide(ty) and !cg.paddedVector(ty);
+}
+
+/// Whether `ty` is a vector larger than its elements. A load or store
+/// through a pointer leaves the padding alone, as LLVM's do: the pointer
+/// may be to an array of the elements, with something else after it.
+pub fn paddedVector(cg: *CodeGen, ty: Index) bool {
+    return cg.ip.keyTag(ty) == .vector_type and Type.laneBytes(cg.ip, ty) != Type.abiSize(cg.ip, ty);
 }
 
 pub fn keptPointer(cg: *CodeGen, p: u32) ?u32 {
@@ -3015,6 +3022,11 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 if (cg.pairOf(inst.toRef())) |d| return cg.loadRegs(d, data.ty_op.operand);
                 return cg.storeRegsMem((try cg.resultMem(inst, ty)) orelse return, p);
             }
+            if (cg.paddedVector(ty)) {
+                const dst = try cg.resultMem(inst, ty) orelse return;
+                try cg.load(.x11, data.ty_op.operand);
+                return cg.copyMem(dst, .at(.x11, 0), Type.laneBytes(ip, ty));
+            }
             if (cg.pairOf(inst.toRef())) |d| return cg.loadRegsMem(d, try cg.ptrMem(data.ty_op.operand));
             if (cg.homes[@backingInt(inst)] == .vreg and cg.inVec(ty))
                 return vector.loadMem(cg, cg.homes[@backingInt(inst)].vreg, try cg.ptrMem(data.ty_op.operand), @intCast(Type.abiSize(ip, ty)));
@@ -3038,13 +3050,15 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             if (data.bin_op.lhs.toIndex()) |a| if (data.bin_op.rhs.toIndex()) |v| if (cg.homes[@backingInt(a)] == .frame_addr and cg.homes[@backingInt(v)] == .slot and
                 std.meta.eql(cg.homes[@backingInt(a)].frame_addr, cg.homes[@backingInt(v)].slot)) return;
             const val = vector.stored(cg, data.bin_op.rhs);
-            const size = Type.abiSize(ip, cg.typeOf(val));
+            const padded = cg.paddedVector(cg.typeOf(val));
+            const size = if (padded) Type.laneBytes(ip, cg.typeOf(val)) else Type.abiSize(ip, cg.typeOf(val));
             if (size == 0) return;
             if (cg.promoted(data.bin_op.lhs)) |v| return cg.load(v, val);
             if (cg.promotedPair(data.bin_op.lhs)) |p| return cg.loadRegs(p, val);
             if (cg.promotedV(data.bin_op.lhs)) |v| return if (cg.inVec(cg.typeOf(val))) vector.loadVec(cg, v, val) else cg.loadFp(v, try cg.valOf(val));
             const m = try cg.ptrMem(data.bin_op.lhs);
-            if (val.toInterned()) |v| if (ip.keyTag(v) == .undef and !cg.passInRegs(cg.typeOf(val))) return cg.fillMem(m, size, 0xaa);
+            if (val.toInterned()) |v| if (ip.keyTag(v) == .undef and (padded or !cg.passInRegs(cg.typeOf(val)))) return cg.fillMem(m, size, 0xaa);
+            if (padded) return cg.copyMem(m, try cg.memOf(val), size);
             try cg.copyTo(m, val);
         },
 

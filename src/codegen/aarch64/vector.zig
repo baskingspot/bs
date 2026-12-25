@@ -315,6 +315,7 @@ fn loadedBitcast(cg: *CodeGen, inst: Inst.Index) ?Inst.Index {
     // so that it has no memory.
     const ptr = cg.ir.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
     if (ptr.toIndex()) |p| if (tags[@backingInt(p)] == .alloc) return null;
+    if (cg.paddedVector(cg.ir.typeOfIndex(inst, cg.ip))) return null;
     for (insts[1..]) |x| {
         if (isDbg(tags[@backingInt(x)])) continue;
         // A bitcast a store absorbs is not emitted to load either.

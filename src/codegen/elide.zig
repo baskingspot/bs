@@ -536,6 +536,8 @@ fn buildsInPlace(cg: anytype, v: Inst.Index, before: []const Inst.Index) bool {
     if (lastOf(cg.ir, before) != v) return false;
     const ty = cg.ir.typeOfIndex(v, cg.ip);
     if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.inFloat(ty) or cg.inVec(ty)) return false;
+    // A store must not write a vector's padding.
+    if (cg.ip.keyTag(ty) == .vector_type and Type.laneBytes(cg.ip, ty) != Type.abiSize(cg.ip, ty)) return false;
     // An initializer that is its `*const` alloc's memory (`initializers`).
     if (cg.copy_private.count() != 0 and cg.copy_private.contains(vi)) return false;
     return !cg.placed(v);
