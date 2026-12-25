@@ -77,10 +77,10 @@ ln -sfn "$cache/zig-$ZIG_VERSION-src" "$repo_root/upstream"
 # The bs that builds bs in the edit loop (justfile): a release, never the one
 # under test. nix/bs.nix pins the same one for the dev shell; keep the two in
 # step.
-BS_VERSION=0.2.1
+BS_VERSION=0.2.2
 case "$ZIG_HOST" in
-  x86_64-linux) BS_ASSET=linux-x64 BS_SHA=66a9e35d25532e68dcf5342b95c9e931340c7d1546b805abe731406ac88033ac ;;
-  aarch64-macos) BS_ASSET=macos-arm64 BS_SHA=e905a6f6167904064f64760989e76ad58ade2318bec4659115e94618f799d933 ;;
+  x86_64-linux) BS_ASSET=linux-x64 BS_SHA=c9fa20ca1bc0d3ac8be5e834b1f4b867fd612fcf78e438d4ec1a38afae9d7a18 ;;
+  aarch64-macos) BS_ASSET=macos-arm64 BS_SHA=54277845dd972e0593bb746dc4a921731999440469c058df9f6999fe75a7352c ;;
 esac
 fetch "https://github.com/baskingspot/bs/releases/download/v$BS_VERSION/bs-v$BS_VERSION-$BS_ASSET.tar.gz" \
   "$BS_SHA" "$cache/bs-$BS_VERSION"
