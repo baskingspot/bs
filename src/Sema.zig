@@ -21969,6 +21969,10 @@ fn analyzeCall(
         const callee_ptr = if (extern_func == .none) callee else blk: {
             const ptr_ty = try sema.ptrType(.{ .child = ip.typeOf(extern_func), .flags = .{ .is_const = true } });
             const name = ip.keyPayload(.extern_func, extern_func).name;
+            // One of LLVM's is instructions, not a symbol to load the
+            // address of (`vector.intrinsic`).
+            if (ip.target.arch() == .aarch64 and std.mem.startsWith(u8, ip.stringSlice(name), "llvm."))
+                break :blk @as(Ref, .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = extern_func, .orig_ty = ptr_ty } } } })));
             break :blk try sema.addInst(block, .{ .tag = .extern_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(name) } } });
         };
         try sema.requireRuntime(block, src);

@@ -524,6 +524,81 @@ fn tbl(extend: bool, regs: u32, d: VReg, n: VReg, m: VReg) u32 {
     return 0x4e000000 | vn(m) << 16 | (regs - 1) << 13 | @as(u32, @intFromBool(extend)) << 12 | vn(n) << 5 | vn(d);
 }
 
+/// An LLVM intrinsic that a program declares as an extern function and
+/// calls: std and libraries do where `builtin.zig_backend` is
+/// `.stage2_llvm`. `word` is its instruction with the operands in the
+/// registers a C call passes them in and the result in v0. `vectors`
+/// vectors of `len` integers of `bits` bits are passed; `shift` says that a
+/// comptime-known shift follows them, and `sum` that the result is a u32.
+pub const Intrinsic = struct { name: []const u8, word: u32, vectors: u8, len: u8, bits: u8, shift: bool, sum: bool };
+
+const intrinsics = blk: {
+    const prefix = "llvm.aarch64.neon.";
+    const list = [_]Intrinsic{
+        .{ .name = prefix ++ "tbl1.v16i8", .word = tbl(false, 1, .v0, .v0, .v1), .vectors = 2, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "tbl2.v16i8", .word = tbl(false, 2, .v0, .v0, .v2), .vectors = 3, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "tbl4.v16i8", .word = tbl(false, 4, .v0, .v0, .v4), .vectors = 5, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "tbx4.v16i8", .word = tbl(true, 4, .v0, .v1, .v5), .vectors = 6, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "addp.v16i8", .word = same(0, 0, 0b10111, .v0, .v0, .v1), .vectors = 2, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "addp.v8i16", .word = same(0, 1, 0b10111, .v0, .v0, .v1), .vectors = 2, .len = 8, .bits = 16, .shift = false, .sum = false },
+        .{ .name = prefix ++ "umaxp.v16i8", .word = same(1, 0, 0b10100, .v0, .v0, .v1), .vectors = 2, .len = 16, .bits = 8, .shift = false, .sum = false },
+        .{ .name = prefix ++ "uaddlv.i32.v8i8", .word = 0x2e303800, .vectors = 1, .len = 8, .bits = 8, .shift = false, .sum = true },
+        .{ .name = prefix ++ "uaddlv.i32.v16i8", .word = 0x6e303800, .vectors = 1, .len = 16, .bits = 8, .shift = false, .sum = true },
+        // sli, with a shift of 0.
+        .{ .name = prefix ++ "vsli.v16i8", .word = 0x6f085420, .vectors = 2, .len = 16, .bits = 8, .shift = true, .sum = false },
+        .{ .name = prefix ++ "vsli.v8i16", .word = 0x6f105420, .vectors = 2, .len = 8, .bits = 16, .shift = true, .sum = false },
+        .{ .name = prefix ++ "vsli.v4i32", .word = 0x6f205420, .vectors = 2, .len = 4, .bits = 32, .shift = true, .sum = false },
+    };
+    var kvs: [list.len]struct { []const u8, Intrinsic } = undefined;
+    for (list, &kvs) |it, *kv| kv.* = .{ it.name, it };
+    break :blk std.StaticStringMap(Intrinsic).initComptime(kvs);
+};
+
+/// The intrinsic that callee `ref` is, if bs has it. Sema calls one by a
+/// constant pointer, and other extern functions through their slot.
+pub fn intrinsic(cg: *CodeGen, ref: Ref) ?Intrinsic {
+    const ip = cg.ip;
+    const v = ref.toInterned() orelse return null;
+    if (ip.keyTag(v) != .ptr) return null;
+    const p = ip.keyPayload(.ptr, v);
+    if (p.base != .uav or p.byte_offset != 0 or ip.keyTag(p.base.uav.val) != .extern_func) return null;
+    return intrinsics.get(ip.stringSlice(ip.keyPayload(.extern_func, p.base.uav.val).name));
+}
+
+/// Fails unless the program declares `it` with LLVM's types.
+pub fn checkIntrinsic(cg: *CodeGen, it: Intrinsic, fn_ty: InternPool.FuncType) Error!void {
+    const ip = cg.ip;
+    const S = struct {
+        fn is(pool: *const InternPool, i: Intrinsic, ty: Index) bool {
+            const v = pool.keyAs(.vector_type, ty) orelse return false;
+            return v.len == i.len and isInt(pool, v.child, i.bits);
+        }
+        fn isInt(pool: *const InternPool, ty: Index, bits: u16) bool {
+            return Type.class(pool, ty) == .int and Type.intInfo(pool, ty).bits == bits;
+        }
+    };
+    const params = fn_ty.param_types;
+    var ok = fn_ty.cc == .c and !fn_ty.is_var_args and params.len == @as(usize, it.vectors) + @intFromBool(it.shift);
+    if (ok) {
+        for (params[0..it.vectors]) |ty| ok = ok and S.is(ip, it, ty);
+        if (it.shift) ok = ok and S.isInt(ip, params[it.vectors], 32);
+        ok = ok and if (it.sum) S.isInt(ip, fn_ty.return_type, 32) else S.is(ip, it, fn_ty.return_type);
+    }
+    if (!ok) return cg.fail("LLVM intrinsic '{s}' is declared with another type than LLVM's", .{it.name});
+}
+
+/// The instruction for `it`, called with `args`, whose vectors are in place.
+pub fn genIntrinsic(cg: *CodeGen, it: Intrinsic, args: []const Ref) Error!void {
+    var word = it.word;
+    if (it.shift) {
+        const by = if (args[it.vectors].toInterned()) |v| cg.ip.intValue(u64, v) else null;
+        if (by == null or by.? >= it.bits) return cg.fail("the shift of LLVM intrinsic '{s}' must be comptime-known and less than {d}", .{ it.name, it.bits });
+        word |= @as(u32, @intCast(by.?)) << 16;
+    }
+    try emit(cg, word);
+    if (it.sum) try emit(cg, 0x1e260000); // fmov w0, s0
+}
+
 /// `uzp1 vd.T, vn.T, vm.T`: the even lanes of `n` then of `m`.
 fn uzp1(size: u2, d: VReg, n: VReg, m: VReg) u32 {
     return 0x4e001800 | @as(u32, size) << 22 | vn(m) << 16 | vn(n) << 5 | vn(d);

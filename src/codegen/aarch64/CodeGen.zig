@@ -591,7 +591,7 @@ fn subSp(e: *Encoder, size: u32) !void {
     if (size & 0xfff != 0) try e.addSub(.sub, .x, .sp, .sp, .{ .imm = size & 0xfff });
 }
 
-fn fail(cg: *CodeGen, comptime fmt: []const u8, args: anytype) Error {
+pub fn fail(cg: *CodeGen, comptime fmt: []const u8, args: anytype) Error {
     if (cg.global_asm) |src| {
         try cg.emit.addError(src.file, src.span, fmt, args);
         return error.CodegenFail;
@@ -1167,7 +1167,7 @@ fn callFree(cg: *CodeGen, inst: Inst.Index) bool {
         .assembly => !asmCalls(cg.ip.stringSlice(ir.extraData(Ir.Asm, data.ty_pl.payload).data.source)),
         // `returnError` writes only x0-x11, x16, x17 and lr
         // (`checkWrites`), and no vector register.
-        .call => data.pl_op.operand.toInterned() == cg.emit.zcu.returnError(),
+        .call => data.pl_op.operand.toInterned() == cg.emit.zcu.returnError() or vector.intrinsic(cg, data.pl_op.operand) != null,
         // Integers in a register, and f32 and f64, have instructions.
         .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .shl, .shr, .div_trunc, .div_floor, .div_ceil => cg.nativeScalar(cg.typeOf(data.bin_op.lhs)),
         // A float remainder calls fmod.
@@ -4746,6 +4746,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const tail = extra.data.flags.always_tail;
     const args = ir.refSlice(extra.end, extra.data.args_len);
     const callee_ref = data.pl_op.operand;
+    const intrinsic = vector.intrinsic(cg, callee_ref);
     const callee_val: ?Index = if (callee_ref.toInterned()) |v| switch (ip.indexToKey(v)) {
         .func => v,
         .ptr => |p| if (p.base == .nav and p.byte_offset == 0 and ip.keyTag(ip.getNav(p.base.nav).val) == .func) ip.getNav(p.base.nav).val else null,
@@ -4782,14 +4783,19 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const vals = try cg.gpa.alloc(Val, args.len);
     defer cg.gpa.free(vals);
     for (args, vals) |arg, *v| v.* = try cg.valOf(arg);
-    var callee: Val = if (callee_val == null) try cg.valOf(callee_ref) else undefined;
+    var callee: Val = if (callee_val == null and intrinsic == null) try cg.valOf(callee_ref) else undefined;
     if (tail) {
         // The stack arguments are written over the caller's own, which may
         // hold any of the values the call still needs.
         for (vals) |*v| v.* = try cg.movedOffArgs(v.*);
         if (callee_val == null) callee = try cg.movedOffArgs(callee);
     }
-    if (is_c) {
+    if (intrinsic) |it| {
+        // The instruction takes its operands where a C call puts them.
+        if (tail) return cg.fail("tail call of LLVM intrinsic '{s}'", .{it.name});
+        try vector.checkIntrinsic(cg, it, callee_ty);
+        try cg.cCallArgs(callee_ty.cc, vals[0..it.vectors], null, false);
+    } else if (is_c) {
         if (cg.cClass(ret_ty) == .unsupported) return cg.fail("C call returning '{f}'", .{cg.fmtType(ret_ty)});
         if (tail and callee_ty.is_var_args) return cg.fail("tail call to a variadic function", .{});
         if (callee_ty.cc == .aarch64_preserve_none and cg.fn_ty.cc != .aarch64_preserve_none) {
@@ -4831,13 +4837,15 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             if (ret_ty != .noreturn_type) try cg.saveTrace();
         } else if (!cg.trace_x15 and cg.emit.zcu.fe.any_error_tracing) try cg.loadTrace(.x15);
     }
-    if (callee_val == null) try cg.loadGprVal(.x16, callee);
+    if (callee_val == null and intrinsic == null) try cg.loadGprVal(.x16, callee);
     if (tail) {
         try cg.popFrame();
         if (callee_val) |f| try cg.e.b(.{ .sym = try cg.emit.funcKey(f) }) else try cg.e.br(.x16);
         return;
     }
-    if (callee_val) |f| {
+    if (intrinsic) |it| {
+        try vector.genIntrinsic(cg, it, args);
+    } else if (callee_val) |f| {
         // A panic in code the backend inlined, with its arguments in
         // registers, gets the frames of the calls it was inlined from.
         if (ret_ty == .noreturn_type and cg.in_cold and !is_c and !stack_args and !cg.outermost_frame) {
@@ -4850,7 +4858,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         }
     } else try cg.e.blr(.x16);
     if (pn_save) |save| for (0..10) |k| try cg.loadMem(@fromBackingInt(@intCast(19 + k)), save.plus(@intCast(8 * k)), .usize_type);
-    if (callee_ty.cc != .auto and ret_ty != .noreturn_type) try cg.restoreTrace();
+    if (intrinsic == null and callee_ty.cc != .auto and ret_ty != .noreturn_type) try cg.restoreTrace();
     if (in_reg) {
         // f32 and f64 results come back in v0 in every convention.
         if (vec_in_v0) return vector.move(cg, cg.homes[@backingInt(inst)].vreg, .v0);

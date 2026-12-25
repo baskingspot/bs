@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- On aarch64, the 12 LLVM NEON intrinsics that baskingspot's utf and encoding declare as extern functions (`llvm.aarch64.neon.` and `tbl1`, `tbl2`, `tbl4` and `tbx4` of `v16i8`; `addp`, `umaxp`, `uaddlv` and `vsli`). Libraries call them where `builtin.zig_backend` is `.stage2_llvm`, which it is there, and bs stopped at `undefined symbol`.
+
 ### Changed
 
 - Builds that find nothing in the project's cache take 3 to 10% less time and 7 to 9% less memory (zls 1.62 s instead of 1.75, zwasm 1.83 instead of 2.04), and the store holds about a quarter less.
