@@ -13123,12 +13123,15 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
         const a = sema.resolveValue(lhs);
         const b = sema.resolveValue(rhs);
         if (a != null and b != null) return .fromInterned(boolValue((a.? == b.?) == (op == .eq)));
-        try sema.requireRuntime(block, src);
-        // With a known bool it is the other one or its `not`, as upstream.
+        // With a known bool it is the other one, which a comptime block may
+        // hold, or its `not`, as upstream.
         if (a orelse b) |known| {
             const other = if (a == null) lhs else rhs;
-            return if ((known == .bool_true) == (op == .eq)) other else sema.addTyOp(block, .not, .bool_type, other);
+            if ((known == .bool_true) == (op == .eq)) return other;
+            try sema.requireRuntime(block, src);
+            return sema.addTyOp(block, .not, .bool_type, other);
         }
+        try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (op == .eq) .cmp_eq else .cmp_neq, lhs, rhs);
     }
     // A C pointer compares with an integer as with a pointer from it.

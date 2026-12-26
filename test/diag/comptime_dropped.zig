@@ -42,6 +42,7 @@ export fn literal() void {
     }
 }
 var vec: @Vector(4, u8) = .{ 1, 2, 3, 4 };
+var flag = false;
 // Upstream drops these.
 export fn dropped() void {
     comptime {
@@ -52,6 +53,8 @@ export fn dropped() void {
         _ = [_]u8{x};
         _ = @as(u0, @intCast(x));
         _ = @shuffle(u8, vec, undefined, [2]i32{ 0, 1 });
+        _ = flag == true;
+        _ = false != flag;
     }
 }
 pub fn main() void {}
