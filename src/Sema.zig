@@ -4320,22 +4320,22 @@ fn analyzeBodyInner(sema: *Sema, block: *Block, start_body: []const Zir.Inst.Ind
                 return;
             },
             .ret_node, .ret_implicit => {
-                if (tags[@backingInt(inst)] == .ret_implicit and block.inlining == null and sema.func != .none) {
+                if (tags[@backingInt(inst)] == .ret_implicit) {
                     const src = block.tokSrc(data.un_tok.src_tok);
-                    const fn_ty = sema.ip.keyPayload(.func_type, sema.ip.typeOf(sema.func));
-                    if (fn_ty.cc == .naked) {
+                    if (block.inlining == null and sema.func != .none and sema.ip.keyPayload(.func_type, sema.ip.typeOf(sema.func)).cc == .naked) {
                         _ = try sema.addInst(block, .{ .tag = if (block.want_safety) .trap else .unreach, .data = .{ .no_op = {} } });
                         return;
                     }
                     // As upstream: at the return type, with a note at the
                     // closing brace.
-                    const base = Type.class(sema.ip, sema.unwrapOptEu(fn_ty.return_type));
+                    const ret_ty = sema.currentRetTy(block);
+                    const base = Type.class(sema.ip, sema.unwrapOptEu(ret_ty));
                     if (base != .void) {
                         const ret_src: Src = .{ .base = block.src_base, .loc = .{ .fn_ret_ty = .zero } };
                         const err = if (base == .noreturn)
-                            sema.fail(block, ret_src, "function declared '{f}' implicitly returns", .{sema.fmtType(fn_ty.return_type)})
+                            sema.fail(block, ret_src, "function declared '{f}' implicitly returns", .{sema.fmtType(ret_ty)})
                         else
-                            sema.fail(block, ret_src, "function with non-void return type '{f}' implicitly returns", .{sema.fmtType(fn_ty.return_type)});
+                            sema.fail(block, ret_src, "function with non-void return type '{f}' implicitly returns", .{sema.fmtType(ret_ty)});
                         try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "control flow reaches end of body here", .{});
                         return err;
                     }
@@ -5745,7 +5745,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 operand = try sema.unionTag(block, src, operand);
                 ty = sema.typeOf(operand);
             }
-            if (Type.class(sema.ip, ty) != .@"enum") return sema.fail(block, src, "expected enum or tagged union, found '{f}'", .{sema.fmtType(ty)});
+            if (Type.class(sema.ip, ty) != .@"enum") return sema.fail(block, sema.callArgSrc(src, false, 0), "expected enum or tagged union, found '{f}'", .{sema.fmtType(ty)});
             try sema.resolveLayout(block, src, ty);
             const int_ty = sema.ip.structInfo(ty).tag_type;
             if (sema.resolveValue(operand)) |v| {
@@ -5789,7 +5789,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         },
         .tag_name => sema.zirTagName(block, inst),
         .type_name => blk: {
-            const src = block.nodeSrc(data.un_node.src_node);
+            const src = sema.callArgSrc(block.nodeSrc(data.un_node.src_node), false, 0);
             const ty = try sema.resolveType(block, src, data.un_node.operand);
             try sema.noteNameRead(ty);
             break :blk .fromInterned(try sema.stringLiteral(try sema.arena.print("{f}", .{sema.fmtType(ty)})));
@@ -5827,9 +5827,9 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         },
         .error_name => blk: {
             const src = block.nodeSrc(data.un_node.src_node);
-            const operand = try sema.coerce(block, .anyerror_type, sema.resolveInst(data.un_node.operand), src);
-            if (sema.resolveValue(operand)) |v| {
-                if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+            const operand_src = sema.callArgSrc(src, false, 0);
+            const operand = try sema.coerce(block, .anyerror_type, sema.resolveInst(data.un_node.operand), operand_src);
+            if (try sema.resolveDefinedValue(block, operand_src, operand)) |v| {
                 // A string literal, as upstream.
                 break :blk .fromInterned(try sema.stringLiteral(sema.ip.stringSlice(sema.ip.keyPayload(.err, v).name)));
             }
@@ -5886,24 +5886,25 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         .ptr_cast => sema.analyzePtrCast(block, inst, .{ .ptr_cast = true }),
         .size_of, .bit_size_of => blk: {
             const src = block.nodeSrc(data.un_node.src_node);
-            const ty = try sema.resolveType(block, src, data.un_node.operand);
+            const ty_src = sema.callArgSrc(src, false, 0);
+            const ty = try sema.resolveType(block, ty_src, data.un_node.operand);
             if (tag == .bit_size_of) if (!Type.hasBitSize(sema.ip, ty))
-                return sema.fail(block, sema.callArgSrc(src, false, 0), "no bit size available for type '{f}'", .{sema.fmtType(ty)});
-            try sema.resolveLayoutFor(block, sema.callArgSrc(src, false, 0), ty, .size_of);
+                return sema.fail(block, ty_src, "no bit size available for type '{f}'", .{sema.fmtType(ty)});
+            try sema.resolveLayoutFor(block, ty_src, ty, .size_of);
             if (tag == .size_of and Type.hasNoPossibleValue(sema.ip, ty))
-                return sema.fail(block, sema.callArgSrc(src, false, 0), "no size available for uninstantiable type '{f}'", .{sema.fmtType(ty)});
+                return sema.fail(block, ty_src, "no size available for uninstantiable type '{f}'", .{sema.fmtType(ty)});
             if (tag == .size_of and try sema.isComptimeOnlyResolved(block, src, ty))
-                return sema.fail(block, sema.callArgSrc(src, false, 0), "no size available for comptime-only type '{f}'", .{sema.fmtType(ty)});
+                return sema.fail(block, ty_src, "no size available for comptime-only type '{f}'", .{sema.fmtType(ty)});
             const size = if (Type.hasRuntimeBits(sema.ip, ty)) Type.abiSize(sema.ip, ty) else 0;
             const bits = if (tag == .size_of) size else bitSize(sema.ip, ty);
             break :blk .fromInterned(try sema.intValue(.comptime_int_type, bits));
         },
         .align_of => blk: {
-            const src = block.nodeSrc(data.un_node.src_node);
-            const ty = try sema.resolveType(block, src, data.un_node.operand);
-            try sema.resolveLayoutFor(block, sema.callArgSrc(src, false, 0), ty, .align_of);
+            const ty_src = sema.callArgSrc(block.nodeSrc(data.un_node.src_node), false, 0);
+            const ty = try sema.resolveType(block, ty_src, data.un_node.operand);
+            try sema.resolveLayoutFor(block, ty_src, ty, .align_of);
             if (Type.hasNoPossibleValue(sema.ip, ty))
-                return sema.fail(block, sema.callArgSrc(src, false, 0), "no align available for uninstantiable type '{f}'", .{sema.fmtType(ty)});
+                return sema.fail(block, ty_src, "no align available for uninstantiable type '{f}'", .{sema.fmtType(ty)});
             break :blk .fromInterned(try sema.intValue(.comptime_int_type, Type.abiAlignment(sema.ip, ty)));
         },
         .has_decl => sema.zirHasDecl(block, inst),
@@ -8933,8 +8934,8 @@ fn errorSetNames(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!?
 }
 
 fn mergeErrorSets(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!Index {
-    const an = (try sema.errorSetNames(block, src, a)) orelse return if (!sema.isOwnIes(a)) .anyerror_type else sema.failUnsupported(block, src, "merging inferred error sets");
-    const bn = (try sema.errorSetNames(block, src, b)) orelse return if (!sema.isOwnIes(b)) .anyerror_type else sema.failUnsupported(block, src, "merging inferred error sets");
+    const an = (try sema.errorSetNames(block, src, a)) orelse return if (!sema.isOwnIes(a)) .anyerror_type else sema.failOwnIes(block, src);
+    const bn = (try sema.errorSetNames(block, src, b)) orelse return if (!sema.isOwnIes(b)) .anyerror_type else sema.failOwnIes(block, src);
     const names = try sema.arena.alloc(InternPool.String, an.len + bn.len);
     @memcpy(names[0..an.len], an);
     @memcpy(names[an.len..], bn);
@@ -21022,7 +21023,7 @@ fn ptrCastInner(sema: *Sema, block: *Block, op: PtrCast, dest_ty: Index, operand
         const ssize = Type.abiSize(ip, s.child);
         const dsize = Type.abiSize(ip, d.child);
         if (ssize == dsize) return sema.coercePtrTo(block, operand, dest_ty);
-        if (dsize == 0) return sema.failUnsupported(block, src, "slice casts to zero-bit elements");
+        if (dsize == 0) return sema.fail(block, src, "cannot infer length of slice of zero-bit '{f}' from '{f}'", .{ sema.fmtType(d.child), sema.fmtType(src_ty) });
         // The length scales by the element sizes.
         const many = try sema.coercePtrTo(block, try sema.slicePtr(block, operand), try sema.elemValueType(dest_ty));
         const len = try sema.sliceLen(block, operand);

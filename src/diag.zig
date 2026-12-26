@@ -2543,6 +2543,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "use of slice with undefined length here causes illegal behavior", .@"undefined-value" },
     .{ "use of undefined value here causes illegal behavior", .@"undefined-value" },
     .{ "cannot infer length of slice from '{f}'", .@"unknown-length" },
+    .{ "cannot infer length of slice of zero-bit '{f}' from '{f}'", .@"unknown-length" },
     .{ "cannot infer length of slice of '{f}' from pointer to opaque type '{f}' with unknown size", .@"unknown-length" },
     .{ "opaque type '{f}' cannot be optional", .@"bad-type" },
     .{ "type '{f}' cannot be optional", .@"bad-type" },
