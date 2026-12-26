@@ -968,7 +968,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             diag.* = .{ .atom = ls.name, .target = ls.atom };
             return error.UndefinedSymbol;
         };
-        if (ls.offset > input.atom(atom.*).size()) {
+        // Assembly may define one outside its section (`.set end, start + 64`).
+        if (ls.size == null and ls.offset > input.atom(atom.*).size()) {
             diag.* = .{ .atom = ls.name, .target = ls.atom };
             return error.InvalidSymbols;
         }
@@ -1489,7 +1490,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
                 } },
                 .other = .{ .visibility = ls.visibility },
                 .shndx = l.shndxOfAtom(atom),
-                .value = l.atomAddr(atom) + ls.offset - l.sym_bias[p.section],
+                .value = l.atomAddr(atom) +% ls.offset -% l.sym_bias[p.section],
                 .size = ls.size orelse input.atom(atom).size() - ls.offset,
             };
             @memcpy(strs[at..][0..ls.name.len], ls.name);
@@ -3235,7 +3236,12 @@ test "links and runs a program that writes from rodata and exits with 42" {
     try testing.expectEqual(testSymbolAddr(bytes, "write_msg").?, testSymbolAddr(local_bytes, "write_msg").?);
     const text_sh = testSection(bytes, ".text").?;
     try testing.expectEqualSlices(u8, bytes[text_sh.offset..][0..text_sh.size], local_bytes[text_sh.offset..][0..text_sh.size]);
+    // One past the end, with or without a size to compute.
     with_locals.local_symbols = &.{.{ .name = "past_end", .atom = status, .offset = 5, .size = 0 }};
+    const past_bytes = try emit(gpa, io, &atoms, with_locals);
+    defer gpa.free(past_bytes);
+    try testing.expectEqual(testSymbolAddr(past_bytes, "status").? + 5, testSymbolAddr(past_bytes, "past_end").?);
+    with_locals.local_symbols = &.{.{ .name = "past_end", .atom = status, .offset = 5, .size = null }};
     try testing.expectError(error.InvalidSymbols, emit(gpa, io, &atoms, with_locals));
 
     // An atom named after its C section, or not at all, has no symbol of
