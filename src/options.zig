@@ -442,7 +442,6 @@ const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "-femit-h", "bs does not emit C headers ('-femit-h')" },
     .{ "-fsanitize-coverage-trace-pc-guard", "bs does not instrument coverage ('-fsanitize-coverage-trace-pc-guard')" },
     .{ "-rcflags", "bs does not compile Windows resources ('-rcflags')" },
-    .{ "-x", "bs does not compile C sources ('-x'); build this step with upstream zig" },
     .{ "--script", "bs does not support linker scripts ('--script'); build this step with upstream zig" },
     .{ "--subsystem", "bs does not target Windows ('--subsystem')" },
     .{ "-municode", "bs does not target Windows ('-municode')" },
@@ -496,6 +495,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     var cc_argv: std.ArrayList([]const u8) = .empty;
     var cc_seen: std.StringHashMapUnmanaged(u8) = .empty;
     var extra_cflags: []const []const u8 = &.{};
+    // `-x`: the language of the files after it, whatever their extension.
+    var given_lang: ?CSource.Lang = null;
     var c_files: std.ArrayList(CSource) = .empty;
     var c_owned: usize = 0;
     var c_flags: CSource.Flags = .{};
@@ -805,14 +806,18 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             }
         } else if (unsupported_flags.get(arg)) |msg| {
             setUnsupported(&opts, "{s}", arena, .{msg});
-            // Their parameters: the C flags up to `--`, the language.
+            // Its parameters: the C flags up to `--`.
             if (std.mem.eql(u8, arg, "-rcflags")) {
                 while (i + 1 < args.len and !std.mem.eql(u8, args[i + 1], "--")) i += 1;
                 i += 1;
-            } else if (std.mem.eql(u8, arg, "-x")) _ = nextArg(args, &i, arg);
+            }
         } else if (std.mem.startsWith(u8, arg, "--export=")) {
             // As upstream's: only a WebAssembly link exports the symbol;
             // an ELF or Mach-O output exports what the code exports.
+        } else if (std.mem.startsWith(u8, arg, "-x")) {
+            const name = if (arg.len == 2) nextArg(args, &i, arg) else arg[2..];
+            given_lang = if (std.mem.eql(u8, name, "none")) null else CSource.Lang.from_name.get(name) orelse
+                diag.fatal("{s}: {s}", .{ if (std.mem.endsWith(u8, name, "-header")) "bs does not compile C headers" else "language not recognized", name });
         } else if (std.mem.startsWith(u8, arg, "-fentry=")) {
             opts.entry = arg["-fentry=".len..];
         } else if (std.mem.startsWith(u8, arg, "-flto") or
@@ -822,11 +827,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             setUnsupported(&opts, "bs does not support '{s}' yet", arena, .{arg});
         } else if (std.mem.startsWith(u8, arg, "-")) {
             setUnsupported(&opts, "unrecognized option '{s}'; if upstream zig has it, build this step with zig", arena, .{arg});
+        } else if (given_lang orelse CSource.Lang.ofPath(arg)) |lang| {
+            try c_files.append(arena, .{ .path = arg, .extra_flags = extra_cflags, .cc_argv = &.{}, .flags = .{}, .lang = lang, .lang_given = given_lang != null });
         } else if (!std.mem.endsWith(u8, arg, ".zig")) {
             const ext = Io.Dir.path.extension(arg);
-            if (CSource.Lang.ofPath(arg)) |lang| {
-                try c_files.append(arena, .{ .path = arg, .extra_flags = extra_cflags, .cc_argv = &.{}, .flags = .{}, .lang = lang });
-            } else if (std.mem.eql(u8, ext, ".o") or std.mem.eql(u8, ext, ".a") or isSharedLib(arg)) {
+            if (std.mem.eql(u8, ext, ".o") or std.mem.eql(u8, ext, ".a") or isSharedLib(arg)) {
                 try link_inputs.append(arena, arg);
             } else if (foreign_extensions.has(ext)) {
                 setUnsupported(&opts, "bs does not take {s} files ('{s}'); build this step with upstream zig", arena, .{ ext, arg });
@@ -1446,6 +1451,19 @@ test "an option bs has no code for is refused where it would change the output" 
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
     }
+}
+
+test "-x gives the language of the files after it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, &.{ "-target", "x86_64-linux", "a.c", "-x", "c++", "b.c", "c.zig", "-xassembler", "d", "-x", "none", "e.S", "main.zig" });
+    try testing.expectEqual(null, opts.unsupported);
+    try testing.expectEqualStrings("main.zig", opts.root_src_path);
+    const want = [_]struct { []const u8, CSource.Lang, bool }{ .{ "a.c", .c, false }, .{ "b.c", .cpp, true }, .{ "c.zig", .cpp, true }, .{ "d", .assembly, true }, .{ "e.S", .asm_cpp, false } };
+    try testing.expectEqual(want.len, opts.c_sources.len);
+    for (want, opts.c_sources) |w, got| try testing.expectEqualDeep(w, .{ got.path, got.lang, got.lang_given });
 }
 
 test "the binary is named after its first module or file" {

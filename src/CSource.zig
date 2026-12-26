@@ -43,6 +43,9 @@ extra_flags: []const []const u8,
 cc_argv: []const []const u8,
 flags: Flags,
 lang: Lang,
+/// Whether `-x` gave `lang`, which Clang is then told too; else both go by
+/// the extension.
+lang_given: bool,
 
 /// The languages Clang compiles here, as upstream's `FileExt` classifies
 /// them; assembly only in libunwind.
@@ -77,6 +80,16 @@ pub const Lang = enum {
         if (std.mem.eql(u8, ext, ".ll") or std.mem.eql(u8, ext, ".bc")) return .llvm_ir;
         return null;
     }
+
+    /// The names `-x` takes, which are Clang's (upstream's `FileExt.toLang`).
+    pub const from_name: std.StaticStringMap(Lang) = .initComptime(.{
+        .{ "c", .c },
+        .{ "c++", .cpp },
+        .{ "objective-c", .objc },
+        .{ "objective-c++", .objcpp },
+        .{ "assembler-with-cpp", .asm_cpp },
+        .{ "assembler", .assembly },
+    });
 };
 
 /// The per-module options that change a C compile, as upstream's
@@ -754,6 +767,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
         var argv: std.ArrayList([]const u8) = .empty;
         const dep_at = try appendArgs(arena, &argv, common, src.path, .{
             .lang = src.lang,
+            .lang_given = src.lang_given,
             .optimize = src.flags.optimize orelse .debug,
             // As upstream's `Module.create`: trapping in ReleaseSafe, none
             // in ReleaseFast and ReleaseSmall.
@@ -981,6 +995,7 @@ fn commonArgs(arena: Allocator, io: Io, environ: *const std.process.Environ.Map,
 /// as upstream's `addCCArgs` reads them.
 const Mode = struct {
     lang: Lang,
+    lang_given: bool = false,
     /// The module's optimization (Debug or ReleaseSafe), or the runtime
     /// libraries' (`compilerRtOptMode`: ReleaseFast).
     optimize: std.lang.Optimize = .debug,
@@ -1004,11 +1019,16 @@ const Mode = struct {
     libunwind: bool,
 };
 
-/// Appends `zig clang <path>` and upstream's arguments for it in
+/// Appends `zig clang [-x <lang>] <path>` and upstream's arguments for it in
 /// upstream's order (`addCCArgs`, `addCommonCCArgs`) up to the CPU
 /// features, and returns where the depfile arguments go.
 fn appendArgs(arena: Allocator, argv: *std.ArrayList([]const u8), common: Common, path: []const u8, m: Mode) !usize {
-    try argv.appendSlice(arena, &.{ "zig", "clang", path, "--no-default-config" });
+    try argv.appendSlice(arena, &.{ "zig", "clang" });
+    if (m.lang_given) {
+        const names = Lang.from_name;
+        try argv.appendSlice(arena, &.{ "-x", names.keys()[std.mem.findScalar(Lang, names.values(), m.lang).?] });
+    }
+    try argv.appendSlice(arena, &.{ path, "--no-default-config" });
     const assembly = m.lang == .asm_cpp or m.lang == .assembly;
     if (!assembly) try argv.append(arena, "-fno-caret-diagnostics");
     try argv.appendSlice(arena, &.{ "-target", common.triple });
