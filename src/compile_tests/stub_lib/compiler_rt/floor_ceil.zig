@@ -2,6 +2,7 @@
 //! SSE4.1.
 
 const builtin = @import("builtin");
+
 const trunc = @import("trunc.zig");
 
 comptime {
