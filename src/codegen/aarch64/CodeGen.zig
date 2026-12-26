@@ -462,7 +462,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
     var frame_at: u32 = 0;
     var body: Encoder.Label = undefined;
     if (!naked) {
-        cg.out_args_size = cg.outgoingArgsSize();
+        cg.out_args_size = try cg.outgoingArgsSize();
         try cg.e.stp(.dword, .fp, .lr, .{ .base = .sp, .offset = .{ .pre = -16 } });
         try cg.e.mov(.x, .fp, .sp);
         for (0..5) |k| if (cg.saved >> @intCast(k) & 1 != 0) {
@@ -1404,32 +1404,20 @@ fn callsPreserveNone(cg: *CodeGen) bool {
 
 /// The size of the outgoing argument area: the most any call's stack
 /// arguments need.
-fn outgoingArgsSize(cg: *CodeGen) u32 {
-    const ip = cg.ip;
+fn outgoingArgsSize(cg: *CodeGen) Error!u32 {
     const ir = cg.ir;
     var max: u32 = 0;
-    var tys: [32]Index = undefined;
+    var tys: std.ArrayList(Index) = .empty;
+    defer tys.deinit(cg.gpa);
     for (cg.ssa.values.items(.inst)) |inst| {
         if (ir.instructions.items(.tag)[@backingInt(inst)] != .call) continue;
         const data = ir.instructions.items(.data)[@backingInt(inst)];
         const extra = ir.extraData(Ir.Call, data.pl_op.payload);
         const args = ir.refSlice(extra.end, extra.data.args_len);
         const callee_ty = cg.calleeType(data.pl_op.operand);
-        var stack: u32 = 0;
-        var i: usize = 0;
-        while (i < args.len) {
-            const n = @min(args.len - i, tys.len);
-            for (args[i..][0..n], tys[0..n]) |a, *t| t.* = cg.typeOf(a);
-            // Arguments past the first 32 all go on the stack: count them
-            // at their largest.
-            if (i == 0) {
-                stack = if (isC(callee_ty.cc)) cg.cArgs(callee_ty.cc, tys[0..n], if (callee_ty.is_var_args) callee_ty.param_types.len else null, null) else cg.autoArgs(tys[0..n], null);
-            } else for (tys[0..n]) |t| {
-                stack = std.mem.alignForward(u32, stack, 16) + @as(u32, @intCast(std.mem.alignForward(u64, Type.abiSize(ip, t), 16)));
-            }
-            i += n;
-        }
-        max = @max(max, stack);
+        try tys.resize(cg.gpa, args.len);
+        for (args, tys.items) |a, *t| t.* = cg.typeOf(a);
+        max = @max(max, if (isC(callee_ty.cc)) cg.cArgs(callee_ty.cc, tys.items, if (callee_ty.is_var_args) callee_ty.param_types.len else null, null) else cg.autoArgs(tys.items, null));
     }
     return std.mem.alignForward(u32, max, 16);
 }

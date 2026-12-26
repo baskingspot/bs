@@ -139,7 +139,19 @@ const packed_args = struct {
     }
 };
 
+/// The caller's frame has room for every stack argument: a vector of 128
+/// bools takes a slot for each, also past the 32nd argument.
+fn manyArgs(_: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, a: V(128, bool), b: V(128, bool)) callconv(.c) void {
+    check(@as(u128, @bitCast(a)) == 5 << 100 and @as(u128, @bitCast(b)) == 7 << 90);
+}
+fn callManyArgs(x: u64) void {
+    var kept: [64]u64 = @splat(x);
+    manyArgs(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, @bitCast(@as(u128, 5 << 100)), @bitCast(@as(u128, 7 << 90)));
+    for (&kept) |*k| check(k.* == x);
+}
+
 pub fn main() void {
+    callManyArgs(3);
     as(@TypeOf(emptyLowered), &empty)(1, 2, 3);
     _ = as(@TypeOf(empty), &emptyLowered)(1, .{}, 2, .{}, .{}, 3);
 
