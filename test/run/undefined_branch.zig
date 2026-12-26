@@ -10,6 +10,8 @@ noinline fn branch(s: *const S) u8 {
     if (!s.set) return 3;
     while (s.other) return 4;
     if (s.small == null or s.medium == null or s.large == null) return 7;
+    if (s.flag == true or true == s.flag or s.flag != false) return 8;
+    if (s.flag == false and false == s.flag and s.flag != true) {} else return 9;
     return if (s.flag and s.set) 5 else 0;
 }
 pub fn main() u8 {

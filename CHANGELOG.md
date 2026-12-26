@@ -82,6 +82,7 @@ Changes a user of bs notices, newest first, in the
 - A stack trace names the inline function a frame is in also when the code after the inlined call ends the program. It named the caller, as with `callMain` in the last lines of most traces.
 - A branch on an `undefined` bool or optional goes the way it does with zig: the bool is false, and a `?u8` is not null, as larger optionals already were. Tests that set only some fields of a struct crashed with bs and passed with zig.
 - `bs build-obj`, `build-lib` and `build-exe` take the Zig library's `std.zig` as the root file, as `zig build std-docs` in Zig's source tree does. They said that `std.zig` exists in modules `root` and `std`.
+- `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 
 ## [0.2.2] - 2026-12-25
 
