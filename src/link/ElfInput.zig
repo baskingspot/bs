@@ -2018,6 +2018,8 @@ fn Converter(comptime Ctx: type) type {
                 .PREL32 => .aarch64_prel32,
                 .PREL64 => .aarch64_prel64,
                 .CALL26, .JUMP26 => .aarch64_branch26,
+                .CONDBR19 => .aarch64_condbr19,
+                .TSTBR14 => .aarch64_tstbr14,
                 .ADR_PREL_PG_HI21, .ADR_PREL_PG_HI21_NC => .aarch64_page21,
                 .ADD_ABS_LO12_NC, .LDST8_ABS_LO12_NC, .LDST16_ABS_LO12_NC, .LDST32_ABS_LO12_NC, .LDST64_ABS_LO12_NC, .LDST128_ABS_LO12_NC => .aarch64_pageoff12,
                 .ADR_GOT_PAGE => .aarch64_got_load_page21,

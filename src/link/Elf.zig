@@ -2914,7 +2914,9 @@ noinline fn aarch64Reloc(a: *const Atom, r: Atom.Reloc, dst: []u8, p_base: u64, 
             if (delta & 3 != 0 or delta < -(1 << 27) or delta >= 1 << 27) return overflow(a, r, diag);
             break :v (insn & 0xfc000000) | @as(u32, @truncate(@as(u64, @bitCast(delta >> 2)) & 0x3ffffff));
         },
-        .aarch64_condbr19, .aarch64_tstbr14 => a64.patchBranch(insn, r.info.kind == .aarch64_condbr19, @bitCast(target -% p)) orelse return overflow(a, r, diag),
+        .aarch64_condbr19, .aarch64_tstbr14 => a64.patchBranch(insn, r.info.kind == .aarch64_condbr19, @bitCast(target -% p)) orelse
+            // The link that places another file's symbol says if it is too far.
+            if (tls.object) insn else return overflow(a, r, diag),
         .aarch64_page21, .aarch64_got_load_page21 => v: {
             const pages = a64.pageDelta(target, p);
             if (pages < -(1 << 20) or pages >= 1 << 20) return overflow(a, r, diag);

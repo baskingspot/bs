@@ -692,6 +692,38 @@ test "an aarch64 call of an undefined weak function goes to the next instruction
     try testing.expectEqual(1, calls);
 }
 
+test "an aarch64 object's conditional branches to another object's function link" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const target: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .baseline };
+    const obj = try build(pool.allocator(), .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = "export fn go() void {\n    asm volatile (\"b.eq other\\n cbz x0, other\\n tbz x0, #1, other\");\n}\n" }},
+        .output = .Obj,
+        .target = target,
+    });
+    try testing.expectEqualStrings("", obj.errors);
+    const exe = try build(pool.allocator(), .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = "extern fn go() void;\nexport fn other() void {}\npub fn main() void {\n    go();\n}\n" }},
+        .inputs = &.{object("go.o", obj.image.?)},
+        .target = target,
+    });
+    try testing.expectEqualStrings("", exe.errors);
+    const go = findSymbol(exe.image.?, "go").?;
+    const words: []const u32 = @ptrCast(@alignCast(go));
+    const at = for (words, 0..) |word, i| {
+        if (word & 0xff00_001f == 0x5400_0000) break i;
+    } else return error.NoBranch;
+    const delta = @as(i64, @intCast(@intFromPtr(findSymbol(exe.image.?, "other").?.ptr))) - @as(i64, @intCast(@intFromPtr(&words[at])));
+    const off: u32 = @truncate(@as(u64, @bitCast(@divExact(delta, 4))));
+    try testing.expectEqualSlices(u32, &.{
+        0x5400_0000 | (off & 0x7ffff) << 5,
+        0xb400_0000 | (off -% 1 & 0x7ffff) << 5,
+        0x3608_0000 | (off -% 2 & 0x3fff) << 5,
+    }, words[at..][0..3]);
+}
+
 /// What each input's run of each of `list` observes, up to one that crashes.
 fn observe(arena: Allocator, arch: std.Target.Cpu.Arch, list: []const pass_programs.Case, quiet: bool) ![]const [pass_programs.n_inputs]u64 {
     var source: Io.Writer.Allocating = .init(arena);
