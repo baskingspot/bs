@@ -66,6 +66,7 @@ Changes a user of bs notices, newest first, in the
 - `comptime switch (x)` of a run-time `x` is a compile error also when one prong takes every value.
 - An operation on run-time values in a `comptime` block, such as `comptime @memset(buf, 0);`, is a compile error where zig's is. bs dropped it silently.
 - A decl literal such as `.state` that names a `var` is a compile error, as in zig.
+- On x86_64, a packed C struct whose member of no bytes is unaligned, such as `struct { short a; int b[0]; } __attribute__((packed))`, goes in memory as C has it.
 
 ## [0.2.2] - 2026-12-25
 

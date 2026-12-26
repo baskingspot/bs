@@ -212,6 +212,7 @@ test "Debug puts the arguments of C functions where Clang does" {
         \\const B4 = @Vector(4, bool);
         \\const I = extern struct {{ a: i128 }};
         \\const U = extern struct {{ a: u8, b: f64 align(1) }};
+        \\const N = extern struct {{ a: u16 align(1), b: [0]u32 align(1) = .{{}} }};
         \\const win: @import("std").lang.CallingConvention = .{{ .x86_64_win = .{{}} }};
         \\pub const panic = @import("std").debug.no_panic;
         \\fn check(ok: bool) void {{ if (!ok) @trap(); }}
@@ -266,7 +267,13 @@ test "Debug puts the arguments of C functions where Clang does" {
         \\    r[3] = @bitCast(@as(i128, a));
         \\    return r;
         \\}}
-        \\// An unaligned field puts a struct in memory.
+        \\// An unaligned field puts a struct in memory, also one of no bytes.
+        \\fn unalignedNothing(u: N, c: i64) callconv(.c) void {{
+        \\    check(u.a == 4 and c == 6);
+        \\}}
+        \\fn unalignedNothingLowered(c: i64, _: i64, _: i64, _: i64, _: i64, _: i64, a: u64) callconv(.c) void {{
+        \\    check(c == 6 and a & 0xffff == 4);
+        \\}}
         \\fn unaligned(u: U, c: i64) callconv(.c) void {{
         \\    check(u.a == 4 and u.b == 5 and c == 6);
         \\}}
@@ -326,6 +333,8 @@ test "Debug puts the arguments of C functions where Clang does" {
         \\    check(@as(i128, @bitCast(as(@TypeOf(wideFloats), &wideFloatsLowered)(8)[3])) == 8);
         \\    const five: [2]u64 = .{{ @as(u64, @bitCast(@as(f64, 5))) << 8 | 4, @as(u64, @bitCast(@as(f64, 5))) >> 56 }};
         \\    as(@TypeOf(unalignedLowered), &unaligned)(6, 0, 0, 0, 0, 0, five[0], five[1]);
+        \\    as(@TypeOf(unalignedNothingLowered), &unalignedNothing)(6, 0, 0, 0, 0, 0, 4);
+        \\    as(@TypeOf(unalignedNothing), &unalignedNothingLowered)(.{{ .a = 4 }}, 6);
         \\    as(@TypeOf(unaligned), &unalignedLowered)(.{{ .a = 4, .b = 5 }}, 6);
         \\    check(as(@TypeOf(wholeLowered), &whole)(&r, 1, 2, 3, 4, 8, 5, 6, 7) == &r);
         \\    _ = as(@TypeOf(whole), &wholeLowered)(1, 2, 3, 4, .{{ .a = 6 << 64 | 5 }}, .{{ false, false, false, true }}, 7);

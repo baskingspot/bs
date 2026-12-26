@@ -401,12 +401,12 @@ pub const Places = struct {
 
 /// Merges the classes of the bytes `ty` covers at offset `off` into
 /// `ebs`; false if they reach past the second eightbyte or take MEMORY, as
-/// an unaligned field does.
+/// an unaligned field does, also one of no bytes.
 /// `top` is whether `ty` is the value itself rather than a field of it.
 fn classifyInto(ip: *const InternPool, ebs: *[2]Eb, ty: Index, off: u64, top: bool) bool {
     const size = Type.abiSize(ip, ty);
-    if (size == 0) return true;
     if (off % Type.abiAlignment(ip, ty) != 0) return false;
+    if (size == 0) return true;
     switch (Type.class(ip, ty)) {
         .float => return switch (Type.floatBits(ip, ty)) {
             // An f16 field puts its aggregate in memory, as upstream has it,
