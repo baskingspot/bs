@@ -260,7 +260,7 @@ in any order, names it the same, clean or edit:
   such a namespace, and skipping them makes the parent the same for every
   creator, with the `namespace_name` dependencies lookups record. Nothing
   about parents depends on creators.
-- *The cache.* Sema records each unit's
+- *Type names in the cache.* Sema records each unit's
   offers (`Zcu.name_offers`) and the types whose names it rendered into
   a value (`Zcu.name_reads`), and memo entries carry both
   (`Zcu.Memo.names`, `name_reads`), offered and noted again on a hit.
@@ -790,468 +790,11 @@ resolved, so that the laziness rule delays fewer lowerings.
 
 ### CodeGen (`src/codegen/<arch>/`)
 
-- Today: the IR is built into the shared SSA form, and each instruction
-  is lowered by per-instruction code; scalar values get registers from
-  linear scan and other values share stack slots by lifetime (steps 1 and
-  2 of "Optimizing backend" below, accepted 2026-11-03, being built). The
-  bullets here describe the code as it is until the rest lands.
-- Calling conventions: `.c` follows the SysV psABI (`cClass` in
-  CodeGen.zig, a port of upstream's `classifySystemV`, which follows
-  Clang): integers, bools, and pointers in GPRs (16-byte integers in
-  register pairs), f16, f32, f64, and f128 in XMM registers, f80 in
-  memory and returned in st0. Structs, unions, arrays, and vectors of up
-  to 16 bytes are classified per eightbyte (INTEGER or SSE, merged over
-  their fields; a packed container is its backing integer; an f16
-  field, an unaligned one or an x87 one puts the value in memory) and travel in the
-  next GPR or XMM register of each class, rax:rdx, xmm0:xmm1, or mixed as
-  results; a value that does not fit the registers Clang counts as left
-  goes on the stack whole, and so does an aggregate of one 16-byte
-  integer, which Clang hands LLVM as an `i128`, even where another would
-  be split. A union with an f128 whose larger members are arrays goes in
-  one YMM or ZMM register with AVX (`isWideUnion`, refused by this
-  backend), because Clang's classification leaves those arrays out.
-  Vectors are classified by their elements' bytes, not
-  their 16-byte aligned size (up to 4 bytes INTEGER, up to 8 SSE, up to
-  16 one XMM register, `<1 x double>` arguments in memory); without AVX,
-  larger vector results come back as Clang returns them (32 and 64 bytes
-  in xmm0 and on, but four f128 in memory, three 8-byte elements in rax, rdx, rcx or
-  xmm0, xmm1, st0), larger vector arguments in memory. Everything else is MEMORY: on
-  the stack as an argument, through a result pointer in rdi (returned in
-  rax). `va_arg` gathers a register-class aggregate from the register
-  save area, which keeps all 16 bytes of each XMM register. A bool
-  vector of 65 to 128 elements as an argument goes as Clang passes it:
-  each element, 0 or 1, in the next GPR while any are left, the rest in
-  8-byte slots on the stack (as a result it is MEMORY). Clang counts one
-  XMM register for it, and none for the pointer to a vector result, and
-  LLVM then assigns what is left, so a later struct may be half in a
-  register and half on the stack. `c_abi.Free` counts as Clang and
-  `c_abi.Places` assigns as LLVM, for the caller and the callee. On the stack a vector has C's size and
-  alignment (`stackLayout`: 8 for `<1 x double>`), not Zig's. Vectors
-  that Clang does not pass consistently are refused in every mode
-  (`unsupportedVector`; driver.md, "C functions that bs refuses"). `.x86_64_win` (C's ms_abi,
-  `winClass`, after upstream's `classifyWindows`) passes each argument by
-  position in rcx, rdx, r8, r9 or xmm0-3, the rest on the stack above
-  the caller's 32-byte shadow space; values not of size 1, 2, 4, or 8
-  (and f80, f128, 16-byte integers) go by reference to a caller-owned
-  copy; results of those sizes come back in rax or xmm0 (f128, 16-byte
-  integers and vectors in xmm0, f80 in st0), others through a result
-  pointer in rcx, returned in rax. Clang leaves vectors to LLVM: one
-  element goes as it would alone (a u128 in two
-  positions or rax:rdx), others by reference. Here vectors of bools, of
-  over 16 bytes, and of numbers of elements that LLVM splits are refused
-  (`unsupportedWinVector`). A variadic callee also gets each float argument in
-  its position's GPR. Functions bs defines with it save rsi, rdi, and
-  xmm6-15 in frame slots with plain moves (they are not in the unwind
-  info, which only records pushed GPRs). A variadic one stores rcx,
-  rdx, r8, and r9 in its caller's home area, so its arguments are in
-  order in 8-byte slots: its `va_list` (the first field of the
-  target's `VaList`, as upstream) points past the named ones, and
-  `@cVaArg` reads the next slot (through the pointer for a value passed
-  by reference, which upstream does not support yet; an f32 as the f64
-  C promotes it to). Measured by upstream's test/c_abi (`run.py --c-abi`).
-  Bs-to-bs calls (`.auto`) pass every argument in
-  memory at 8-byte aligned offsets of the caller's outgoing area, return
-  1-, 2-, 4-, and 8-byte results in rax, and return anything else through a
-  result pointer in rdi. The caller's error return trace pointer goes in
-  r9 (as upstream's last argument register); the callee keeps it in a
-  frame slot. Nothing outside bs observes `.auto`, so this can
-  change when a register allocator wants a different one.
-- Numerics: f32 and f64 use scalar SSE2 and f80 uses x87, as upstream
-  does. f16 and f128 arithmetic, operations SSE2 lacks (rounding, fmod,
-  transcendental functions, fma, fmin/fmax), and conversions SSE2 cannot do
-  call compiler_rt (see below). Integers wider than 64 bits live in memory
-  as 64-bit limbs, normalized like narrow integers (the bits above the width
-  are sign or zero copies); CodeGen operates on them limb by limb, inline
-  except for 128-bit division (`__udivti3` and friends). On x86_64 and
-  aarch64, exactly 128-bit integers are register-allocated as pairs
-  instead (`want_pair`, low half in `reg`, high half in `reg2`; each
-  backend's `int128.zig` lowers addition, subtraction, bitwise
-  operations, multiplication, constant shifts, casts, comparisons and
-  their overflow forms there), and the rest reads them from memory.
-- Vector operations that the backend lowers in SIMD registers stay whole
-  vectors in the IR; Sema scalarizes the rest (see "Vectors" below). In
-  memory, vectors are laid out as upstream's x86_64 backend lays them
-  out without AVX: bool vectors bit-packed (element i is bit i % 8 of
-  byte i / 8), other vectors like arrays, aligned to 16.
-  aarch64-macos lowers the same operations with NEON (see "Vectors")
-  and uses the same layout, except that, as LLVM's layout
-  there, a vector is aligned to its bits in bytes rounded up to a power
-  of two, at most 16, and its size rounds up to a power of two bytes
-  (vectors of f80 or f128, soft floats there, are aligned and sized as
-  arrays; f80 and f128 themselves are 8-byte aligned). aarch64-linux
-  follows the same rules, except that f128 is not a soft float there
-  (`long double`): it is 16-byte aligned and its vectors round up as
-  the others do; f80 stays 8-byte aligned. LLVM also
-  bit-packs the elements of integer vectors whose width is not a whole
-  number of bytes (`@Vector(4, u7)`), so those sizes still differ.
-- aarch64-macos (`src/codegen/aarch64/CodeGen.zig`) lowers the same SSA
-  form with the same per-instruction structure. It runs `Ssa.liveness`
-  and `Ssa.plan` (dead values, fused branch conditions, overflow pairs
-  and bits left in the flags, promoted variables), then `Ssa.allocate`
-  over the callee-saved x19-x28 and d8-d15 and the caller-saved
-  x12-x15 and v20-v29: scalars that fit a general register (`inGpr`)
-  get one of x19-x28, or of x12-x15 (preferred) when they cross no
-  call; f32 and f64 (`inFloat`, `want_float`) one of d8-d15, or of
-  v20-v29 when they cross no call; vectors of at most 16 bytes
-  (`inVec`, `want_vec`, which takes only allocate's floats outside
-  `survives`) one of v20-v29, and so does a struct whose one runtime
-  field is such a vector, as `crypto.aes` wraps its blocks
-  (`vector.wrappedField`): its `struct_field_val` and `aggregate_init`
-  are moves (`vector.copy`), and `.auto` passes it as the vector
-  (`autoVec`). Sema reads such a field of a parameter or `const` as a
-  load through `struct_field_ptr`, which takes the local's address;
-  `vector.foldWrappedLoads`, on the workers after `forward.run` and
-  only for aarch64, turns a field pointer read once right away into a
-  `struct_field_val` of a whole load, through a pointer cast that only
-  adds `const`, so the local is promoted. Promoted variables likewise; the rest live
-  in stack slots shared by lifetime. Floats and vectors share one home,
-  `.vreg`. x9-x11 hold every lowering's operands and x16-x17 its
-  addresses; x12-x14 are also scratch, but only for the lowerings that
-  `scratchUse` names before allocation (x12 for an element read, x13
-  for a return of an odd-sized value, all three for overflow arithmetic, division,
-  memcpy and memset, wide integers, and anything not on its list): one
-  `Ssa.allocate` restriction per register keeps a value out of it when
-  such a lowering lies in its interval or at its ends, and clobber
-  points (below) keep the values they read or compute out of all four
-  (`Restriction.endpoints_only`). x15 joins them only where it does not
-  hold the error return trace (`trace_x15`: functions of a convention
-  other than `.auto`, and builds without error tracing); elsewhere an always-on restriction
-  keeps every value out of it. The encoder records the general
-  registers each instruction writes (`Encoder.written`; bl and blr
-  count as writing every caller-saved one), and genBlock checks each
-  value's, terminator's and argument's writes to x12-x15 and x19-x28
-  against what it planned, its own result and pair fields, and at a
-  clobber point every caller-saved register (`checkWrites`, always
-  on), so a lowering that starts using one fails to compile instead of
-  corrupting a value. Calls
-  preserve x19-x28 and d8-d15 (only their low 64 bits, all an f64
-  needs) but clobber v20-v29, so every instruction not known to be
-  call-free (`callFree`, a conservative whitelist that genBlock checks
-  against the calls the encoder emits) is a clobber point, except a
-  call of `returnError`, which is compiled without registers and whose
-  own code `checkWrites` allows no write to x12-x15 or x19-x28, and a value
-  that crosses one keeps d8-d15 or memory; no value is spilled or split
-  around a call, and both conventions (Apple's and Linux's AAPCS64) only
-  move arguments into their homes at entry and results out of x0 or
-  v0. Each lowering writes its result register after reading every
-  operand (results it writes through `resultMem` go to a scratch slot
-  and are moved to the register after the instruction), so a result may
-  take the register of an operand that dies there (`tiedOperand`).
-  Slices, optional slices, and error unions with an 8-byte payload
-  (`inPair`) take two general registers (`want_pair`, `Home.regs`) when
-  computed by a load, `slice`, an element or field read, an optional's
-  or error union's wrapping or unwrapping, an `.auto` argument or call
-  result (`pairResult`), or a promoted variable; their users that read
-  memory get a copy (`valMem`), and a `slice_ptr` or `slice_len` of a
-  slice in registers takes none of its own but reads the slice's
-  (`lengthenIntervals`, as x86_64's `pairFoldable`). 128-bit integers
-  take two when `int128.zig` computes them; before allocation
-  (`int128.plan`), a widening of a 64-bit or narrower integer that only
-  those operations read gets one register or none (folded into its
-  operand's, `want_fold`), a truncation to 64 bits takes none but reads
-  its pair's half, and a right shift by 64 or more that only a
-  truncation reads is not emitted. A pair result may take a dying pair
-  operand's registers (`Live.tie`). Block results stay in slots. A value that meets an inline assembly statement (an operand,
-  its result, or a value live across it) takes none of the x19-x28,
-  v8-v15 and v20-v29 an assembly statement in the function names in its
-  template, pins or clobbers, nor v20-v29 when its SIMD operands
-  outnumber the scratch registers left (`asmRegs`, an `Ssa.allocate`
-  restriction); the
-  statement saves those it names around itself, for its caller's
-  values (a context switch names them only as clobbers), except in a
-  naked function. The prologue saves the used pairs right below the frame record (x19 at fp
-  - 8, x20 at fp - 16, then the next used pair, the d pairs after the x
-  pairs), which compact unwind's frame mode reads from
-  `Atom.Unwind.saved` (d8/d9 is 0x100) and the aarch64-linux FDE
-  describes with `DW_CFA_offset` rules after the last push
-  (`DW_CFA_offset_extended` for d8, DWARF register 72, and up; an FDE
-  with d pairs can exceed `Dwarf.max_short_fde_size`); the epilogue and
-  tail calls restore them (`popFrame`). Measured on an M-series Mac
-  (2026-11-05), against slots only: bench/runtime fib 103 → 87 ms,
-  sieve 328 → 52, sort 459 → 154, hash 444 → 187, nbody 310 → 208,
-  fmt 138 → 57 (sieve, sort, hash and fmt now beat upstream's LLVM
-  Debug); std's tests run in 7.3 s instead of 12.6, with 9% less code;
-  compile time unchanged. d8-d15 for f32 and f64, against x19-x28
-  only (mac.large): nbody 208 → 38 ms (0.22x upstream's LLVM Debug);
-  fib, fmt and the other programs without floats, and the hpke, zigimg
-  and qr corpus tests, unchanged; std's tests compile in the same 2.3 s
-  with 32 KB less code. A load that `plan` forwards
-  shares the stored value's home, and a removed instruction's constant
-  pointers still request their symbols (`keepSymbols`), as on x86_64. aarch64-macos executables use the cache
-  as Linux's do (since 2026-11-07): `Incremental.linkFrom` relinks them
-  through the numbered Mach-O link (`linkMachO`), with each import bound
-  to its library as `Emit.link` binds it (`Emit.bindMachOImports`,
-  over the libraries compilation.zig parses in every build, which are link-only
-  inputs, `link_shared`), the minimum macOS and the SDK version from the
-  compilation's key (`--bs-macos-sdk` for a named target), and the
-  rpaths, stack size and `-fstrip` from the command. A relink signs the
-  new file and rewrites the dSYM as every Mach-O link does. Executables
-  with object, archive or C inputs relink as ELF's do (2026-11-07):
-  `Incremental.linkWithInputs` converts the objects again with
-  `MachOInput` instead of `ElfInput` (one generic `linkWithObjects`,
-  `sameObjectRequests` and `reboundSlots` over either), every name
-  nothing defines is a library's import, as `Emit.exportTarget` and
-  `Emit.InputResolver.importSym` make it, `--force_undefined` names drop
-  their `_` and must name a Zig export or an object's definition, a C
-  `main` inside its section's atom gets its entry alias
-  (`Emit.entry_alias_key`) again, and a keyed `MachO.linkInput` takes the
-  objects' local symbols and compact unwind. The imports keep the
-  manifest's order, which numbers them: the Zig code's, by name, then
-  those only the objects ask for, in the order they asked
-  (`Emit.finish`); changed objects reorder that tail by their new
-  requests. Plain C (`Incremental.libc_first`: C sources and no object
-  arguments, which may bind libSystem before compiler_rt,
-  `Emit.libc_first`) still builds. test/link_input/macos_cache.sh checks
-  every relink's bytes and dSYM against a build without the cache.
-  Objects and static libraries answer from their inputs record
-  (`InputsRecord`), as -fPIC builds do
-  (docs/slop/cache-scope-macos-pic.md).
-  Each function keeps a frame record (`stp x29, x30, [sp, #-16]!; mov
-  x29, sp`), so compact unwind's frame mode covers it, and addresses its
-  slots from sp above a fixed outgoing argument area (the most any call
-  needs, computed before emission). Frames over 4 KiB call
-  `___chkstk_darwin` from code after the body that the prologue branches
-  to; a frame of 2^24 bytes or more (beyond `sub sp, sp, #imm`'s reach)
-  takes the same out-of-line path on every OS and subtracts its size
-  from x17. x9-x14 are per-instruction scratch, x16/x17 legalize addresses and
-  hold call targets. `.auto` passes values of up to 8 bytes in one of
-  x0-x7, up to 16 in two, f16/f32/f64 in v0-v7, the rest in the outgoing
-  area; results come back the same way or through x8, and the error
-  return trace pointer goes in x15, which a callee returns unchanged: an
-  `.auto` function keeps the pointer in x15 throughout, saving it only
-  around what may write x15 (calls of other conventions, compiler_rt,
-  inline assembly that names x15 or calls), so it neither stores it on
-  entry nor reloads it before each call. A function of another
-  convention puts its own trace, or null, in x15 before each `.auto`
-  call; a build without error tracing passes nothing. `.c` is Apple's AAPCS64: aggregates
-  over 16 bytes by the address of a caller's copy, stack arguments packed
-  at natural alignment (float aggregates at a member's, others at 8), a
-  16-byte aligned integer from any register on, where Linux takes an even
-  one, variadic arguments all on the stack in 8-byte
-  slots (`va_list` is a pointer); f80 and f128, which C lacks here, go in
-  two GPRs as compiler_rt's soft-float ABI declares them. Both
-  conventions classify as Clang: a homogeneous
-  float aggregate (up to four members of one float type, those of arrays
-  included, which upstream leaves out, `cHfa`) goes one member per v
-  register, or whole on the
-  stack once v0-v7 run out; a vector of at most 4 bytes goes as a u32, of
-  at most 16 in one v register, a larger one by reference; one of 64 or
-  128 bools as that many bool arguments
-  (`bool_split`: x registers, then stack slots of 8 bytes on Linux and 4
-  on Darwin), as Clang and LLVM lower `<N x i1>`; variadic ones are
-  refused, since Clang's `va_arg` reads the bits. LLVM widens the elements
-  of small vector results (`cRetClass`): 2, 4, 8 or 16 bools, and 2 or 4
-  integers in up to 4 bytes, are a lane of v0 each; 3, 5, 6 or 7 bools and
-  3 bytes a general register each; other vectors of over 8 bools are in
-  memory. `tools/abihunt` checks all of these conventions against Clang.
-  `aarch64_preserve_none` passes integers in x20-x28 then x0-x7; its
-  callers save and restore x19-x28 around the call, and a function using
-  it gets no allocated registers (`Ssa.no_regs`). f16 arithmetic is
-  native (FEAT_FP16); f80 and f128 call compiler_rt. Atomics use LSE
-  (`ldadd`, `swp`, `cas`, ...) with acquire-release, `ldar`/`stlr` for
-  loads and stores; 16-byte ones load and store with `ldp`/`stp` and
-  `dmb ish` (FEAT_LSE2) and exchange in `caspal` loops, as LLVM lowers
-  them for Apple Silicon (the float operations other than `.Xchg` on f80
-  and f128 are refused). `@call(.always_tail, ...)` places the arguments
-  where the caller's own came (Sema made the two function types equal),
-  stack ones through slots since they may read the caller's, passes the
-  caller's result pointer in x8, pops the frame and branches; an
-  argument passed by reference is refused, as its copy lives in the
-  popped frame. Inline assembly is parsed from GNU/LLVM syntax: the
-  loads, stores, moves, arithmetic, branches, barriers, hints, and `mrs`
-  of the thread registers that std uses, and the NEON instructions of
-  std's AES, GHASH/POLYVAL and SHA-256 code (`aese`/`aesmc`, `pmull`,
-  `sha256h`, `ext`, `tbl`, `movi`, ...), in both `v0.16b` and Apple's
-  `sha256h.4s` suffix spelling. `w` and `x` operands (v0-v31, v0-v15)
-  take the scratch registers no value is allocated first (v0-v7,
-  v16-v19, v30, v31), then v20-v29, then v8-v15, whose low halves are
-  callee-saved and so are saved whole around the template, as are the
-  callee-saved registers the template names; `%q[x]` and `%[x].4s`
-  pick the register's form. A digit constraint ties an input to an
-  output's register.
-  A vector operand moves from its register, and a vector result into
-  its home register unless the statement restores that register.
-  What hand-written kernels add (built 2026-11-14 for fastmem's
-  Advanced SIMD memcpy, memmove and memset, whose bytes equal
-  upstream's): named labels (`name:`, `.Lname:`) as the target of `b`,
-  `bl`, `b.cond`, `cbz`, `cbnz`, `tbz`, `tbnz` and `adr`, which live in
-  `LocalLabels.named` for one asm statement. Since 2026-11-14 (fastmem's
-  SVE kernels, whose move entry branches into its copy entry's blocks)
-  labels are also the module's, as LLVM's are: a function's own asm
-  publishes its named labels (`Emit.defineAsmLabel`, at their final
-  offsets in its atom; not from code the backend inlined, which never
-  defines one), and a branch to a label its statement does not define
-  becomes a relocation (`Encoder.labelToSym`: `aarch64_branch26`,
-  `aarch64_condbr19`, `aarch64_tstbr14`) against the extern of that name,
-  which binds to another function's label (`Emit.asm_labels`), an
-  export, or a library's symbol. `.globl` and `.hidden` of a label the
-  statement defines list it in an executable's .symtab
-  (`Emit.asmLabelNames`, size 0, local when hidden, as lld lists LLVM's);
-  other non-`.L` labels are listed as local symbols. A label two places
-  define binds nothing (LLVM rejects it), an `adr` to another
-  statement's label is still an error, Mach-O objects have no
-  relocation for a conditional branch, and the labels are a unit's cache
-  reference (`Manifest.Ref.Kind.asm_label`, with its offset and atom), so
-  a label that moves is an external change and an edit build falls back.
-  Functions with one `linksection` are kept together in
-  source order (`Emit.link_sections`, `groupByOwner`), as LLVM keeps a
-  section's functions, so a `tbz` reaches and the distances between them,
-  which such branches encode, are LLVM's; on Mach-O they are still in
-  `__text`;
-  `.p2align`, `.align` and `.balign` with an optional most padding,
-  which pad with nops (`Encoder.alignTo`) and raise `Encoder.alignment`,
-  which the function's atom takes, so the padded offset is aligned in
-  the output; loads, stores and pairs of the b, h, s, d and q registers
-  in every addressing form, index registers with `lsl`, `uxtw`, `sxtw`
-  and `sxtx`, `dup` from a general register, `dc` and `ic` with a
-  register, and `dczid_el0`; and constant expressions (`AsmExpr`) with
-  the operator precedence LLVM gives them, which is GNU as's on ELF and
-  its own on Mach-O (`1 + 2 << 3` is 17 on ELF and 24 on Mach-O). An
-  offset no encoding holds is an error that names the offsets one does.
-  A line's statements are separated as LLVM separates them: by `;` on
-  ELF, and on Mach-O by `%%` (`%%%%` in an inline template), where `;`
-  starts a comment; container-level assembly does the same.
-  Padding fixes offsets, so `Encoder.finish` does not relax a branch in
-  a function that padded: a conditional branch out of range there is
-  `error.AlignedCodeMoved`, reported as a compile error.
-  What string routines add (2026-11-14, for Arm's optimized-routines,
-  which fastmem and libcs port: of its 16 routines without SVE, MOPS or
-  MTE, bs assembled 4 and now assembles all, each statement to
-  upstream's bytes): conditional select and its aliases, `ccmp` and
-  `ccmn`, `rbit`, `rev`, `rev16`, `rev32`, `clz`, `cls`, `movz`, `movn`
-  and `movk`, `fmov` between a general register and an s or d one, and
-  an element to a general register (`umov`, `mov x0, v1.d[0]`, operand
-  `velem`); `ld1` and `st1` of a list of one to four registers, with
-  a post-index of the bytes moved or a register; and on whole vectors
-  the instructions whose encoding has the element size, `add`, `sub`,
-  the integer compares with a register or `#0`, `addp`, the maxima and
-  minima and their pairwise forms, and `shrn`, with `bsl`, `bit`,
-  `bif`, `bic` and `orn`. The crypto instructions need their CPU
-  feature, as `crc32` does and as LLVM asks.
-  The instructions without a label operand that the backend's Encoder
-  has no use for live in `codegen/aarch64/asm_insn.zig`: `Asm.encode`
-  takes the mnemonic and the operands as CodeGen's `asmOperand` parsed
-  them and gives the word, null for an instruction that is CodeGen's
-  (`mov`, `add`, the loads and stores, branches), `error.AsmUnsupported`
-  for a form bs does not have, or `error.AsmInvalid` with a message
-  for operands LLVM rejects. It is a list of families, each a function
-  that returns null when the mnemonic or the operands' shape is not
-  its own, so two families can share a mnemonic (`fcvtzs w0, d1` is
-  scalar floating point's, `fcvtzs v0.2d, v1.2d` Advanced SIMD's).
-  The families (2026-11-14): `scalar` (conditional select and compare,
-  bit and byte reversal, the move-wide instructions, an element to a
-  general register); `integer` (multiply and divide, shifts by a
-  register, carries,
-  the bitfield moves and their aliases, `extr`); `atomic` (the
-  exclusive and the acquire and release loads and stores, and with the
-  CPU's `lse` feature `cas`, `casp`, `swp` and the `ld<op>` and
-  `st<op>` instructions); `memory` (the unscaled and unprivileged
-  loads and stores of a byte, halfword or word, `ldnp`, `stnp`,
-  `ldpsw`, `prfm` and `prfum`); and `float` (scalar floating point on
-  s and d registers, and h ones with `fullfp16`: arithmetic, rounding,
-  `fcmp`, `fccmp`, `fcsel`, `fcvt`, `fmov` in its forms, and the
-  conversions to and from general registers, also fixed-point). A
-  floating-point immediate is operand `fimm`, a token with a fraction
-  or an exponent, which LLVM tells from an integer: `fcmp d0, #0.0`
-  assembles and `fcmp d0, #0` does not, and `fmov d0, #2` is 2.0 where
-  `fmov d0, #0x70` is the encoding of 1.0.
-  Advanced SIMD is the last family and a file of its own,
-  `codegen/aarch64/asm_simd.zig`: a table of about 330 instructions,
-  each with the shape of its operands (`Kind`: three vectors of one
-  arrangement, two, a vector and `#0`, the widening and narrowing
-  forms and their `2` forms on the high half, shifts by an immediate,
-  reductions across a vector, multiplies by an element, the crypto
-  instructions' fixed forms) and its encoding with the registers, Q
-  and the size zero, so that an instruction is a line of the table
-  and a shape is written once (`Match.one`). A shape that has a scalar
-  form (`add d0, d1, d2`, `sqshrn s0, d1, #3`) says which sizes, and
-  the scalar encoding is the vector one with two bits set; half
-  precision is the vector encoding rearranged per shape (`fpBase`) and
-  needs `fullfp16`. One mnemonic can have several lines (`cmeq` with a
-  register and with `#0`, `mul` of vectors and by an element), and the
-  first whose shape reads the operands wins. The instructions whose
-  operands decide the encoding are functions: `copy` (`mov`, `dup`,
-  `ins`, `smov` between vectors, elements, scalars and general
-  registers), `immediate` (`movi`, `mvni`, `orr`, `bic` and `fmov` of
-  eight bits, shifted by `lsl` or `msl`, or of eight bytes of zeros
-  and ones), `tbl`, `tbx` and `ext`, and `structure` (`ld1` to `ld4`,
-  `st1` to `st4` and `ld1r` to `ld4r` of a register list, which
-  `asmRegList` reads: `{v1.16b, v2.16b}`, a range `{v1.16b-v4.16b}`,
-  or one element of each, `{v1.b, v2.b}[3]`). Apple's syntax, the
-  arrangement on the mnemonic and none on the operands (`add.16b v0,
-  v1, v2`, which std's SHA-2 uses), is read where LLVM reads it, but
-  for elements (`mov.s v0[1], w1`, `ld1.b {v0}[3], [x0]`), which are
-  refused as not supported yet. When the mnemonic is one of the
-  table's and no shape reads the operands, the error says so and
-  names what to check, rather than calling the instruction
-  unsupported. bs refuses two things LLVM assembles here: `ext` from
-  a byte past the vector (`ext v0.8b, v1.8b, v2.8b, #8`, an undefined
-  instruction) and `fmov` of a hexadecimal immediate above 255. And it
-  refuses `fcmle` and its kin on half-precision scalars as LLVM does,
-  though the alias would have a meaning.
-  CodeGen's own `mov` is LLVM's too now: an immediate that one
-  instruction loads (bs took any and assembled up to four
-  instructions; `mov sp, #1` crashed bs), and registers of one width.
-  bs refuses what the architecture calls unpredictable, which LLVM
-  refuses in most forms and assembles in a few that bs refuses too: a
-  pair loaded into one register (LLVM assembles `ldnp x3, x3, [x1]`,
-  and `ldp` and `ldpsw` of one register with a write-back), a
-  write-back whose base is also loaded or stored (LLVM assembles it
-  for `ldpsw` with a post-index), and a store-exclusive whose status
-  register is also a source or the base. It also refuses a fixed-point
-  `scvtf` or `ucvtf` whose fraction bits are out of range (LLVM
-  encodes `scvtf d0, x1, #65` as `#1`).
-  The measure of this assembler is LLVM's own: every statement of
-  LLVM 22.1.8's `test/MC/AArch64` files for the base and Advanced SIMD
-  instructions (81 files, 9,430 distinct statements), each assembled by
-  bs in a naked function and by `zig cc`, bytes compared. For the
-  generic CPU LLVM takes 7,635: bs assembled 1,329 to the same bytes
-  before the string routines, ten to other bytes (`crc32` with zr,
-  `pmull` on bytes, `clrex`; fixed), 2,277 with them, 3,100 with the
-  integer, atomic, memory and floating-point families, and 6,099 with
-  Advanced SIMD, with three that differ and mean the same (`uxtw x1,
-  w2` as `mov w1, w2`, and `add w3, w4, #0, lsl #12` without the
-  shift) and 1,533 it refuses: system registers by name (940) and
-  `sys`, `tlbi` and `at` (150), operands that need a relocation (`ldr
-  x0, sym`, `#:lo12:sym`, branches to a symbol), and Apple's syntax
-  for elements. For apple_m1, which has `lse`, `fullfp16`, `rdm`,
-  `sha3` and `dotprod`, it is 6,979 of 8,538. Each family also has a
-  generated list that probes its operand combinations, most of which
-  an assembler rejects: 150,054 statements for the table's shapes
-  (every mnemonic with every shape's operands, 2,798 of which LLVM
-  takes for apple_m1), 44,240 for the functions and 43,134 for
-  Apple's syntax. bs and LLVM agree on every statement of these lists
-  but the refusals named above. The harness is not in the tree yet.
-- aarch64-linux (started 2026-11-05) runs the same CodeGen and links
-  static, non-PIE executables with the ELF linker (`Elf.Options.arch`),
-  and position-independent objects and shared objects ("Position-
-  independent code and shared libraries").
-  What differs from aarch64-macos is keyed on `ip.target ==
-  .aarch64_linux` or on the CPU's features, so aarch64-macos output
-  does not change. `.c` is Linux's AAPCS64: f128, which is `long double`
-  there, travels in a q register; each stack argument takes its own slot
-  of a multiple of 8 bytes, aligned to 8 (16 for 16-byte aligned values);
-  variadic arguments go where named ones would (`va_list` is a struct
-  there, but std's `VaList` is a compile error with upstream's LLVM
-  backend on this target, so `@cVaStart` never reaches CodeGen); `char`
-  is unsigned. An executable's thread-locals are local-exec: `mrs xN, tpidr_el0` and two
-  adds with the `aarch64_tprel_hi12`/`lo12_nc` relocations. Frames are
-  not probed (upstream's LLVM probes only on x86 off Darwin). The CPU is
-  upstream's baseline for `-target aarch64-linux`, the generic ARMv8.0
-  core, so atomics without LSE are `ldaxr`/`stlxr` loops (`atomicCas`,
-  `atomicOp`), as LLVM emits for it (16-byte ones `ldaxp`/`stlxp`
-  loops, which store the old value back after a failed compare so that
-  the read is atomic), and f16 arithmetic without
-  FEAT_FP16 calls compiler_rt (`fpType`), where `fcvt` still converts
-  halves. Builds use the cache as x86_64-linux's do (`Job.cacheable`
-  keys on the OS): the manifest's numbered link is the ELF linker's, with
-  `Elf.Options.arch` from `Incremental.arch`, and records already carry
-  aarch64's relocation kinds and unwind records. A no-change build of
-  std's tests relinks in 0.2 s against 9 s cold. The inline assembly
-  std's Linux code needs adds `msr tpidr_el0`, the shifts, and the
-  extension aliases. C sources, objects and archives link without libc
-  ("Object, archive and shared-library inputs"), and thread-local
-  externs that a C object defines are local-exec too.
+CodeGen turns one function's IR into one Atom and one `Atom.Debug`. The IR
+passes run first, then the shared SSA layer orders the blocks, allocates
+registers and shares stack slots, and the architecture lowers each
+instruction with its own code (see "Optimizing backend").
+
 - Panics are calls, as upstream: `@panic` and each failed safety check
   call the matching function of `std.lang.panic` (`integerOverflow`,
   `outOfBounds(index, len)`, `call(msg, null)`, ...), then `unreach`.
@@ -1261,6 +804,30 @@ resolved, so that the laziness rule delays fewer lowerings.
   it; `Frontend.Options.load_std` is off only in tests without a lib
   directory. std-free test programs declare a minimal root `panic`
   (`test/run/rt.zig`, `tools/conformance/bs_runner.zig`).
+- Numerics on x86_64: f32 and f64 use scalar SSE2 and f80 uses x87, as
+  upstream does. f16 and f128 arithmetic, operations SSE2 lacks (rounding,
+  fmod, transcendental functions, fma, fmin/fmax), and conversions SSE2
+  cannot do call compiler_rt. On aarch64, f16 arithmetic is native with
+  FEAT_FP16 and calls compiler_rt without it; f80 and f128 call compiler_rt.
+- Integers wider than 64 bits live in memory as 64-bit limbs, normalized
+  like narrow integers. CodeGen operates on them limb by limb, inline except
+  for 128-bit division (`__udivti3` and friends). Exactly 128-bit integers
+  are register pairs instead (`want_pair`): each backend's `int128.zig`
+  lowers addition, subtraction, bitwise operations, multiplication, constant
+  shifts, casts, comparisons and their overflow forms there.
+- Vectors in memory: bool vectors are bit-packed (element i is bit i % 8 of
+  byte i / 8), and other vectors are laid out like arrays, aligned to 16 on
+  x86_64, as upstream's x86_64 backend does without AVX. On aarch64, as in
+  LLVM's layout there, a vector is aligned to its bits in bytes rounded up to
+  a power of two, at most 16, and its size rounds up to a power of two bytes.
+  Vectors of f80, and on macOS of f128, are aligned and sized as arrays (they
+  are soft floats there). f80 is 8-byte aligned on aarch64, and f128 is
+  16-byte aligned on Linux and 8 on macOS. LLVM also bit-packs the elements
+  of integer vectors whose width is not a whole number of bytes
+  (`@Vector(4, u7)`), so those sizes still differ.
+
+#### Atoms
+
 - Output is an **Atom**, defined in `src/link/Atom.zig`:
   - stable symbol key and name, section kind, alignment. The key is the
     identity; the name is for the symbol table, upstream's qualified
@@ -1271,89 +838,334 @@ resolved, so that the laziness rule delays fewer lowerings.
     holding the kind and the index of the target in that table. The record
     is a third of the 32 bytes a full key would need, and the linker
     resolves each distinct key once per atom instead of once per use;
-  - debug info is not part of the Atom. For functions, CodeGen produces an
-    `Atom.Debug` next to it: source path, simple name, the declaration's
-    base line, and the function's DWARF line-number program fragment,
-    already encoded from the IR's `dbg_stmt` rows with lines relative to
-    the base line. Moving a declaration changes only the base line; the
-    linker copies the fragment unchanged and only writes the sequence
-    around it (start address, file index, base line, end address). The
-    linker takes these as a separate slice (`Options.debug`) sorted by the
-    index of their atom (`Debug.atom`, set by `Emit.addFunction`), so
-    layout, which walks every Atom, never loads debug data, and the debug
-    passes stream the slice in order without a pointer chase per atom.
-    Its fields are byte, `u32`, or extern-struct slices with no pointers
-    inside (extra file paths are 0-terminated in one byte slice; inline
-    calls name themselves by offset into another), so cached records
-    hand them out in place. Inlined calls come from IR markers: Sema puts
-    `dbg_inline_begin` (callee, call position) and `dbg_inline_end` around
-    each runtime inline body, whose `dbg_stmt`s are relative to the
-    callee's declaration (the end goes before the body's final `br`,
-    `ret` or trap, and after a final `switch_br` or `cond_br` whose bodies
-    return, so their code stays in the call; the backend inliner places
-    it the same way); CodeGen turns them into `Debug.inlines` records
-    and `LineProgram.switchTo` patches, and gives each the callee's stable
-    key (`Debug.inline_callees`, for the cache only). A function's unit is
-    its module's root file path. A call the backend inlined names its
-    callee's module's unit (`Inline.unit`, an index into
-    `Debug.inline_units`, 0 for the function's own); Sema's inline calls
-    inherit the unit of the code around them, as upstream's inline code
-    is its caller's. `Emit.addFunction` cuts the code in other units out
-    of the line program once (`Debug.splitForeign`): each such piece
-    gets a fragment of its own in `lines`' format (`Debug.foreign`,
-    `foreign_lines`, `foreign_patches`), cached with the function, so
-    that the linker copies and patches it as it does `lines`.
+  - an unwind record (`Atom.Unwind`, see "Debug info").
+- Debug info is not part of the Atom. For functions, CodeGen produces an
+  `Atom.Debug` next to it: source path, simple name, the declaration's
+  base line, and the function's DWARF line-number program fragment,
+  already encoded from the IR's `dbg_stmt` rows with lines relative to
+  the base line. Moving a declaration changes only the base line; the
+  linker copies the fragment unchanged and only writes the sequence
+  around it (start address, file index, base line, end address). The
+  linker takes these as a separate slice (`Options.debug`) sorted by the
+  index of their atom (`Debug.atom`, set by `Emit.addFunction`), so
+  layout, which walks every Atom, never loads debug data, and the debug
+  passes stream the slice in order without a pointer chase per atom.
+  Its fields are byte, `u32`, or extern-struct slices with no pointers
+  inside (extra file paths are 0-terminated in one byte slice; inline
+  calls name themselves by offset into another), so cached records
+  hand them out in place.
+- Inlined calls come from IR markers: Sema puts
+  `dbg_inline_begin` (callee, call position) and `dbg_inline_end` around
+  each runtime inline body, whose `dbg_stmt`s are relative to the
+  callee's declaration (the end goes before the body's final `br`,
+  `ret` or trap, and after a final `switch_br` or `cond_br` whose bodies
+  return, so their code stays in the call; the backend inliner places
+  it the same way). CodeGen turns them into `Debug.inlines` records
+  and `LineProgram.switchTo` patches, and gives each the callee's stable
+  key (`Debug.inline_callees`, for the cache only). A function's unit is
+  its module's root file path. A call the backend inlined names its
+  callee's module's unit (`Inline.unit`, an index into
+  `Debug.inline_units`, 0 for the function's own); Sema's inline calls
+  inherit the unit of the code around them, as upstream's inline code
+  is its caller's. `Emit.addFunction` cuts the code in other units out
+  of the line program once (`Debug.splitForeign`): each such piece
+  gets a fragment of its own in `lines`' format (`Debug.foreign`,
+  `foreign_lines`, `foreign_patches`), cached with the function, so
+  that the linker copies and patches it as it does `lines`.
 - The symbol key is 128 bits: a hash of the rendered unit key for
   declarations, or of the contents for anonymous constants. Atoms with equal
   keys are one symbol; the linker keeps one and rejects a key whose atoms
   differ.
-- Relocation kinds are either target-specific addresses or link-time
-  values: an integer of 1, 2, 4, or 8 bytes that the whole compilation
-  assigns to the target key, such as an error code, passed to the linker
-  rather than stored in any Atom. x86_64 addresses: absolute 64-bit,
-  PC-relative 32-bit, and TPOFF32, a thread-local's offset from the
-  thread pointer (local-exec; `Encoder.leaThreadLocal` emits upstream's
-  `mov r, fs:0; lea r, [r + sym@tpoff]`). New kinds are appended, since
-  the cache stores kinds by number. Sections: text, rodata, data, bss,
-  and thread-local tdata and tbss. aarch64 addresses: absolute 64-bit (data only; Mach-O
-  turns it into a fixup), branch26 (b, bl; a target beyond its ±128 MiB
-  is an `error[branch-range]` that names the caller and the target, since
-  bs adds no range-extension thunks: the largest program measured, the
-  zig compiler, has 48 MiB of aarch64 .text), page21 (adrp) with pageoff12
-  (add, or a load or store whose access size the linker reads from the
-  instruction), and their GOT forms, which reach an import's GOT slot and
-  are relaxed to the symbol itself when it is defined in the image, and
-  tlvp page21/pageoff12, which reach a thread-local's descriptor (Mach-O
-  TLV, whose thunk returns the variable's address), and for
-  aarch64-linux's ELF output tprel hi12/lo12, a thread-local's offset
-  from the thread pointer in two `add` immediates (local-exec, TLS
-  variant 1). aarch64
-  link-time values that fit 16 bits, such as error codes, go into a `movz`
-  or `movk` imm16 field (`aarch64_movw_value16`, Mach-O only, since bs
-  links its own output); wider ones are loaded from a constant Atom.
 - Atoms contain no InternPool indices. Constants a function needs (string
   literals, anonymous values) become their own Atoms with content-hash symbol
   keys, deduplicated by the linker.
+- Relocation kinds are either target-specific addresses or link-time
+  values: an integer of 1, 2, 4, or 8 bytes that the whole compilation
+  assigns to the target key, such as an error code, passed to the linker
+  rather than stored in any Atom. New kinds are appended, since the cache
+  stores kinds by number.
+  - x86_64 addresses: absolute 64-bit, PC-relative 32-bit, and TPOFF32, a
+    thread-local's offset from the thread pointer (local-exec;
+    `Encoder.leaThreadLocal` emits upstream's
+    `mov r, fs:0; lea r, [r + sym@tpoff]`).
+  - aarch64 addresses: absolute 64-bit (data only; Mach-O turns it into a
+    fixup); branch26 (b, bl); page21 (adrp) with pageoff12 (add, or a load
+    or store whose access size the linker reads from the instruction), and
+    their GOT forms, which reach an import's GOT slot and are relaxed to the
+    symbol itself when the image defines it; tlvp page21/pageoff12, which
+    reach a thread-local's descriptor (Mach-O TLV, whose thunk returns the
+    variable's address); and tprel hi12/lo12 for ELF, a thread-local's
+    offset from the thread pointer in two `add` immediates (local-exec, TLS
+    variant 1).
+  - A branch26 target beyond ±128 MiB is an `error[branch-range]` that names
+    the caller and the target, since bs adds no range-extension thunks. The
+    largest program measured, the zig compiler, has 48 MiB of aarch64 .text.
+  - aarch64 link-time values that fit 16 bits, such as error codes, go into a
+    `movz` or `movk` imm16 field (`aarch64_movw_value16`,
+    `Encoder.movWideValue`; only bs's own linker understands it), so an error
+    compare is `movz w16, #code; cmp wN, w16`. Wider ones are loaded from a
+    constant Atom.
+  - Sections: text, rodata, data, bss, and thread-local tdata and tbss.
+    `src/link/Atom.zig` has the shared and object kinds that PIC adds.
 - The encoders (`src/codegen/x86_64/Encoder.zig`,
   `src/codegen/aarch64/Encoder.zig`) append instructions and produce an
-  Atom's bytes and relocations; branches to local labels are patched in
+  Atom's bytes and relocations. Branches to local labels are patched in
   place and never become relocations. On aarch64, conditional branches and
-  cbz/tbz reach only labels (±1 MiB, tbz ±32 KiB), calls to other symbols
-  are `bl`, and addresses are adrp pairs. aarch64's `finish` patches every
-  label reference at once and relaxes a conditional branch that does not
-  reach into the inverted branch over a `b`, repeating until all reach;
-  labels and relocations move with the code, and CodeGen maps the offsets
-  it recorded (line rows, inline ranges, the code size) through
-  `Encoder.finalOffset` afterwards, so it builds its `LineProgram` after
-  `finish`. `adr` to a label and label-difference words (`labelDelta`)
-  serve jump tables, as x86_64's `leaLabel` and `labelDelta` do (written
-  after branch shortening, so a table needs no relocation; see
-  "Switches"). Both were checked against the system assembler (GNU
-  as for x86_64; clang's for aarch64, 32,771 instructions byte-identical,
-  including every encodable logical immediate, plus 2,748 for the
-  step-5 additions: LSE atomics, ldar/stlr, dmb, ccmp, clz/rbit/rev, cnt,
-  fused multiply-add, every fmov immediate, q-register loads and stores,
-  udf, adr, and a 1 MiB relaxation case).
+  cbz/tbz reach only labels (±1 MiB, tbz ±32 KiB); `finish` relaxes one that
+  does not reach into the inverted branch over a `b`, repeating until all
+  reach. On x86_64, `finish` shortens `jmp` and `jcc` to rel8 when in reach.
+  Labels, relocations, line rows, inline ranges and frame patches move with
+  the code; on aarch64 CodeGen maps the offsets it recorded through
+  `Encoder.finalOffset`, so it builds its `LineProgram` after `finish`.
+  `labelDelta` words, which jump tables use, are written after that, so a
+  table needs no relocation (see "Switches").
+
+#### Calling conventions
+
+**`.auto`** is private to bs: nothing outside bs calls an `.auto` function,
+so it changes freely (bs's identity is in every cache key, so callers and
+callees are regenerated together).
+
+- Values of up to 8 bytes go in one general register, of 9 to 16 bytes in
+  two consecutive ones, never split with the stack (x86_64 rdi, rsi, rdx,
+  rcx, r8, r9; aarch64 x0-x7). Floats and vectors of at most 16 bytes of
+  lanes go in vector registers (xmm0-xmm7; v0-v7). What does not fit goes in
+  the outgoing stack area at 8-byte aligned offsets.
+- On x86_64, an argument of over 16 bytes goes by reference, as one more
+  pointer argument: memory holding the value that nothing writes during the
+  call, which the callee reads in place (`Home.ind`; a `*const` copy Sema
+  makes of the parameter is that memory too). Parameters are immutable, so
+  this is the same as a copy. The caller passes a constant's own memory, a
+  by-reference parameter's pointer, a value's slot, or the memory of a
+  `*const` local whose address the callee cannot reach otherwise
+  (`sealedRef`), and copies anything else to its outgoing area, such as a
+  load whose memory the callee might write. `test/run/byref.zig` checks the
+  aliasing cases (`f(g.*)` writing `g`, `s = f(s)`) against upstream's
+  ReleaseSafe, and `test/run/arg_sealed.zig` a callee writing a `const`
+  local's source. On aarch64 such an argument is copied to the outgoing area.
+- Results come back in rax and rdx, or xmm0 (x0 and x1, or v0). Larger ones
+  go through a result pointer in rdi (x8), which on x86_64 takes the first
+  argument register.
+- The error return trace pointer goes in rax on x86_64 (free at a call: only
+  variadic C calls use al) and in x15 on aarch64. Not in x9, because
+  `___chkstk_darwin` takes the frame size there and counts it down. On
+  aarch64 an `.auto` function keeps the pointer in x15 throughout, saving it
+  only around what may write x15, so it neither stores it on entry nor
+  reloads it before each call. A function of another convention passes its
+  own trace, or null; a build without error tracing passes nothing in x15.
+- No register is callee-saved beyond the platform's, so `.auto` and C share
+  what a call clobbers.
+
+**`.c` on x86_64** follows the SysV psABI as Clang implements it (`c_abi.zig`,
+a port of upstream's `classifySystemV`), because C code comes from Clang:
+
+- Integers, bools and pointers go in GPRs (16-byte integers in register
+  pairs), f16, f32, f64 and f128 in XMM registers, f80 in memory, returned in
+  st0. Structs, unions, arrays, and vectors of up to 16 bytes are classified
+  per eightbyte (INTEGER or SSE, merged over their fields; a packed container
+  is its backing integer; an f16 field, an unaligned one or an x87 one puts
+  the value in memory). They travel in the next GPR or XMM register of each
+  class, and come back in rax:rdx, xmm0:xmm1, or mixed. Everything else is
+  MEMORY: on the stack as an argument, through a result pointer in rdi
+  (returned in rax).
+- A value that does not fit the registers Clang counts as left goes on the
+  stack whole, and so does an aggregate of one 16-byte integer, which Clang
+  hands LLVM as an `i128`, even where another would be split. Clang and LLVM
+  count differently in a few cases, so `c_abi.Free` counts as Clang and
+  `c_abi.Places` assigns as LLVM, for the caller and the callee.
+- Vectors are classified by their elements' bytes, not their 16-byte aligned
+  size: up to 4 bytes INTEGER, up to 8 SSE, up to 16 one XMM register,
+  `<1 x double>` arguments in memory. Without AVX, larger vector results come
+  back as Clang returns them (32 and 64 bytes in xmm0 and on, four f128 in
+  memory, three 8-byte elements in rax, rdx, rcx or xmm0, xmm1, st0), and
+  larger vector arguments go in memory. On the stack a vector has C's size
+  and alignment (`stackLayout`: 8 for `<1 x double>`), not Zig's.
+- A bool vector of 65 to 128 elements as an argument goes as Clang passes
+  it: each element, 0 or 1, in the next GPR while any are left, the rest in
+  8-byte slots on the stack. As a result it is MEMORY.
+- Refused with an error that names the type: vectors that Clang does not
+  pass consistently (`unsupportedVector`; driver.md, "C functions that bs
+  refuses"), and a union with an f128 whose larger members are arrays under
+  AVX (`isWideUnion`), which Clang passes in one YMM or ZMM register.
+- `va_arg` gathers a register-class aggregate from the register save area,
+  which keeps all 16 bytes of each XMM register.
+
+**`.x86_64_win`** (C's ms_abi, `winClass`, after upstream's
+`classifyWindows`) passes each argument by position in rcx, rdx, r8, r9 or
+xmm0-3, the rest on the stack above the caller's 32-byte shadow space.
+
+- Values not of size 1, 2, 4, or 8 (and f80, f128, 16-byte integers) go by
+  reference to a caller-owned copy. Results of those sizes come back in rax
+  or xmm0 (f128, 16-byte integers and vectors in xmm0, f80 in st0), others
+  through a result pointer in rcx, returned in rax.
+- Clang leaves vectors to LLVM: one element goes as it would alone (a u128 in
+  two positions or rax:rdx), others by reference. Vectors of bools, of over
+  16 bytes, and of numbers of elements that LLVM splits are refused
+  (`unsupportedWinVector`).
+- A variadic callee also gets each float argument in its position's GPR. It
+  stores rcx, rdx, r8, and r9 in its caller's home area, so its arguments are
+  in order in 8-byte slots: its `va_list` (the first field of the target's
+  `VaList`, as upstream) points past the named ones, and `@cVaArg` reads the
+  next slot, through the pointer for a value passed by reference, which
+  upstream does not support.
+- Functions bs defines with it save rsi, rdi, and xmm6-15 in frame slots with
+  plain moves. They are not in the unwind info, which only records pushed
+  GPRs.
+
+**`.c` on aarch64** is AAPCS64 in Apple's or Linux's form, classified as Clang
+does on both:
+
+- A homogeneous float aggregate (up to four members of one float type, those
+  of arrays included, which upstream leaves out, `cHfa`) goes one member per
+  v register, or whole on the stack once v0-v7 run out. Other aggregates of
+  over 16 bytes go by the address of a caller's copy.
+- A vector of at most 4 bytes goes as a u32, of at most 16 in one v register,
+  a larger one by reference; one of 64 or 128 bools as that many bool
+  arguments (`bool_split`), as Clang and LLVM lower `<N x i1>`. Variadic ones
+  are refused, since Clang's `va_arg` reads the bits. LLVM widens the
+  elements of small vector results (`cRetClass`): 2, 4, 8 or 16 bools, and 2
+  or 4 integers in up to 4 bytes, are a lane of v0 each; 3, 5, 6 or 7 bools
+  and 3 bytes a general register each; other vectors of over 8 bools are in
+  memory.
+- Apple packs stack arguments at natural alignment (float aggregates at a
+  member's, others at 8; a split bool takes 4 bytes) and takes a 16-byte
+  aligned integer from any register on. Variadic arguments all go on the
+  stack in 8-byte slots (`va_list` is a pointer). Callers extend arguments
+  narrower than 32 bits. f80 and f128, which C lacks here, go in two GPRs as
+  compiler_rt's soft-float ABI declares them.
+- Linux gives each stack argument a slot of a multiple of 8 bytes, aligned to
+  8 or 16, starts a 16-byte aligned integer at an even register, and passes
+  variadic arguments where named ones would go. f128 is `long double` and
+  travels in a q register. `char` is unsigned. `va_list` is a struct, but
+  std's `VaList` is a compile error with upstream's LLVM backend on this
+  target, so `@cVaStart` never reaches CodeGen.
+- `aarch64_preserve_none` passes integers in x20-x28 then x0-x7. Its callers
+  save and restore x19-x28 around the call, and a function using it gets no
+  allocated registers (`Ssa.no_regs`).
+
+`tools/abihunt` checks the C conventions against Clang, and upstream's
+test/c_abi runs with `run.py --c-abi`.
+
+`@call(.always_tail, ...)` places the arguments where the caller's own came
+(Sema made the two function types equal), stack ones through slots since they
+may read the caller's, passes the caller's result pointer on, pops the frame
+and branches. An argument passed by reference is refused on aarch64, as its
+copy lives in the popped frame.
+
+#### aarch64 frames and atomics
+
+- Each function keeps a frame record (`stp x29, x30, [sp, #-16]!; mov x29,
+  sp`), so compact unwind's frame mode covers it. The saved register pairs
+  follow it in the order compact unwind reads. Slots are addressed from sp
+  above a fixed outgoing argument area (the most any call needs, computed
+  before emission).
+- On macOS, frames over 4 KiB call `___chkstk_darwin` from code after the
+  body that the prologue branches to. aarch64-linux frames are not probed,
+  because upstream's LLVM probes only on x86 off Darwin. A frame of 2^24
+  bytes or more (beyond `sub sp, sp, #imm`'s reach) takes the same
+  out-of-line path on every OS and subtracts its size from x17.
+- The CPU for `-target aarch64-linux` is upstream's baseline, the generic
+  ARMv8.0 core, so atomics without LSE are `ldaxr`/`stlxr` loops
+  (`atomicCas`, `atomicOp`), as LLVM emits for it. The 16-byte ones are
+  `ldaxp`/`stlxp` loops, which store the old value back after a failed
+  compare so that the read is atomic. With LSE, atomics are `ldadd`, `swp`,
+  `cas` and so on with acquire-release, and `ldar`/`stlr` for loads and
+  stores; 16-byte ones load and store with `ldp`/`stp` and `dmb ish`
+  (FEAT_LSE2) and exchange in `caspal` loops, as LLVM lowers them for Apple
+  Silicon. The float operations other than `.Xchg` on f80 and f128 are
+  refused.
+- aarch64-linux and aarch64-macos share one CodeGen. What differs is keyed on
+  `ip.target == .aarch64_linux` or on the CPU's features. An ELF executable's
+  thread-locals, and those a C object defines, are local-exec: `mrs xN,
+  tpidr_el0` and two adds.
+
+#### aarch64 inline assembly
+
+Templates are parsed from GNU/LLVM syntax and encode to LLVM's bytes, since
+upstream's aarch64 Debug builds go through LLVM. The instructions without a
+label operand that the backend's Encoder has no use for live beside CodeGen:
+
+- `asm_insn.zig`: `encode` takes the mnemonic and the operands as CodeGen's
+  `asmOperand` parsed them and gives the word, null for an instruction that is
+  CodeGen's (`mov`, `add`, the loads and stores, branches),
+  `error.AsmUnsupported` for a form bs does not have, or `error.AsmInvalid`
+  with a message for operands LLVM rejects. It is a list of families
+  (`scalar`, `integer`, `atomic`, `memory`, `float`), each a function that
+  returns null when the mnemonic or the operands' shape is not its own, so two
+  families can share a mnemonic (`fcvtzs w0, d1` is scalar floating point's,
+  `fcvtzs v0.2d, v1.2d` Advanced SIMD's).
+- `asm_simd.zig`: Advanced SIMD as a table of about 330 instructions, each
+  with the shape of its operands (`Kind`) and its encoding with the registers,
+  Q and the size zero, so that an instruction is a line of the table and a
+  shape is written once (`Match.one`). The first line whose shape reads the
+  operands wins. When the mnemonic is one of the table's and no shape reads
+  the operands, the error says so and names what to check, rather than calling
+  the instruction unsupported.
+- `asm_sve.zig`: the SVE instructions of Arm's string routines (predicated
+  contiguous loads and stores, element counts, the `while` comparisons,
+  `ptrue`), and `add` and `sub` of whole vectors. They need the CPU's `sve`
+  feature or `.arch ...+sve` earlier in the block, as upstream. bs's own code
+  stays NEON.
+
+What the assembler promises:
+
+- Named labels (`name:`, `.Lname:`) are targets of branches and `adr` within a
+  statement (`LocalLabels.named`), and of branches in the whole module, as
+  LLVM's are: a function's own asm publishes its named labels
+  (`Emit.defineAsmLabel`; not code the backend inlined, which never defines
+  one), and a branch to a label its statement does not define becomes a
+  relocation against the extern of that name (`Encoder.labelToSym`), which
+  binds to another function's label (`Emit.asm_labels`), an export, or a
+  library's symbol. `.globl` and `.hidden` list a label in an executable's
+  .symtab (`Emit.asmLabelNames`), local when hidden, as lld lists LLVM's.
+  A label two places define binds nothing (LLVM rejects it), an `adr` to
+  another statement's label is an error, and Mach-O objects have no relocation
+  for a conditional branch.
+- Those labels are a unit's cache reference (`Manifest.Ref.Kind.asm_label`,
+  with its offset and atom), so a label that moves is an external change and
+  an edit build falls back.
+- Functions with one `linksection` are kept together in source order
+  (`Emit.link_sections`, `groupByOwner`), as LLVM keeps a section's functions,
+  so a `tbz` reaches and the distances such branches encode are LLVM's. On
+  Mach-O they are in `__text`.
+- `.p2align`, `.align` and `.balign` pad with nops (`Encoder.alignTo`) and
+  raise the function atom's alignment. Padding fixes offsets, so
+  `Encoder.finish` does not relax a branch in a function that padded: a
+  conditional branch out of range there is `error.AlignedCodeMoved`, reported
+  as a compile error.
+- Constant expressions (`AsmExpr`) have the operator precedence LLVM gives
+  them, which is GNU as's on ELF and its own on Mach-O (`1 + 2 << 3` is 17 on
+  ELF and 24 on Mach-O). Statements on a line are separated by `;` on ELF, and
+  on Mach-O by `%%` (`%%%%` in an inline template), where `;` starts a
+  comment. Container-level assembly does the same.
+- A floating-point immediate is a token with a fraction or an exponent
+  (`fimm`), which LLVM tells from an integer: `fcmp d0, #0.0` assembles and
+  `fcmp d0, #0` does not, and `fmov d0, #2` is 2.0 where `fmov d0, #0x70` is
+  the encoding of 1.0. The crypto, `crc32`, `lse` and `fullfp16` instructions
+  need their CPU feature.
+- `w` and `x` operands (v0-v31, v0-v15) take the scratch registers no value is
+  allocated first (v0-v7, v16-v19, v30, v31), then v20-v29, then v8-v15, whose
+  low halves are callee-saved and so are saved whole around the template, as
+  are the callee-saved registers the template names. `%q[x]` and `%[x].4s`
+  pick the register's form. A digit constraint ties an input to an output's
+  register.
+
+bs refuses some things LLVM assembles: what the architecture calls
+unpredictable (a pair loaded into one register, a write-back whose base is also
+loaded or stored, a store-exclusive whose status register is also a source or
+the base), `ext` from a byte past the vector, `fmov` of a hexadecimal immediate
+above 255, and a fixed-point `scvtf` or `ucvtf` whose fraction bits are out of
+range, which LLVM encodes as another number. Not supported yet: system
+registers by name beyond the ones std uses, `sys`, `tlbi` and `at`, operands
+that need a relocation (`ldr x0, sym`, `#:lo12:sym`), and Apple's syntax for
+elements (`mov.s v0[1], w1`). Apple's syntax with the arrangement on the
+mnemonic (`add.16b v0, v1, v2`), which std's SHA-2 uses, is read.
+
+LLVM's `test/MC/AArch64` files are the measure of this assembler: assemble
+each statement with bs in a naked function and with `zig cc`, and compare the
+bytes. On 2026-11-14 bs assembled 6,099 of the 7,635 base and Advanced SIMD
+statements LLVM takes for the generic CPU, all with LLVM's meaning, and refused
+the rest. The harness is not in the tree.
 
 #### x86_64 inline assembly (built 2026-11-05)
 
