@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "bs17\n2\n15\n65\n1\n253\n9\n42\n1\n6\n16\n1000\n1\n2\n7\n137\nbs7\n1\n2\nbb3\n"
+//! stdout: "bs17\n2\n15\n65\n1\n253\n9\n42\n1\n6\n16\n1000\n1\n2\n7\n137\nbs7\n1\n2\nbb3\n253\n765\n"
 //! `@import` of ZON files, with a result type (structs with defaults,
 //! arrays, slices, tuples, unions, enums, optionals, integers, floats with
 //! inf and nan) and without one (anonymous structs and tuples of comptime
@@ -35,6 +35,7 @@ const data: Data = @import("zon/data.zon");
 const Op = enum { add, sub };
 const list: []const struct { Op, []const u8, u16 } = @import("zon/list.zon");
 const fl: [4]f32 = @import("zon/fl.zon");
+const packed_data: packed struct { u: packed union { a: u8, b: i8 }, n: u8 } = @import("zon/packed.zon");
 const anon = @import("zon/data.zon");
 const anon_list = @import("zon/list.zon");
 pub fn main() void {
@@ -63,5 +64,7 @@ pub fn main() void {
     rt.printInt(anon_list.len);
     rt.print(anon_list[1][1]);
     rt.printInt(@intFromFloat(anon.ratio * 2));
+    rt.printInt(packed_data.u.a);
+    rt.printInt(@as(u16, @bitCast(packed_data)));
     rt.exit(0);
 }

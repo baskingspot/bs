@@ -767,7 +767,7 @@ fn addPrograms(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step
     const runner = if (set == .aarch64) aarch64LinuxGlibcRunner(b) orelse return else &.{};
     const io = b.graph.io;
     const files = b.addWriteFiles();
-    for ([_][]const u8{ "programs/programs.zig", "programs/stdio.zig", "run/rt.zig", "run/zon/data.zon", "run/zon/fl.zon", "run/zon/list.zon" }) |file| _ = files.addCopyFile(b.path(b.fmt("test/{s}", .{file})), b.fmt("run/{s}", .{std.mem.cutPrefix(u8, file, "programs/") orelse file["run/".len..]}));
+    for ([_][]const u8{ "programs/programs.zig", "programs/stdio.zig", "run/rt.zig", "run/zon/data.zon", "run/zon/fl.zon", "run/zon/list.zon", "run/zon/packed.zon" }) |file| _ = files.addCopyFile(b.path(b.fmt("test/{s}", .{file})), b.fmt("run/{s}", .{std.mem.cutPrefix(u8, file, "programs/") orelse file["run/".len..]}));
     const compile = b.addRunArtifact(bs);
     compile.setName(b.fmt("bs build-exe {t} programs", .{set}));
     compile.step.dependOn(first);

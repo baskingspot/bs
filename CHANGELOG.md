@@ -109,6 +109,7 @@ Changes a user of bs notices, newest first, in the
 - Errors about an operand of a builtin such as `@memset`, `@sizeOf`, `@field`, `@max` or `@extern`, about the type of a local variable and about a missing `return` in an inlined or comptime call are at the operand, the type and the return type, as in zig. For `@memset(to, x)` with a wrong `x`, bs also proposed the fix `@intCast(@memset(to, x))`.
 - `bs build-obj` takes objects of LLVM with a call graph profile (`-fprofile-use`), and leaves the profile out as zig does.
 - A root file whose `_start` is not `pub` gets the error `exported symbol collision: _start` at that function, as with zig. bs put it in `std/start.zig`.
+- An `@import` of a ZON file gives a packed union its value. bs refused it.
 
 ## [0.2.2] - 2026-12-25
 

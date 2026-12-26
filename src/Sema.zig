@@ -8326,7 +8326,6 @@ const Zon = struct {
             .@"union" => {
                 try sema.resolveLayout(z.block, z.src, ty);
                 const info = ip.structInfo(ty);
-                if (info.layout == .@"packed") return z.fail(node, "bs does not support packed unions in ZON yet", .{});
                 const name, const field_node: ?Node = switch (node.get(z.zoir)) {
                     .enum_literal => |n| .{ n.get(z.zoir), null },
                     .struct_literal => |f| blk: {
