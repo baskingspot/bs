@@ -1457,10 +1457,11 @@ fn Converter(comptime Ctx: type) type {
             const bytes = s.bytes;
             const relas = try c.sortedRelas(index);
             const arena = c.in.arena;
-            // Each record's start and length, and whether it is dropped.
-            const Rec = struct { off: usize, len: usize, drop: bool };
+            // Each record's start and length, whether it is dropped, and
+            // how many bytes before it are.
+            const Rec = struct { off: usize, len: usize, drop: bool, removed: usize };
             var recs: std.ArrayList(Rec) = .empty;
-            var dropped = false;
+            var removed: usize = 0;
             var off: usize = 0;
             var ri: usize = 0;
             while (bytes.len - off >= 4) {
@@ -1477,44 +1478,37 @@ fn Converter(comptime Ctx: type) type {
                         .atom => false,
                         else => true,
                     };
-                    dropped = dropped or drop;
                 }
-                try recs.append(arena, .{ .off = off, .len = 4 + len, .drop = drop });
+                try recs.append(arena, .{ .off = off, .len = 4 + len, .drop = drop, .removed = removed });
                 off += 4 + len;
+                if (drop) removed += 4 + len;
             }
             // Without dropped records, the section is copied as it is.
-            var kept: []u8 = &.{};
-            if (dropped) kept = try arena.alloc(u8, off);
-            var at: usize = 0;
-            var removed: usize = 0;
+            const kept: ?[]u8 = if (removed != 0) try arena.alloc(u8, off - removed) else null;
             ri = 0;
             for (recs.items) |rec| {
                 while (ri < relas.len and relas[ri].r_offset < rec.off) ri += 1;
-                if (rec.drop) {
-                    removed += rec.len;
-                    continue;
-                }
-                if (dropped) {
-                    @memcpy(kept[at..][0..rec.len], bytes[rec.off..][0..rec.len]);
+                if (rec.drop) continue;
+                if (kept) |k| {
+                    const out = k[rec.off - rec.removed ..][0..rec.len];
+                    @memcpy(out, bytes[rec.off..][0..rec.len]);
                     // An FDE's CIE pointer spans the records dropped
                     // between them.
                     const id = std.mem.readInt(u32, bytes[rec.off + 4 ..][0..4], .little);
                     if (id != 0) {
-                        if (id > rec.off + 4) return c.fail("{s}: an FDE of .eh_frame points before the section", .{o.path});
-                        const cie = rec.off + 4 - id;
-                        var gap: usize = 0;
-                        for (recs.items) |other| {
-                            if (other.off >= cie and other.off < rec.off and other.drop) gap += other.len;
-                        }
-                        std.mem.writeInt(u32, kept[at + 4 ..][0..4], @intCast(id - gap), .little);
+                        const cie = std.sort.binarySearch(Rec, recs.items, @as(usize, rec.off + 4) -% id, struct {
+                            fn order(at: usize, r: Rec) std.math.Order {
+                                return std.math.order(at, r.off);
+                            }
+                        }.order) orelse return c.fail("{s}: the FDE at offset {d} of .eh_frame points at no record", .{ o.path, rec.off });
+                        std.mem.writeInt(u32, out[4..8], @intCast(id - (rec.removed - recs.items[cie].removed)), .little);
                     }
                 }
                 while (ri < relas.len and relas[ri].r_offset < rec.off + rec.len) : (ri += 1) {
-                    try c.inputReloc(index, relocs, relas[ri], relas[ri].r_offset - removed, 0);
+                    try c.inputReloc(index, relocs, relas[ri], relas[ri].r_offset - rec.removed, 0);
                 }
-                at += rec.len;
             }
-            s.bytes = if (dropped) kept[0..at] else bytes[0..off];
+            s.bytes = kept orelse bytes[0..off];
             for (relocs.items) |r| switch (r.kind) {
                 .pc32, .pc64, .abs64, .abs32 => {},
                 else => if (r.addend != 0 or (r.kind != .const32 and r.kind != .const64))
