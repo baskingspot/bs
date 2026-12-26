@@ -37,6 +37,7 @@ Changes a user of bs notices, newest first, in the
 - The error for `.a` where a union's field `a` needs a value names the union's tag type, as zig's does: `coercion from enum '@typeInfo(m.U).@"union".tag_type.?' to union 'm.U' must initialize 'u32' field 'a'`. bs named `@EnumLiteral()`.
 - `@Enum`, `@Struct` and `@Union` check field names, and `@Enum` its tag type and values, when the type is used, as with zig. An unused `@Enum(u0, .exhaustive, &.{}, &.{})` was an error.
 - x86_64 inline assembly takes port I/O (`in`, `out`, `ins`, `outs`), `rdmsr`, `wrmsr`, `rdpmc`, `invd`, `invlpg`, `clts`, `swapgs`, `iretq`, `lretq`, `sysenter`, `clac`, `stac`, `int1` and the FS and GS base instructions.
+- Linux objects with 65,280 or more sections link, as GCC and Clang write for C++ files with very many templates. bs called them invalid.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

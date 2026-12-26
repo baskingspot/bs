@@ -207,8 +207,8 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
         for (o.syms, 0..) |sym, s| {
             if (s == 0) continue;
             const bind = sym.st_bind();
-            const shndx = sym.st_shndx;
-            const in_section = shndx != elf.SHN_UNDEF and shndx < elf.SHN_LORESERVE;
+            const shndx = o.symSection(s);
+            const in_section = shndx != elf.SHN_UNDEF and shndx < ElfInput.first_reserved;
             if (s < o.first_global) {
                 // Section symbols map through `relocTarget`.
                 if (sym.st_type() == elf.STT_SECTION) continue;
@@ -245,7 +245,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             }
             // GCC's unique globals may repeat, as weak ones.
             const weak = bind == elf.STB_WEAK or bind == elf.STB_GNU_UNIQUE;
-            if (shndx == elf.SHN_COMMON) {
+            if (shndx == ElfInput.common_section) {
                 // It replaces a weak definition, as in `ElfInput.define`.
                 if (g.defined and !g.weak_def) continue;
                 g.sym.st_size = if (g.common) @max(g.sym.st_size, sym.st_size) else sym.st_size;
@@ -267,7 +267,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             g.path = o.path;
             g.sym.st_info = sym.st_info;
             g.sym.st_size = sym.st_size;
-            g.sym.st_shndx = if (in_section) @intCast(sectionIndex(kept_groups.items.len, place[oi][shndx])) else shndx;
+            g.sym.st_shndx = if (in_section) @intCast(sectionIndex(kept_groups.items.len, place[oi][shndx])) else sym.st_shndx;
             g.sym.st_value = sym.st_value +% if (in_section) base[oi][shndx] else 0;
         }
     }
@@ -304,19 +304,20 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 if (s >= o.syms.len) return invalid(arena, diag, o, try arena.print("relocation against symbol {d} of section '{s}', which does not exist", .{ s, o.sectionName(target) }));
                 if (s != 0) {
                     const isym = o.syms[s];
+                    const section = o.symSection(s);
                     const mapped = sym_map[oi][s];
                     if (mapped & global_bit != 0) {
                         sym = first_global + (mapped & ~global_bit);
                     } else if (mapped != 0) {
                         sym = mapped;
-                    } else if (isym.st_type() == elf.STT_SECTION and isym.st_shndx < o.shdrs.len and place[oi][isym.st_shndx] != unmapped) {
-                        sym = 1 + place[oi][isym.st_shndx];
-                        addend +%= @bitCast(isym.st_value +% base[oi][isym.st_shndx]);
+                    } else if (isym.st_type() == elf.STT_SECTION and section < o.shdrs.len and place[oi][section] != unmapped) {
+                        sym = 1 + place[oi][section];
+                        addend +%= @bitCast(isym.st_value +% base[oi][section]);
                     } else if (!alloc) {
                         // A dropped section's: nothing.
                         addend = 0;
                     } else {
-                        return unsupported("{s}: section '{s}' refers to dropped section '{s}'", arena, diag, .{ o.path, o.sectionName(target), if (isym.st_shndx < o.shdrs.len) o.sectionName(isym.st_shndx) else "?" });
+                        return unsupported("{s}: section '{s}' refers to dropped section '{s}'", arena, diag, .{ o.path, o.sectionName(target), if (section < o.shdrs.len) o.sectionName(section) else "?" });
                     }
                 }
                 out.relas.appendAssumeCapacity(.{

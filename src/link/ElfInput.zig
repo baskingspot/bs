@@ -121,6 +121,9 @@ pub const Object = struct {
     keys: []SymbolKey,
     shdrs: []align(1) const elf.Elf64_Shdr,
     syms: []align(1) const elf.Elf64_Sym,
+    /// Per symbol: its section where that needs more than 16 bits
+    /// (SHT_SYMTAB_SHNDX), or empty. Read it with `symSection`.
+    wide_sections: []align(1) const u32,
     strtab: []const u8,
     shstrtab: []const u8,
     first_global: u32,
@@ -154,6 +157,15 @@ pub const Object = struct {
         return std.mem.sliceTo(o.shstrtab[o.shdrs[index].sh_name..], 0);
     }
 
+    /// The index of the section that defines symbol `s`, SHN_UNDEF, or
+    /// from `first_reserved` on a reserved index such as `abs_section`.
+    /// Those are above every section, which SHN_ABS is not.
+    pub fn symSection(o: *const Object, s: usize) u32 {
+        const index = o.syms[s].st_shndx;
+        if (index == shn_xindex) return o.wide_sections[s];
+        return if (index >= elf.SHN_LORESERVE) reserved(index) else index;
+    }
+
     /// The words of section group `sh`: its flags, then its sections.
     pub fn group(o: *const Object, sh: elf.Elf64_Shdr) []align(1) const u32 {
         return std.mem.bytesAsSlice(u32, o.bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size)]);
@@ -163,7 +175,8 @@ pub const Object = struct {
     /// an old LLVM made the symbol a section's, which has no name.
     pub fn groupSignature(o: *const Object, sh: elf.Elf64_Shdr) []const u8 {
         const sym = o.syms[sh.sh_info];
-        return if (sym.st_type() == elf.STT_SECTION and sym.st_shndx < o.shdrs.len) o.sectionName(sym.st_shndx) else o.symName(sym);
+        const section = o.symSection(sh.sh_info);
+        return if (sym.st_type() == elf.STT_SECTION and section < o.shdrs.len) o.sectionName(section) else o.symName(sym);
     }
 
     pub fn sectionBytes(o: *const Object, index: usize) []const u8 {
@@ -186,6 +199,16 @@ pub const Object = struct {
         return relas.items;
     }
 };
+
+/// In `st_shndx` and `e_shstrndx`: the index is elsewhere.
+const shn_xindex = 0xffff;
+
+fn reserved(index: u16) u32 {
+    return 0xffff_0000 | @as(u32, index);
+}
+pub const first_reserved = reserved(elf.SHN_LORESERVE);
+pub const abs_section = reserved(elf.SHN_ABS);
+pub const common_section = reserved(elf.SHN_COMMON);
 
 /// Whether a symbol of visibility `vis` (`visibility`'s values) is local
 /// to the output: STV_INTERNAL or STV_HIDDEN.
@@ -230,7 +253,9 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         .aarch64 => .AARCH64,
     })) return error.InvalidObject;
     if (eh.e_shentsize != @sizeOf(elf.Elf64_Shdr)) return error.InvalidObject;
-    const sh_end = std.math.add(u64, eh.e_shoff, @as(u64, eh.e_shnum) * @sizeOf(elf.Elf64_Shdr)) catch return error.InvalidObject;
+    const n_sections = try Archive.sectionCount(bytes, eh);
+    if (n_sections >= first_reserved) return error.InvalidObject;
+    const sh_end = std.math.add(u64, eh.e_shoff, n_sections * @sizeOf(elf.Elf64_Shdr)) catch return error.InvalidObject;
     if (sh_end > bytes.len) return error.InvalidObject;
     const shdrs = std.mem.bytesAsSlice(elf.Elf64_Shdr, bytes[@intCast(eh.e_shoff)..@intCast(sh_end)]);
     for (shdrs) |sh| {
@@ -251,6 +276,7 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         .keys = &.{},
         .shdrs = shdrs,
         .syms = &.{},
+        .wide_sections = &.{},
         .strtab = "",
         .shstrtab = undefined,
         .first_global = 0,
@@ -261,7 +287,7 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         .kinds = &.{},
         .pieces = &.{},
     };
-    o.shstrtab = try stringTable(&o, eh.e_shstrndx);
+    o.shstrtab = try stringTable(&o, if (eh.e_shstrndx == shn_xindex and shdrs.len != 0) shdrs[0].sh_link else eh.e_shstrndx);
     @memset(o.discarded, false);
     for (shdrs) |sh| {
         if (sh.sh_name >= o.shstrtab.len) return error.InvalidObject;
@@ -271,8 +297,14 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         o.strtab = try stringTable(&o, sh.sh_link);
         o.first_global = sh.sh_info;
     }
+    for (shdrs) |sh| {
+        if (sh.sh_type != elf.SHT_SYMTAB_SHNDX) continue;
+        if (sh.sh_size != o.syms.len * 4) return error.InvalidObject;
+        o.wide_sections = std.mem.bytesAsSlice(u32, bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size)]);
+    }
     for (o.syms, 0..) |sym, i| {
-        if (sym.st_shndx != elf.SHN_UNDEF and sym.st_shndx < elf.SHN_LORESERVE and sym.st_shndx >= shdrs.len) return error.InvalidObject;
+        if (sym.st_shndx == shn_xindex and (o.wide_sections.len == 0 or o.wide_sections[i] >= shdrs.len)) return error.InvalidObject;
+        if (sym.st_shndx < elf.SHN_LORESERVE and sym.st_shndx >= shdrs.len) return error.InvalidObject;
         if (sym.st_name >= o.strtab.len or isGlobal(sym) != (i >= o.first_global)) return error.InvalidObject;
         if (sym.st_shndx == elf.SHN_COMMON and (sym.st_value == 0 or sym.st_value > std.math.maxInt(u32) or sym.st_size > max_size)) return error.InvalidObject;
     }
@@ -380,7 +412,8 @@ fn define(in: *ElfInput, index: u32) Error!void {
             const v = try in.visibility.getOrPut(in.arena, name);
             if (!v.found_existing or vis < v.value_ptr.*) v.value_ptr.* = vis;
         }
-        if (sym.st_shndx == elf.SHN_UNDEF or (sym.st_shndx < elf.SHN_LORESERVE and obj.discarded[sym.st_shndx])) {
+        const section = obj.symSection(s);
+        if (section == elf.SHN_UNDEF or (section < first_reserved and obj.discarded[section])) {
             if (bind != elf.STB_WEAK and !in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
             continue;
         }
@@ -589,8 +622,8 @@ pub const undefined_weak_key: SymbolKey = .fromName("obj:undefined-weak");
 /// absolute symbol or one of a section that the link drops.
 fn symTarget(in: *ElfInput, o: *const Object, s: u32, addend: i64) Allocator.Error!?Target {
     const sym = o.syms[s];
-    const shndx = sym.st_shndx;
-    if (shndx == elf.SHN_ABS or shndx >= elf.SHN_LORESERVE or shndx == elf.SHN_UNDEF) return null;
+    const shndx = o.symSection(s);
+    if (shndx >= first_reserved or shndx == elf.SHN_UNDEF) return null;
     // An indirect function is its stub, the address calls and pointers
     // use, as upstream's canonical PLT entry.
     if (sym.st_type() == elf.STT_GNU_IFUNC and in.dynamic) return .{ .key = (try in.ifuncAtoms(o, s)).stub.key, .offset = 0 };
@@ -618,7 +651,7 @@ fn ifuncAtoms(in: *ElfInput, o: *const Object, s: u32) Allocator.Error!struct { 
         &[_]u8{ 0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6, 0x00, 0x00, 0x20, 0xd4 } // ... brk #0
     else
         &[_]u8{ 0xff, 0x25, 0, 0, 0, 0, 0xcc, 0xcc };
-    const resolver = sectionTarget(o, sym.st_shndx, sym.st_value);
+    const resolver = sectionTarget(o, o.symSection(s), sym.st_value);
     const slot_targets = try in.arena.dupe(SymbolKey, &.{resolver.key});
     const slot_relocs = try in.arena.dupe(Atom.Reloc, &.{.init(0, if (a64) .aarch64_irelative else .x86_64_irelative, 0, @intCast(resolver.offset))});
     const slot: Atom = .{ .key = .fromContents(.data, .@"8", zeros, slot_targets, slot_relocs), .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = slot_targets, .relocs = slot_relocs, .zero_fill = 0, .unwind = .none };
@@ -782,8 +815,9 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
             // section, so that the atom's symbol has the symbol's size;
             // a hidden one stays a symbol of its own, with its visibility
             // (`Elf.LocalSymbol.visibility`).
-            if (sym.st_value == 0 and sym.st_shndx != elf.SHN_UNDEF and sym.st_shndx < o.shdrs.len and
-                sym.st_size == o.shdrs[sym.st_shndx].sh_size and !hidden(in.visibility.get(o.symName(sym)) orelse 0)) c.names[sym.st_shndx] = @intCast(s);
+            const section = o.symSection(s);
+            if (sym.st_value == 0 and section != elf.SHN_UNDEF and section < o.shdrs.len and
+                sym.st_size == o.shdrs[section].sh_size and !hidden(in.visibility.get(o.symName(sym)) orelse 0)) c.names[section] = @intCast(s);
         }
         c.whole = try arena.realloc(c.whole, o.shdrs.len);
         @memset(c.whole, false);
@@ -799,7 +833,7 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
         // and slots where the loader calls the resolvers, else refused
         // rather than linked as the resolvers.
         for (o.syms, 0..) |sym, s_index| if (sym.st_type() == elf.STT_GNU_IFUNC and sym.st_shndx != elf.SHN_UNDEF and
-            sym.st_shndx < o.shdrs.len and !o.discarded[sym.st_shndx])
+            o.symSection(s_index) < o.shdrs.len and !o.discarded[o.symSection(s_index)])
         {
             if (!in.dynamic) {
                 try in.errors.append(arena, try arena.print("{s}: bs links GNU indirect functions (STT_GNU_IFUNC, from __attribute__((ifunc)) or __attribute__((target_clones))) only into executables that link libc and shared libraries, whose loader calls their resolvers: {s}", .{ o.path, o.symName(sym) }));
@@ -814,7 +848,8 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
             // Assembly labels are STT_NOTYPE; the assembler's own `.L`
             // labels stay out, as upstream's.
             if (ty != elf.STT_FUNC and ty != elf.STT_OBJECT and ty != elf.STT_TLS and ty != elf.STT_NOTYPE) continue;
-            if (sym.st_shndx >= o.shdrs.len or !c.whole[sym.st_shndx]) continue;
+            const section = o.symSection(s_index);
+            if (section >= o.shdrs.len or !c.whole[section]) continue;
             const name = o.symName(sym);
             if (name.len == 0 or std.mem.startsWith(u8, name, ".L")) continue;
             // A global's merged visibility, a local's own.
@@ -825,8 +860,8 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
                 if (sym.st_bind() == elf.STB_WEAK) .weak else .global
             else
                 .local;
-            if (bind == .local and c.names[sym.st_shndx] == s_index) continue;
-            const at = sectionTarget(o, sym.st_shndx, sym.st_value);
+            if (bind == .local and c.names[section] == s_index) continue;
+            const at = sectionTarget(o, section, sym.st_value);
             try symbols.append(arena, .{ .name = name, .atom = at.key, .offset = at.offset, .size = sym.st_size, .bind = bind, .visibility = @fromBackingInt(@intCast(vis)) });
         }
     }
@@ -1130,6 +1165,55 @@ test "damaged objects" {
     try damagedObjects(@embedFile("elf_input_every_aarch64.o"), .aarch64);
 }
 
+/// `object` with `shift` empty sections before its own, so that their
+/// indices need the forms for more than 16 bits.
+fn withSectionsBefore(arena: Allocator, object: []const u8, shift: u32) ![]u8 {
+    var eh = std.mem.bytesToValue(elf.Elf64_Ehdr, object[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const shdrs = try arena.alloc(elf.Elf64_Shdr, eh.e_shnum);
+    @memcpy(std.mem.sliceAsBytes(shdrs), object[@intCast(eh.e_shoff)..][0 .. shdrs.len * @sizeOf(elf.Elf64_Shdr)]);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, object);
+    var wide: elf.Elf64_Shdr = std.mem.zeroes(elf.Elf64_Shdr);
+    for (shdrs, 0..) |*sh, i| {
+        const bytes: []u8 = if (sh.sh_type == elf.SHT_NOBITS) &.{} else out.items[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size)];
+        if (sh.sh_link != 0) sh.sh_link += shift;
+        switch (sh.sh_type) {
+            elf.SHT_RELA => sh.sh_info += shift,
+            elf.SHT_GROUP => for (std.mem.bytesAsSlice(u32, bytes)[1..]) |*m| {
+                m.* += shift;
+            },
+            elf.SHT_SYMTAB => {
+                const syms = std.mem.bytesAsSlice(elf.Elf64_Sym, bytes);
+                const table = try arena.alloc(u32, syms.len);
+                for (syms, table) |*sym, *section| {
+                    const own = sym.st_shndx != 0 and sym.st_shndx < elf.SHN_LORESERVE;
+                    section.* = if (own) sym.st_shndx + shift else 0;
+                    if (own) sym.st_shndx = 0xffff;
+                }
+                wide.sh_type = elf.SHT_SYMTAB_SHNDX;
+                wide.sh_link = @intCast(i + shift);
+                wide.sh_size = table.len * 4;
+                wide.sh_entsize = 4;
+                wide.sh_offset = out.items.len;
+                try out.appendSlice(arena, std.mem.sliceAsBytes(table));
+            },
+            else => {},
+        }
+    }
+    const before = try arena.alloc(elf.Elf64_Shdr, shift + 1);
+    @memset(before, std.mem.zeroes(elf.Elf64_Shdr));
+    before[0].sh_size = shift + shdrs.len + 1;
+    before[0].sh_link = eh.e_shstrndx + shift;
+    eh.e_shoff = out.items.len;
+    eh.e_shnum = 0;
+    eh.e_shstrndx = 0xffff;
+    try out.appendSlice(arena, std.mem.sliceAsBytes(before));
+    try out.appendSlice(arena, std.mem.sliceAsBytes(shdrs[1..]));
+    try out.appendSlice(arena, std.mem.asBytes(&wide));
+    @memcpy(out.items[0..@sizeOf(elf.Elf64_Ehdr)], std.mem.asBytes(&eh));
+    return out.items;
+}
+
 fn damagedObjects(every: []const u8, arch: Atom.Unwind.Arch) !void {
     const Ctx = struct {
         const Self = @This();
@@ -1153,30 +1237,34 @@ fn damagedObjects(every: []const u8, arch: Atom.Unwind.Arch) !void {
         }
     };
     const Link = struct {
-        /// Whether the object links.
-        fn f(arena: Allocator, bytes: []const u8, cpu: Atom.Unwind.Arch) !bool {
+        /// The image the object links to, or null if it does not.
+        fn f(arena: Allocator, bytes: []const u8, cpu: Atom.Unwind.Arch) !?[]const u8 {
             var in: ElfInput = .init(arena);
             in.arch = cpu;
-            in.addObject("every.o", bytes) catch |err| return if (err == error.InvalidObject) false else err;
+            in.addObject("every.o", bytes) catch |err| return if (err == error.InvalidObject) null else err;
             try in.pull(&.{}, Ctx{});
             const c = try in.convert(Ctx{});
-            if (in.errors.items.len != 0) return false;
+            if (in.errors.items.len != 0) return null;
             var atoms: std.ArrayList(Atom) = .empty;
             try atoms.append(arena, .{ .key = .fromName("once"), .name = "external", .section = .text, .alignment = .@"1", .bytes = &.{0xc3}, .targets = &.{}, .relocs = &.{}, .zero_fill = 0, .unwind = .none });
             // The image is in memory here.
-            for (c.atoms) |a| if (a.alignment.toByteUnits() > 1 << 16) return true;
+            for (c.atoms) |a| if (a.alignment.toByteUnits() > 1 << 16) return "";
             try atoms.appendSlice(arena, c.atoms);
             var diag: Elf.Diagnostic = .{};
-            _ = Elf.emit(arena, testing.io, atoms.items, .{ .arch = cpu, .entry = null, .threads = 1, .diag = &diag, .values = c.values, .local_symbols = c.symbols, .input_sections = c.sections }) catch |err| switch (err) {
-                error.RelocationOverflow, error.InvalidRelocation, error.InvalidInput, error.AlignmentTooLarge, error.OutOfMemory => return false,
+            return Elf.emit(arena, testing.io, atoms.items, .{ .arch = cpu, .entry = null, .threads = 1, .diag = &diag, .values = c.values, .local_symbols = c.symbols, .input_sections = c.sections }) catch |err| switch (err) {
+                error.RelocationOverflow, error.InvalidRelocation, error.InvalidInput, error.AlignmentTooLarge, error.OutOfMemory => return null,
                 else => return err,
             };
-            return true;
         }
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expect(try Link.f(arena_state.allocator(), every, arch));
+    const image = try Link.f(arena_state.allocator(), every, arch);
+    try testing.expect(image != null);
+    // Section indices past 16 bits change nothing. The first section's is
+    // what SHN_ABS is in 16 bits.
+    const many = try withSectionsBefore(arena_state.allocator(), every, elf.SHN_ABS - 1);
+    try testing.expectEqualSlices(u8, image.?, (try Link.f(arena_state.allocator(), many, arch)).?);
 
     const o = try parseObjectFor(arena_state.allocator(), "", every, arch);
     const shoff = @intFromPtr(o.shdrs.ptr) - @intFromPtr(o.bytes.ptr);
@@ -1211,7 +1299,7 @@ fn damagedObjects(every: []const u8, arch: Atom.Unwind.Arch) !void {
             damage(random, bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]]);
         }
         const len = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else bytes.len;
-        const links = try Link.f(arena_state.allocator(), bytes[0..len], arch);
+        const links = try Link.f(arena_state.allocator(), bytes[0..len], arch) != null;
         linked += @intFromBool(links);
         // `build-obj` of the object is an error, or another object.
         var diag: []const u8 = "";
@@ -1222,7 +1310,7 @@ fn damagedObjects(every: []const u8, arch: Atom.Unwind.Arch) !void {
             if (std.mem.find(u8, diag, "FDE points at no record") != null) try testing.expect(!links);
             continue;
         };
-        const again = try Link.f(arena_state.allocator(), merged, arch);
+        const again = try Link.f(arena_state.allocator(), merged, arch) != null;
         if (seed % 2 == 0) try testing.expectEqual(links, again);
     }
     // Neither every object nor none.
@@ -1464,9 +1552,9 @@ fn Converter(comptime Ctx: type) type {
                 if (unwind and bind != elf.STB_WEAK) try c.undefinedSymbol(o.symName(sym));
                 return .none;
             }
-            const shndx = sym.st_shndx;
-            if (shndx == elf.SHN_ABS) return .{ .constant = sym.st_value +% plus };
-            if (shndx == elf.SHN_UNDEF or shndx >= elf.SHN_LORESERVE) return .none;
+            const shndx = o.symSection(s);
+            if (shndx == abs_section) return .{ .constant = sym.st_value +% plus };
+            if (shndx == elf.SHN_UNDEF or shndx >= first_reserved) return .none;
             if (c.input_of[shndx] != no_input) return .{ .section = .{ .index = c.input_of[shndx], .offset = sym.st_value } };
             if (o.discarded[shndx]) return .none;
             return if (try c.in.symTarget(o, s, addend)) |t| .{ .atom = t } else .none;
@@ -1626,16 +1714,17 @@ fn Converter(comptime Ctx: type) type {
                 return null;
             }
             if (sym.st_shndx == elf.SHN_ABS) return try c.absolute(sym.st_value);
-            if (sym.st_shndx == elf.SHN_UNDEF or sym.st_shndx >= elf.SHN_LORESERVE) {
+            const shndx = o.symSection(s);
+            if (shndx == elf.SHN_UNDEF or shndx >= first_reserved) {
                 try c.fail("{s}: relocation against local symbol {d} with section index {d}", .{ o.path, s, sym.st_shndx });
                 return null;
             }
-            if (o.discarded[sym.st_shndx] or o.kinds[sym.st_shndx] == null) {
-                try c.fail("{s}: relocation against discarded or unallocated section '{s}'", .{ o.path, o.sectionName(sym.st_shndx) });
+            if (o.discarded[shndx] or o.kinds[shndx] == null) {
+                try c.fail("{s}: relocation against discarded or unallocated section '{s}'", .{ o.path, o.sectionName(shndx) });
                 return null;
             }
             return try c.in.symTarget(o, s, addend) orelse {
-                try c.fail("{s}: relocation into the middle of nothing in merged section '{s}'", .{ o.path, o.sectionName(sym.st_shndx) });
+                try c.fail("{s}: relocation into the middle of nothing in merged section '{s}'", .{ o.path, o.sectionName(shndx) });
                 return null;
             };
         }

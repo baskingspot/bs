@@ -234,7 +234,7 @@ fn header(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8, size: u64) 
 fn definedSymbols(gpa: Allocator, obj: []const u8, names: *std.ArrayList(u8), count: *u64) !void {
     if (obj.len < @sizeOf(elf.Elf64_Ehdr)) return error.InvalidObject;
     const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, obj[0..@sizeOf(elf.Elf64_Ehdr)]);
-    for (0..eh.e_shnum) |i| {
+    for (0..@intCast(try sectionCount(obj, eh))) |i| {
         const sh = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff +| i * @sizeOf(elf.Elf64_Shdr));
         if (sh.sh_type != elf.SHT_SYMTAB) continue;
         const strtab = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff +| @as(u64, sh.sh_link) * @sizeOf(elf.Elf64_Shdr));
@@ -250,6 +250,13 @@ fn definedSymbols(gpa: Allocator, obj: []const u8, names: *std.ArrayList(u8), co
             count.* += 1;
         }
     }
+}
+
+/// The number of sections of ELF object `obj` with header `eh`. From
+/// SHN_LORESERVE on, it is in the null section instead of the header.
+pub fn sectionCount(obj: []const u8, eh: elf.Elf64_Ehdr) error{InvalidObject}!u64 {
+    if (eh.e_shnum != 0 or eh.e_shoff == 0) return eh.e_shnum;
+    return (try readAt(elf.Elf64_Shdr, obj, eh.e_shoff)).sh_size;
 }
 
 fn readAt(comptime T: type, bytes: []const u8, offset: u64) !T {
