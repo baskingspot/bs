@@ -686,6 +686,18 @@ pub fn planRetCalls(cg: anytype) Error!void {
         // through a block result, which is not a chain.
         if (ok) try chains.append(cg.gpa, .{ .ret_val = o, .call = c, .lo = def[@backingInt(c)], .hi = hi, .ok = true });
     }
+    // The result's own alloc is read until the `ret`s of its loads, which
+    // may come long before them (`rvoEarlyLoad`).
+    var rvo_end: u32 = 0;
+    if (cg.rvo_alloc) |a| {
+        rvo_end = end[@backingInt(a)];
+        for (f.layout.items) |block| {
+            const b = f.blocks.items[@backingInt(block)];
+            if (b.term.tag != .ret) continue;
+            const l = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
+            if (tags[@backingInt(l)] == .load) rvo_end = @max(rvo_end, end[@backingInt(l)]);
+        }
+    }
     for (chains.items, 0..) |*x, i| {
         for (chains.items[i + 1 ..]) |*y| {
             if (x.call == y.call) continue;
@@ -694,7 +706,7 @@ pub fn planRetCalls(cg: anytype) Error!void {
                 y.ok = false;
             }
         }
-        if (cg.rvo_alloc) |a| if (x.lo <= end[@backingInt(a)] and def[@backingInt(a)] <= x.hi) {
+        if (cg.rvo_alloc) |a| if (x.lo <= rvo_end and def[@backingInt(a)] <= x.hi) {
             x.ok = false;
         };
         // Nor as an aggregate built in the result's memory (`retInPlace`).
