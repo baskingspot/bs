@@ -291,21 +291,31 @@ pub const Options = struct {
     }
 };
 
-/// The arguments a response file lists (`@file`, as upstream reads the
-/// ones `zig build` writes for long command lines): whitespace-separated,
-/// double-quoted with `\` escapes.
-fn readResponseFile(arena: Allocator, io: Io, path: []const u8) ![]const []const u8 {
-    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 30)) catch |err| diag.fatal("unable to read response file '{s}': {t}", .{ path, err });
+/// The arguments a response file (`@file`) lists: separated by whitespace,
+/// quoted with `"` or `'`, with `\` before a character that stands for
+/// itself, and with comments from `#` to the end of the line, where an
+/// argument could start. `zig build` writes long command lines so, quoted
+/// with `"`. Upstream reads `\` differently: it keeps two that no quote
+/// follows, so it gets another argument than `zig build` was given.
+fn parseResponseFile(arena: Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var k: usize = 0;
     while (true) {
         while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
         if (k == text.len) break;
+        if (text[k] == '#') {
+            k = std.mem.findScalarPos(u8, text, k, '\n') orelse text.len;
+            continue;
+        }
         var arg: std.ArrayList(u8) = .empty;
-        var quoted = false;
-        while (k < text.len and (quoted or !std.ascii.isWhitespace(text[k]))) : (k += 1) {
+        var quote: ?u8 = null;
+        while (k < text.len and (quote != null or !std.ascii.isWhitespace(text[k]))) : (k += 1) {
             switch (text[k]) {
-                '"' => quoted = !quoted,
+                '"', '\'' => |c| if (quote == null) {
+                    quote = c;
+                } else if (quote == c) {
+                    quote = null;
+                } else try arg.append(arena, c),
                 '\\' => if (k + 1 < text.len) {
                     k += 1;
                     try arg.append(arena, text[k]);
@@ -346,8 +356,8 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-feach-lib-rpath"},               .{"-fno-each-lib-rpath"},
     .{"-fno-lto"},                       .{"-fno-sanitize-coverage-trace-pc-guard"},
     .{"-fincremental"},                  .{"-fno-incremental"},
-    .{"--debug-rt"},                     .{"-femit-bin"},
-    .{"--compress-debug-sections=none"}, .{"-fno-dll-export-fns"},
+    .{"--debug-rt"},                     .{"-fno-dll-export-fns"},
+    .{"--compress-debug-sections=none"},
     .{"-fno-sanitize-thread"},           .{"-fno-emit-implib"},
     .{"-fno-emit-llvm-bc"},              .{"-fno-emit-llvm-ir"},
     .{"-fno-emit-h"},
@@ -412,6 +422,12 @@ fn addInclude(arena: Allocator, argv: *std.ArrayList([]const u8), seen: *std.Str
     try argv.append(arena, arg);
     if (!joined) try argv.append(arena, dir);
 }
+
+/// Files that upstream takes on the command line and bs does not.
+const foreign_extensions: std.StaticStringMap(void) = .initComptime(.{
+    .{".h"},   .{".hh"},  .{".hpp"}, .{".hxx"}, .{".hm"},  .{".hmm"},
+    .{".def"}, .{".obj"}, .{".lib"}, .{".rc"},  .{".res"}, .{".manifest"},
+});
 
 /// Options that ask for something bs does not do, as the diagnostic's
 /// message.
@@ -493,9 +509,10 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             // A module's C option; -fPIC and -fno-PIC mean more below.
             if (!std.mem.endsWith(u8, arg, "PIC")) continue;
         }
-        if (arg.len > 1 and arg[0] == '@') {
+        if (std.mem.cutPrefix(u8, arg, "@")) |path| {
             // Its arguments take its place.
-            args = try std.mem.concat(arena, []const u8, &.{ try readResponseFile(arena, io, arg[1..]), args[i + 1 ..] });
+            const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 30)) catch |err| diag.fatal("unable to read response file '{s}': {t}", .{ path, err });
+            args = try std.mem.concat(arena, []const u8, &.{ try parseResponseFile(arena, text), args[i + 1 ..] });
             i = std.math.maxInt(usize);
             continue;
         } else if (std.mem.eql(u8, arg, "--")) {
@@ -504,6 +521,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             break;
         } else if (std.mem.startsWith(u8, arg, "-femit-bin=")) {
             opts.emit_bin = .{ .path = arg["-femit-bin=".len..] };
+        } else if (std.mem.eql(u8, arg, "-femit-bin")) {
+            opts.emit_bin = .default;
         } else if (std.mem.eql(u8, arg, "-fno-emit-bin")) {
             opts.emit_bin = .none;
         } else if (std.mem.eql(u8, arg, "-femit-docs")) {
@@ -547,7 +566,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.pie = false;
             if (std.mem.eql(u8, arg, "-fno-PIE")) opts.c_pie = false;
         } else if (std.mem.eql(u8, arg, "--name")) {
-            opts.name = nextArg(args, &i, arg);
+            const name = nextArg(args, &i, arg);
+            if (std.mem.findAny(u8, name, "/\\") != null) diag.fatal("invalid package name '{s}': cannot contain folder separators", .{name});
+            opts.name = name;
         } else if (std.mem.eql(u8, arg, "-target")) {
             opts.target = nativeTarget(nextArg(args, &i, arg));
         } else if (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu=")) {
@@ -613,7 +634,13 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             if (!command.isTest()) diag.fatal("{s} is only valid for 'bs test' and 'bs test-obj'", .{arg});
             opts.test_no_exec = true;
         } else if (std.mem.eql(u8, arg, "--dep")) {
-            try deps.append(arena, nextArg(args, &i, arg));
+            const dep = nextArg(args, &i, arg);
+            // The names every module has already, as upstream; `std` may
+            // name a module `std`, which is then everyone's.
+            const key, const value = std.mem.cutScalar(u8, dep, '=') orelse .{ dep, dep };
+            if (std.mem.eql(u8, key, "root") or std.mem.eql(u8, key, "builtin") or (std.mem.eql(u8, key, "std") and !std.mem.eql(u8, value, "std")))
+                diag.fatal("unable to import as '{s}': conflicts with builtin module", .{key});
+            try deps.append(arena, dep);
         } else if (std.mem.startsWith(u8, arg, "-M")) {
             const spec = arg[2..];
             c_flags.optimize = mode.optimize;
@@ -723,6 +750,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             _ = nextArg(args, &i, arg);
         } else if (std.mem.startsWith(u8, arg, "--build-id")) {
             // The build ID of a linked binary.
+        } else if (arg.len > 2 and std.mem.startsWith(u8, arg, "-j") and std.ascii.isDigit(arg[2])) {
+            // How many threads compile; bs takes the CPUs there are.
         } else if (std.mem.eql(u8, arg, "-D")) {
             try cc_argv.appendSlice(arena, &.{ arg, nextArg(args, &i, arg) });
         } else if (std.mem.startsWith(u8, arg, "-D")) {
@@ -789,17 +818,16 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         {
             setUnsupported(&opts, "bs does not support '{s}' yet", arena, .{arg});
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            setUnsupported(&opts, "bs does not support the option '{s}'", arena, .{arg});
+            setUnsupported(&opts, "unrecognized option '{s}'; if upstream zig has it, build this step with zig", arena, .{arg});
         } else if (!std.mem.endsWith(u8, arg, ".zig")) {
             const ext = Io.Dir.path.extension(arg);
             if (CSource.Lang.ofPath(arg)) |lang| {
                 try c_files.append(arena, .{ .path = arg, .extra_flags = extra_cflags, .cc_argv = &.{}, .flags = .{}, .lang = lang });
-            } else if (std.mem.eql(u8, ext, ".o") or std.mem.eql(u8, ext, ".a") or (isSharedLib(arg) and !command.isObj())) {
+            } else if (std.mem.eql(u8, ext, ".o") or std.mem.eql(u8, ext, ".a") or isSharedLib(arg)) {
                 try link_inputs.append(arena, arg);
-            } else if (std.mem.eql(u8, ext, ".o") or std.mem.eql(u8, ext, ".a") or std.mem.eql(u8, ext, ".so") or std.mem.find(u8, arg, ".so.") != null or std.mem.eql(u8, ext, ".obj") or std.mem.eql(u8, ext, ".lib") or std.mem.eql(u8, ext, ".dylib") or std.mem.eql(u8, ext, ".tbd"))
-                setUnsupported(&opts, "bs does not link object files or libraries ('{s}'); build this step with upstream zig", arena, .{arg})
-            else
-                setUnsupported(&opts, "bs does not compile C, C++, or assembly sources ('{s}'); build this step with upstream zig", arena, .{arg});
+            } else if (foreign_extensions.has(ext)) {
+                setUnsupported(&opts, "bs does not take {s} files ('{s}'); build this step with upstream zig", arena, .{ ext, arg });
+            } else diag.fatal("unrecognized file extension of parameter '{s}'", .{arg});
         } else if (root == null) {
             root = arg;
             positional_root = true;
@@ -837,7 +865,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     if (opts.link_libc and !opts.musl and (command.isObj() or command == .build_lib)) opts.pic = true;
     // C sources without any module: a library or executable of C only, as
     // upstream's; so are object inputs alone.
-    if (root == null and !rootless_root and !command.isTest() and (c_files.items.len != 0 or link_inputs.items.len != 0)) rootless_root = true;
+    const positional_c = root == null and !rootless_root and !command.isTest() and (c_files.items.len != 0 or link_inputs.items.len != 0);
+    if (positional_c) rootless_root = true;
     if (root == null and rootless_root) {
         // An executable whose main is C's, as upstream's; on x86_64-linux
         // bs needs glibc for its start code (`Builtin.glibc_start`), and
@@ -851,9 +880,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.c_root = true;
             opts.objects_only = true;
         } else if (command != .build_lib and !command.isObj())
-            setUnsupported(&opts, "bs builds modules without a Zig root source file only into libraries and objects of C and executables of C that link glibc ('-M{s}'); build this step with upstream zig", arena, .{opts.root_name})
+            setUnsupported(&opts, "bs builds modules without a Zig root source file only into libraries and objects of C and executables of C that link glibc; add -lc or build this step with upstream zig", arena, .{})
         else if (c_files.items.len == 0 and link_inputs.items.len == 0)
-            setUnsupported(&opts, "bs builds a library or object without a Zig root source file only from C sources and objects ('-M{s}')", arena, .{opts.root_name})
+            setUnsupported(&opts, "bs builds a library or object without a Zig root source file only from C sources and objects", arena, .{})
         else if (opts.dynamic)
             opts.c_root = true
         else
@@ -989,7 +1018,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.c_global_cc_argv = cc_argv.items;
     // As upstream, a root file given without `-M` names its module "test"
     // under `bs test`, else after the file (not `--name`).
-    if (positional_root) opts.root_name = if (command.isTest()) "test" else Io.Dir.path.stem(opts.root_src_path);
+    // C sources or objects alone name theirs after the first.
+    if (positional_root)
+        opts.root_name = if (command.isTest()) "test" else Io.Dir.path.stem(opts.root_src_path)
+    else if (positional_c)
+        opts.root_name = Io.Dir.path.stem(if (c_files.items.len != 0) c_files.items[0].path else link_inputs.items[0]);
     // As upstream: a `--dep` names one module.
     for (modules.items, 0..) |m, k| {
         const prev = if (std.mem.eql(u8, m.name, opts.root_name)) opts.root_src_path else for (modules.items[0..k]) |p| {
@@ -1022,7 +1055,12 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     @memset(seen, false);
     const root_flags: Inherited = .{ .fuzz = opts.root_fuzz, .optimize = opts.optimize, .error_tracing = opts.error_tracing, .valgrind = opts.valgrind };
     inheritFlags(modules.items, seen, opts.root_deps, root_flags);
-    for (modules.items) |*m| inherit(m, root_flags); // no module depends on it
+    // As upstream. A module of C only, whose `--dep`s are not kept, may
+    // have been the one that depends on it.
+    for (modules.items, seen) |*m, s| if (!s) {
+        if (!rootless_root and rootless.items.len == 0 and opts.unsupported == null) diag.fatal("module '{s}' declared but not used", .{m.name});
+        inherit(m, root_flags);
+    };
     opts.fuzz = opts.root_fuzz or for (modules.items) |m| {
         if (m.fuzz.?) break true;
     } else false;
@@ -1404,6 +1442,37 @@ test "an option bs has no code for is refused where it would change the output" 
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
     }
+}
+
+test "the binary is named after its first module or file" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    for ([_]struct { Command, []const []const u8, []const u8 }{
+        .{ .build_exe, &.{"src/main.zig"}, "main" },
+        .{ .build_exe, &.{ "--dep", "lib", "-Mapp=src/main.zig", "-Mlib=src/lib.zig" }, "app" },
+        .{ .@"test", &.{"src/main.zig"}, "test" },
+        .{ .build_exe, &.{ "-lc", "a.c", "b.c" }, "a" },
+        .{ .build_exe, &.{ "a.o", "b.o" }, "a" },
+    }) |case| {
+        const command, const args, const want = case;
+        const opts = try parseOptions(a, testing.io, &env, .modes, command, try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux-gnu", "-fno-emit-bin", "-femit-bin" }, args }));
+        try testing.expectEqualStrings(want, opts.root_name);
+        try testing.expect(opts.emit_bin == .default);
+    }
+}
+
+test parseResponseFile {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const args = try parseResponseFile(arena.allocator(),
+        \\"a b" "it's" "-DX=\"\\n\"" # "c"
+        \\'d "e" # f' g#h ''
+        \\#
+    );
+    const want: []const []const u8 = &.{ "a b", "it's", "-DX=\"\\n\"", "d \"e\" # f", "g#h", "" };
+    try testing.expectEqualDeep(want, args);
 }
 
 test "the names -l takes for the runtime libraries" {

@@ -48,6 +48,9 @@ const usage =
     \\  --version        Print its own version
     \\  help             Print this help and exit
     \\
+    \\The commands take the options that zig's take (see `zig build-exe --help`), and
+    \\  --error-format=[text|json]   How compile errors print to stderr
+    \\
 ;
 
 /// Commands of upstream's CLI that `zig build` runs and bs does not
@@ -120,6 +123,10 @@ pub fn run(init_std: std.process.Init) !void {
         std.process.exit(1);
     } else diag.fatal("unknown command: {s}", .{cmd});
 
+    for (args[2..]) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) return Io.File.stdout().writeStreamingAll(init.io, usage);
+    }
     const opts = try options.parseOptions(arena, init.io, init.environ_map, .modes, command, args[2..]);
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
@@ -292,7 +299,7 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const opti
         if (std.mem.startsWith(u8, a, "--error-format=")) continue;
         try argv.append(arena, a);
     }
-    const name = opts.name orelse Io.Dir.path.stem(if (opts.root_src_path.len != 0) opts.root_src_path else if (opts.c_sources.len != 0) opts.c_sources[0].path else opts.root_name);
+    const name = opts.name orelse opts.root_name;
     if (!opts.listen) {
         Io.File.stderr().writeStreamingAll(io, try arena.print("note: upstream zig compiles '{s}' ({s}): {s}\n", .{ name, why, zig })) catch {}; // ziglint-ignore: Z026 -- a note
     } else if (init.environ_map.get(BuildRunner.handoff_env)) |dir| {

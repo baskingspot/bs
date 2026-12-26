@@ -269,7 +269,7 @@ pub const Job = struct {
             .compile_args = compile_args.items,
             .link_objects = link_objects,
             .link_shared = link_shared,
-            .stem = opts.name orelse if (is_test) "test" else if (opts.c_only or opts.c_root) Io.Dir.path.stem(if (opts.c_sources.len != 0) opts.c_sources[0].path else if (opts.link_inputs.len != 0) opts.link_inputs[0] else opts.root_name) else Io.Dir.path.stem(opts.root_src_path),
+            .stem = opts.name orelse opts.root_name,
             .check = opts.listen and opts.emit_bin == .none and !command.isObj() and command != .build_lib,
             .run_test = command == .@"test" and !opts.test_no_exec and !opts.listen and opts.emit_bin != .none,
             .environ_map = init_.environ_map,
