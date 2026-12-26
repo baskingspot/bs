@@ -1910,9 +1910,10 @@ build, the passes, and the debug info treat them as Sema's inline calls
   frames from traces, and shorter traces are cheaper to capture. It would take
   indirect calls through stubs, or an unwinder whose cost does not grow with
   the number of distinct return addresses, to change the answer.
-- **Synthetic panic frames.** Only cold code changes. A panic call in
-  cold code inside calls the backend inlined (`DbgInline.flags.backend`;
-  Sema's inline calls lose their frame as upstream's do) calls a chain of
+- **Synthetic panic frames.** Only cold code, and an entry block that
+  always panics, change. A panic call there inside calls the backend
+  inlined (`DbgInline.flags.backend`; Sema's inline calls lose their
+  frame as upstream's do) calls a chain of
   stubs after the function's epilogue instead of the handler
   (`CodeGen.panicThroughStubs`, `emitStubs`): one stub per backend call
   open there, `call next` each, the last calling the handler. The call in
@@ -1933,7 +1934,7 @@ build, the passes, and the debug info treat them as Sema's inline calls
   near `epilogue`'s 16 bits. A stub of a call inlined from another module
   is in that module's compile unit, as all of the call's code is (see
   "Debug info"), so its frame names that module. `zig build test-programs`
-  checks the traces of `test/run/panic_inlined.zig`,
+  checks the traces of `test/run/panic_inlined.zig`, `panic_always.zig`,
   `panic_module_inlined.zig`, `panic_module_nested.zig` and
   `panic_trace.zig` against their `//! frames:` headers, which a build
   with `BS_INLINE=0` gives too. Limit: a hardware

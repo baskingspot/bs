@@ -69,6 +69,7 @@ Changes a user of bs notices, newest first, in the
 - On x86_64, a packed C struct whose member of no bytes is unaligned, such as `struct { short a; int b[0]; } __attribute__((packed))`, goes in memory as C has it.
 - aarch64 inline assembly takes a shift written without a space, as in `add x0, x1, x2, lsl#2`, and refuses more that zig's assembler refuses: a missing operand (`add x1, x2, x3,`, or `ldr x1, [x2, , #8]`, which crashed bs), registers such as `x01`, and text after an address.
 - C sources whose `.language` a build script sets, and `-x c` and the like on the command line, compile. bs refused the step.
+- A stack trace shows every caller of a function that always panics, as in `fn fail() void { @panic("..."); }`. It lost the callers that bs inlined it into, `main` among them.
 
 ## [0.2.2] - 2026-12-25
 

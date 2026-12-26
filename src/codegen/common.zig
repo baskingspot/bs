@@ -56,19 +56,7 @@ pub fn emitBlocks(cg: anytype) Error!void {
     for (order[k..], cg.cold_starts.items, k..) |block, s, i| {
         // The inlined calls open at the block get entries for its code,
         // with the same call information.
-        const pc: u32 = @intCast(cg.e.code.items.len);
-        for (cg.cold_open.items[s.open_start..][0..s.open_len]) |o| {
-            var copy = cg.dbg_inlines.items[o.index];
-            copy.low = pc;
-            copy.high = pc;
-            copy.parent = if (cg.dbg_open.last()) |p| p.index else Atom.Debug.Inline.none;
-            // Copied first: `append` may take the element by reference and
-            // read it after growing (and freeing) the buffer.
-            const callee = cg.dbg_inline_callees.items[o.index];
-            try cg.dbg_inline_callees.append(cg.gpa, callee);
-            try cg.dbg_open.append(cg.gpa, .{ .index = @intCast(cg.dbg_inlines.items.len), .line = o.line, .column = o.column, .backend = o.backend });
-            try cg.dbg_inlines.append(cg.gpa, copy);
-        }
+        try reopenInlines(cg, cg.cold_open.items[s.open_start..][0..s.open_len]);
         if (cg.dbg_open.last()) |o| {
             try cg.e.switchLines(cg.dbg_inlines.items[o.index].file, o.index + 1);
         } else {
@@ -81,6 +69,24 @@ pub fn emitBlocks(cg: anytype) Error!void {
         const end: u32 = @intCast(cg.e.code.items.len);
         for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = end;
         cg.dbg_open.clearRetainingCapacity();
+    }
+}
+
+/// Opens the inlined calls `opens` again, inside those open now, for code
+/// apart from the code they have.
+pub fn reopenInlines(cg: anytype, opens: []const OpenInline) Error!void {
+    const pc: u32 = @intCast(cg.e.code.items.len);
+    for (opens) |o| {
+        var copy = cg.dbg_inlines.items[o.index];
+        copy.low = pc;
+        copy.high = pc;
+        copy.parent = if (cg.dbg_open.last()) |p| p.index else Atom.Debug.Inline.none;
+        // Copied first: `append` may take the element by reference and
+        // read it after growing (and freeing) the buffer.
+        const callee = cg.dbg_inline_callees.items[o.index];
+        try cg.dbg_inline_callees.append(cg.gpa, callee);
+        try cg.dbg_open.append(cg.gpa, .{ .index = @intCast(cg.dbg_inlines.items.len), .line = o.line, .column = o.column, .backend = o.backend });
+        try cg.dbg_inlines.append(cg.gpa, copy);
     }
 }
 

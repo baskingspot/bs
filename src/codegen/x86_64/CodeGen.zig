@@ -4703,7 +4703,7 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
     }
 }
 
-/// Calls panic handler `target` from cold code through a chain of stubs,
+/// Calls panic handler `target` through a chain of stubs,
 /// one per call the backend inlined that is open here, so that the stack
 /// trace shows the frames those calls would have had (docs/slop/architecture.md,
 /// "Synthetic panic frames"): the call itself is at the outermost such
@@ -4741,6 +4741,11 @@ fn panicThroughStubs(cg: *CodeGen, target: SymbolKey) Error!void {
     cg.dbg_column = site.call_column;
     try cg.e.line(site.call_line, site.call_column);
     try cg.e.call(.{ .label = label });
+    if (cg.in_cold) return;
+    // In the entry block, the one that is not cold: code that never runs
+    // may follow, in the same inlined calls, or none that ends them.
+    for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = @intCast(cg.e.code.items.len);
+    try common.reopenInlines(cg, cg.stub_open.items[cg.stub_open.items.len - (open.len - b) ..]);
 }
 
 /// The stubs of the panic calls `panicThroughStubs` made, after the
@@ -7024,7 +7029,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         if (is_c and callee_ty.is_var_args) try cg.e.mov(.dword, .{ .reg = .rax }, .{ .imm = va_sse });
         // A panic in code the backend inlined, with its arguments in
         // registers, gets the frames of the calls it was inlined from.
-        if (ret_ty == .noreturn_type and cg.in_cold and !is_c and !is_win and !stack_args and !cg.outermost_frame) {
+        if (ret_ty == .noreturn_type and !is_c and !is_win and !stack_args and !cg.outermost_frame) {
             try cg.panicThroughStubs(try cg.emit.funcKey(f));
         } else {
             const written = cg.e.written;
