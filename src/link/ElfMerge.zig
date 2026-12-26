@@ -29,11 +29,13 @@
 //!   dropped.
 
 const std = @import("std");
+const print = std.debug.print;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 
 const Atom = @import("Atom.zig");
 const ElfInput = @import("ElfInput.zig");
+const ElfObject = @import("ElfObject.zig");
 
 pub const Input = struct { path: []const u8, bytes: []const u8 };
 
@@ -223,14 +225,17 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             // GCC's unique globals may repeat, as weak ones.
             const weak = bind == elf.STB_WEAK or bind == elf.STB_GNU_UNIQUE;
             if (shndx == elf.SHN_COMMON) {
-                if (g.defined) continue;
+                // It replaces a weak definition, as in `ElfInput.define`.
+                if (g.defined and !g.weak_def) continue;
+                g.sym.st_size = if (g.common) @max(g.sym.st_size, sym.st_size) else sym.st_size;
+                g.sym.st_value = if (g.common) @max(g.sym.st_value, sym.st_value) else sym.st_value;
+                g.defined = false;
                 g.common = true;
                 g.sym.st_shndx = elf.SHN_COMMON;
-                g.sym.st_size = @max(g.sym.st_size, sym.st_size);
-                g.sym.st_value = @max(g.sym.st_value, sym.st_value);
                 g.sym.st_info = sym.st_info;
                 continue;
             }
+            if (weak and g.common) continue;
             if (g.defined) {
                 if (!g.weak_def and !weak) return dup(arena, diag, name, g.path, o.path);
                 if (!g.weak_def or weak) continue;
@@ -636,4 +641,64 @@ fn unsupported(comptime fmt: []const u8, arena: Allocator, diag: *[]const u8, ar
 fn dup(arena: Allocator, diag: *[]const u8, name: []const u8, a: []const u8, b: []const u8) Error {
     diag.* = try arena.print("duplicate symbol: {s}, defined in {s} and {s}", .{ name, a, b });
     return error.DuplicateSymbol;
+}
+
+// A strong definition wins over COMMON symbols, whose sizes and alignments
+// combine, and those over weak definitions, of which the first wins, in
+// whatever order the objects stand.
+test "which definition of a name an object keeps" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Kind = enum { reference, weak, common, large_common, strong };
+    const kinds = std.enums.values(Kind);
+    for (0..kinds.len * kinds.len * kinds.len) |n| {
+        const order = [3]Kind{ kinds[n % 5], kinds[n / 5 % 5], kinds[n / 25] };
+        errdefer print("{any}\n", .{order});
+        var inputs: [order.len]Input = undefined;
+        for (order, &inputs, [_][]const u8{ "a", "b", "c" }, 1..) |kind, *in, own, i| {
+            const x: Atom = .{ .key = .fromName("x"), .name = "x", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(@intCast(i))), .targets = &.{}, .relocs = &.{}, .zero_fill = 0, .unwind = .none };
+            const user: Atom = .{ .key = .fromName(own), .name = own, .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{x.key}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none };
+            const defines = kind == .weak or kind == .strong;
+            const bytes = try ElfObject.emit(arena, testing.io, if (defines) &.{ user, x } else &.{user}, .{ .entry = null }, .{
+                .exports = if (defines) &.{.{ .key = x.key, .name = "x", .weak = kind == .weak }} else &.{},
+                .imports = if (defines) &.{} else &.{.{ .key = x.key, .name = "x" }},
+            });
+            if (kind == .common or kind == .large_common) {
+                const sym = @constCast(try findSymbol(arena, bytes, "x"));
+                sym.st_shndx = elf.SHN_COMMON;
+                sym.st_size = if (kind == .common) 4 else 32;
+                sym.st_value = if (kind == .common) 16 else 8;
+            }
+            in.* = .{ .path = own, .bytes = bytes };
+        }
+        var diag: []const u8 = "";
+        const strong = std.mem.countScalar(Kind, &order, .strong);
+        const merged = merge(testing.allocator, arena, &inputs, .x86_64, &diag) catch |err| {
+            try testing.expectEqual(error.DuplicateSymbol, err);
+            try testing.expect(strong > 1);
+            continue;
+        };
+        defer testing.allocator.free(merged);
+        try testing.expect(strong <= 1);
+        const sym = try findSymbol(arena, merged, "x");
+        const small = std.mem.findScalar(Kind, &order, .common) != null;
+        const large = std.mem.findScalar(Kind, &order, .large_common) != null;
+        if (strong == 0 and (small or large)) {
+            try testing.expectEqual(elf.SHN_COMMON, sym.st_shndx);
+            try testing.expectEqual(@as(u64, if (large) 32 else 4), sym.st_size);
+            try testing.expectEqual(@as(u64, if (small) 16 else 8), sym.st_value);
+        } else if (std.mem.findScalar(Kind, &order, if (strong == 1) .strong else .weak)) |i| {
+            const o = try ElfInput.parseObjectFor(arena, "", merged, .x86_64);
+            try testing.expectEqual(i + 1, o.sectionBytes(sym.st_shndx)[@intCast(sym.st_value)]);
+            try testing.expectEqual(@as(u8, if (strong == 1) elf.STB_GLOBAL else elf.STB_WEAK), sym.st_bind());
+        } else try testing.expectEqual(elf.SHN_UNDEF, sym.st_shndx);
+    }
+}
+
+fn findSymbol(arena: Allocator, bytes: []const u8, name: []const u8) !*align(1) const elf.Elf64_Sym {
+    const o = try ElfInput.parseObjectFor(arena, "", bytes, .x86_64);
+    for (o.syms) |*sym| if (std.mem.eql(u8, o.symName(sym.*), name)) return sym;
+    return error.NoSymbol;
 }
