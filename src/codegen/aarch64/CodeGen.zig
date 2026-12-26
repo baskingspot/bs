@@ -4585,8 +4585,7 @@ fn panicThroughStubs(cg: *CodeGen, target: SymbolKey) Error!void {
     try cg.e.bl(.{ .label = label });
     if (cg.in_cold) return;
     // In the entry block, the one that is not cold: code that never runs
-    // may follow, in the same inlined calls, or none that ends them.
-    for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = @intCast(cg.e.code.items.len);
+    // may follow, in the same inlined calls.
     try common.reopenInlines(cg, cg.stub_open.items[cg.stub_open.items.len - (open.len - b) ..]);
 }
 

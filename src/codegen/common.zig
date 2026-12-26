@@ -40,17 +40,23 @@ pub fn emitBlocks(cg: anytype) Error!void {
     for (cg.labels) |*l| l.* = try cg.e.newLabel();
     var k: usize = 0; // the next block in `order`
     for (f.layout.items, 0..) |block, i| {
-        if (!f.emits(i, block)) continue;
+        if (!f.emits(i, block)) {
+            try skipInlines(cg, block, true);
+            continue;
+        }
         if (f.cold.items[@backingInt(block)]) {
             try cg.cold_starts.append(cg.gpa, .{ .line = cg.dbg_line, .column = cg.dbg_column, .open_start = @intCast(cg.cold_open.items.len), .open_len = @intCast(cg.dbg_open.items.len) });
             try cg.cold_open.appendSlice(cg.gpa, cg.dbg_open.items);
+            // Nothing runs after it.
+            try skipInlines(cg, block, false);
             continue;
         }
         k += 1;
         try cg.genBlock(block, if (k < order.len) order[k] else .none);
     }
+    // Inlined calls that nothing ends, since they do not return.
+    for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = @intCast(cg.e.code.items.len);
     if (k == order.len) return;
-    // Inlined calls left open by the code above stay as they are.
     cg.in_cold = true;
     cg.dbg_open.clearRetainingCapacity();
     for (order[k..], cg.cold_starts.items, k..) |block, s, i| {
@@ -70,6 +76,25 @@ pub fn emitBlocks(cg: anytype) Error!void {
         for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = end;
         cg.dbg_open.clearRetainingCapacity();
     }
+}
+
+/// Ends the inlined calls that end in `block`, whose code is not here, for
+/// the blocks after it, and begins those that begin in it and go on past it
+/// (`goes_on`: whether any can).
+fn skipInlines(cg: anytype, block: Ssa.Block.Index, goes_on: bool) Error!void {
+    var begun: u32 = 0;
+    for (cg.ssa.blockInsts(block)) |inst| switch (cg.ir.instructions.items(.tag)[@backingInt(inst)]) {
+        .dbg_inline_begin => if (goes_on) {
+            const call = cg.ir.instructions.items(.data)[@backingInt(inst)].dbg_inline;
+            try beginInline(cg, call.func, cg.ir.extraData(Ir.DbgInline, call.payload).data);
+        } else {
+            begun += 1;
+        },
+        .dbg_inline_end => if (begun == 0) try endInline(cg) else {
+            begun -= 1;
+        },
+        else => {},
+    };
 }
 
 /// Opens the inlined calls `opens` again, inside those open now, for code

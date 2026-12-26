@@ -79,6 +79,7 @@ Changes a user of bs notices, newest first, in the
 - `@cImport` and `translate-c` take ncurses' `term.h`, whose `CUR` macro ends in `->`. translate-c panicked. bs builds it without safety checks now, as zig does.
 - On aarch64, a call of a `callconv(.{ .aarch64_preserve_none = .{} })` function keeps the caller's floats in d8 to d15, which C's such functions write. One that returns a struct of over 16 bytes is an error; bs passed the address of the result where C does not read it.
 - An aarch64 program whose inline assembly defines a named label (`.globl name`) builds from the cache. Each build of it compiled everything again.
+- A stack trace names the inline function a frame is in also when the code after the inlined call ends the program. It named the caller, as with `callMain` in the last lines of most traces.
 
 ## [0.2.2] - 2026-12-25
 
