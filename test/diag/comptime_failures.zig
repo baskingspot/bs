@@ -91,6 +91,12 @@ comptime {
     undef = &.{};
 }
 
+comptime {
+    // The tuple has no bytes, but says nothing of where they would be.
+    const tuple: *const anyopaque = &.{ 1, 2 };
+    _ = @as(*const u8, @ptrCast(tuple)).*;
+}
+
 pub fn main() void {}
 
 // error
@@ -123,4 +129,6 @@ pub fn main() void {}
 //   | _ = undef[0..10];
 // comptime_failures.zig:90:14: error[undefined-value]: use of undefined value here causes illegal behavior
 //   | _ = undef[0..];
-// 14 errors
+// comptime_failures.zig:97:40: error[bad-type]: comptime dereference requires 'struct { comptime comptime_int = 1, comptime comptime_int = 2 }' to have a well-defined layout
+//   | _ = @as(*const u8, @ptrCast(tuple)).*;
+// 15 errors
