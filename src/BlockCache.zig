@@ -62,7 +62,7 @@ fn classOf(len: usize) ?usize {
     const step_log = e - 2;
     // 4..8: the size in quarters of 2^e, rounded up.
     const q = (len + (@as(usize, 1) << step_log) - 1) >> step_log;
-    return (e - min_class) * 4 + q - 4;
+    return (@as(usize, e) - min_class) * 4 + q - 4;
 }
 
 fn classSize(class: usize) usize {
@@ -129,7 +129,7 @@ fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) vo
 test "size classes" {
     try testing.expectEqual(null, classOf((64 << 10) - 1));
     // Each class's size is its upper bound.
-    for ([_]usize{ 64 << 10, 70 << 10, 80 << 10, 81 << 10, 127 << 10, 128 << 10, 129 << 10, 3 << 20, (3 << 20) + 1 }, [_]usize{ 64 << 10, 80 << 10, 80 << 10, 96 << 10, 128 << 10, 128 << 10, 160 << 10, 3 << 20, 7 << 19 }) |len, size| {
+    for ([_]usize{ 64 << 10, 70 << 10, 80 << 10, 81 << 10, 127 << 10, 128 << 10, 129 << 10, 3 << 20, (3 << 20) + 1, 4 << 30, 9 << 30 }, [_]usize{ 64 << 10, 80 << 10, 80 << 10, 96 << 10, 128 << 10, 128 << 10, 160 << 10, 3 << 20, 7 << 19, 4 << 30, 10 << 30 }) |len, size| {
         try testing.expectEqual(size, classSize(classOf(len).?));
     }
 }
