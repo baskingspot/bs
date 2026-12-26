@@ -1,7 +1,7 @@
 //! exit: 0
-//! flags: -mcpu=x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid+sha
+//! flags: -mcpu=x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid+sha+smap+fsgsbase
 //! targets: x86_64-linux
-//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\n476 instructions as upstream assembles them\n"
+//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\n525 instructions as upstream assembles them\n"
 
 // Inline assembly's general-purpose instructions (wamr's `mfence` and
 // `incl`, corpus round 5) and SSE through SSE4.2 and SHA ones in their
@@ -502,6 +502,55 @@ const insns = .{
     .{ "xorpd %%xmm9, %%xmm2", "\x66\x41\x0f\x57\xd1" },
     .{ "xorps %%xmm9, %%xmm2", "\x41\x0f\x57\xd1" },
     .{ "emms", "\x0f\x77" },
+    .{ "inb %%dx, %%al", "\xec" },
+    .{ "inw %%dx, %%ax", "\x66\xed" },
+    .{ "inl %%dx, %%eax", "\xed" },
+    .{ "in %%dx, %%al", "\xec" },
+    .{ "in %%dx, %%eax", "\xed" },
+    .{ "inb $0x80, %%al", "\xe4\x80" },
+    .{ "inw $0x80, %%ax", "\x66\xe5\x80" },
+    .{ "inl $0xff, %%eax", "\xe5\xff" },
+    .{ "in $0x80, %%ax", "\x66\xe5\x80" },
+    .{ "outb %%al, %%dx", "\xee" },
+    .{ "outw %%ax, %%dx", "\x66\xef" },
+    .{ "outl %%eax, %%dx", "\xef" },
+    .{ "out %%al, %%dx", "\xee" },
+    .{ "out %%eax, %%dx", "\xef" },
+    .{ "outb %%al, $0x80", "\xe6\x80" },
+    .{ "outw %%ax, $0x80", "\x66\xe7\x80" },
+    .{ "outl %%eax, $0x80", "\xe7\x80" },
+    .{ "insb", "\x6c" },
+    .{ "insw", "\x66\x6d" },
+    .{ "insl", "\x6d" },
+    .{ "rep insb", "\xf3\x6c" },
+    .{ "rep insw", "\xf3\x66\x6d" },
+    .{ "rep insl", "\xf3\x6d" },
+    .{ "outsb", "\x6e" },
+    .{ "outsw", "\x66\x6f" },
+    .{ "outsl", "\x6f" },
+    .{ "rep outsb", "\xf3\x6e" },
+    .{ "rep outsw", "\xf3\x66\x6f" },
+    .{ "rep outsl", "\xf3\x6f" },
+    .{ "rdmsr", "\x0f\x32" },
+    .{ "wrmsr", "\x0f\x30" },
+    .{ "rdpmc", "\x0f\x33" },
+    .{ "invd", "\x0f\x08" },
+    .{ "clts", "\x0f\x06" },
+    .{ "swapgs", "\x0f\x01\xf8" },
+    .{ "iretq", "\x48\xcf" },
+    .{ "sysenter", "\x0f\x34" },
+    .{ "clac", "\x0f\x01\xca" },
+    .{ "stac", "\x0f\x01\xcb" },
+    .{ "int1", "\xf1" },
+    .{ "lretq", "\xcb" },
+    .{ "invlpg (%%rax)", "\x0f\x01\x38" },
+    .{ "invlpg 8(%%r12)", "\x41\x0f\x01\x7c\x24\x08" },
+    .{ "rdfsbase %%rax", "\xf3\x48\x0f\xae\xc0" },
+    .{ "rdfsbase %%r9d", "\xf3\x41\x0f\xae\xc1" },
+    .{ "rdgsbase %%rcx", "\xf3\x48\x0f\xae\xc9" },
+    .{ "wrfsbase %%r12", "\xf3\x49\x0f\xae\xd4" },
+    .{ "wrfsbase %%eax", "\xf3\x0f\xae\xd0" },
+    .{ "wrgsbase %%rdi", "\xf3\x48\x0f\xae\xdf" },
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -734,6 +783,7 @@ pub fn main(init: std.process.Init) !void {
     );
     try out.print("pinsrd {any} pextrd {d} palignr {any} pmovzxbw {any}\n", .{ v4, lane3, aligned, widened });
 
+    @setEvalBranchQuota(10_000);
     var ok: u32 = 0;
     inline for (insns) |row| {
         const code: [*]const u8 = @ptrFromInt(@intFromPtr(&Probe(row[0]).f));

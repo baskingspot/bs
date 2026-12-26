@@ -60,7 +60,11 @@ const Kind = enum {
     zo,
     /// `popf` (word) or `popfq`.
     popf,
-    /// A string instruction (`movs`, `cmps`, `stos`, `lods`, `scas`):
+    /// `in` (`op` 0xe4) or `out` (0xe6), `+ 8` for the port in dx, `+ 1`
+    /// unless bytes: between al, ax or eax, whose size it is, and a port.
+    port,
+    /// A string instruction (`movs`, `cmps`, `stos`, `lods`, `scas`,
+    /// `ins`, `outs`):
     /// opcode `op` for bytes, `op + 1` otherwise; `rep_cmp` for those
     /// that compare (any `rep` prefix), else `rep` only.
     string,
@@ -95,6 +99,8 @@ const Kind = enum {
     /// `rdrand` (/6) or `rdseed` (/7) of a register.
     rdrand,
     rdpid,
+    /// `rdfsbase` ... `wrgsbase`: f3 0f ae /`ext` of a register.
+    fsgsbase,
 };
 
 const FixedSize = enum(u3) { none, byte, word, dword, qword };
@@ -156,6 +162,22 @@ const table: std.StaticStringMap(Insn) = .initComptime(.{
     .{ "fnclex", Insn{ .kind = .zo, .ops = &.{ 0xdb, 0xe2 } } },
     .{ "fwait", Insn{ .kind = .zo, .ops = &.{0x9b} } },
     .{ "wait", Insn{ .kind = .zo, .ops = &.{0x9b} } },
+    .{ "rdmsr", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x32 } } },
+    .{ "wrmsr", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x30 } } },
+    .{ "rdpmc", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x33 } } },
+    .{ "invd", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x08 } } },
+    .{ "clts", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x06 } } },
+    .{ "swapgs", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x01, 0xf8 } } },
+    .{ "iretq", Insn{ .kind = .zo, .ops = &.{ 0x48, 0xcf } } },
+    .{ "sysenter", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x34 } } },
+    .{ "clac", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x01, 0xca }, .feature = .smap } },
+    .{ "stac", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0x01, 0xcb }, .feature = .smap } },
+    .{ "int1", Insn{ .kind = .zo, .ops = &.{0xf1} } },
+    .{ "lretq", Insn{ .kind = .zo, .ops = &.{0xcb} } },
+    .{ "in", Insn{ .kind = .port, .op = 0xe4 } },
+    .{ "out", Insn{ .kind = .port, .op = 0xe6 } },
+    .{ "ins", Insn{ .kind = .string, .op = 0x6c } },
+    .{ "outs", Insn{ .kind = .string, .op = 0x6e } },
     .{ "movs", Insn{ .kind = .string, .op = 0xa4 } },
     .{ "movsd", Insn{ .kind = .string, .op = 0xa4, .size = .dword } },
     .{ "cmps", Insn{ .kind = .string, .op = 0xa6, .rep_cmp = true } },
@@ -225,6 +247,11 @@ const table: std.StaticStringMap(Insn) = .initComptime(.{
     .{ "prefetchw", Insn{ .kind = .mem, .ops = &.{ 0x0f, 0x0d }, .ext = 1, .feature = .prfchw } },
     .{ "rdrand", Insn{ .kind = .rdrand, .ext = 6, .feature = .rdrnd } },
     .{ "rdseed", Insn{ .kind = .rdrand, .ext = 7, .feature = .rdseed } },
+    .{ "invlpg", Insn{ .kind = .mem, .ops = &.{ 0x0f, 0x01 }, .ext = 7, .fixed = .none } },
+    .{ "rdfsbase", Insn{ .kind = .fsgsbase, .ext = 0, .feature = .fsgsbase } },
+    .{ "rdgsbase", Insn{ .kind = .fsgsbase, .ext = 1, .feature = .fsgsbase } },
+    .{ "wrfsbase", Insn{ .kind = .fsgsbase, .ext = 2, .feature = .fsgsbase } },
+    .{ "wrgsbase", Insn{ .kind = .fsgsbase, .ext = 3, .feature = .fsgsbase } },
     .{ "rdpid", Insn{ .kind = .rdpid, .feature = .rdpid } },
 });
 
@@ -293,6 +320,8 @@ pub fn assemble(e: *Encoder, cpu: std.Target.Cpu, prefix: Prefix, mnemonic: []co
         op.* = in;
         switch (op.*) {
             .reg => |*r| if (suffix) |s| {
+                // The suffix sizes the accumulator, not the port.
+                if (insn.kind == .port and i == @intFromBool(insn.op == 0xe6)) continue;
                 if (r.named) r.size = s else if (r.size != s) return .{ .register_size = i };
             },
             .mem => if (!mem_sized) return .{ .unknown_size = i },
@@ -374,8 +403,19 @@ fn encode(e: *Encoder, insn: Insn, size_in: ?Size, ops: []const Operand) Allocat
                 .byte => try e.raw(&.{insn.op}),
                 .word => try e.raw(&.{ 0x66, insn.op + 1 }),
                 .dword => try e.raw(&.{insn.op + 1}),
-                .qword => try e.raw(&.{ 0x48, insn.op + 1 }),
+                // Ports have no qword.
+                .qword => if (insn.op == 0x6c or insn.op == 0x6e) return .operands else try e.raw(&.{ 0x48, insn.op + 1 }),
             }
+        },
+        .port => {
+            if (n != 2) return .operands;
+            const port, const acc = if (insn.op == 0xe4) .{ ops[0], ops[1] } else .{ ops[1], ops[0] };
+            if (acc != .reg or acc.reg.reg != .rax or acc.reg.size == .qword) return .operands;
+            const op = insn.op + @intFromBool(acc.reg.size != .byte);
+            if (port == .reg and (port.reg.reg != .rdx or port.reg.size != .word)) return .operands;
+            if (port == .mem or (port == .imm and (port.imm < 0 or port.imm > 0xff))) return .operands;
+            if (acc.reg.size == .word) try e.raw(&.{0x66});
+            try e.raw(if (port == .imm) &.{ op, @intCast(port.imm) } else &.{op + 8});
         },
         .int => {
             if (n != 1 or ops[0] != .imm or ops[0].imm < 0 or ops[0].imm > 0xff) return .operands;
@@ -567,6 +607,12 @@ fn encode(e: *Encoder, insn: Insn, size_in: ?Size, ops: []const Operand) Allocat
         .rdpid => {
             if (n != 1 or ops[0] != .reg or ops[0].reg.size != .qword) return .operands;
             try e.asmModRm(null, 0xf3, &.{ 0x0f, 0xc7 }, .{ .ext = 7 }, .{ .reg = ops[0].reg.reg }, 0, 0);
+        },
+        .fsgsbase => {
+            if (n != 1 or ops[0] != .reg) return .operands;
+            const size = ops[0].reg.size;
+            if (size != .dword and size != .qword) return .operands;
+            try e.asmModRm(size, 0xf3, &.{ 0x0f, 0xae }, .{ .ext = insn.ext }, .{ .reg = ops[0].reg.reg }, 0, 0);
         },
     }
     return null;
