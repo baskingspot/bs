@@ -7192,3 +7192,22 @@ pub const case_5742 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+/// The rounding builtins hand a vector result type to their operand.
+pub const case_5743 = .{ struct {
+    pub fn start() u32 {
+        const up: @Vector(2, f32) = @ceil(.{ 1.5, 2.25 });
+        const down: ?@Vector(2, f32) = @floor(@splat(1.5));
+        return @round(up[0] * 10 + up[1] + down.?[1]);
+    }
+}.start, 24 };
+/// The address of a tuple's length.
+pub const case_5744 = .{ struct {
+    noinline fn read(p: *const usize) usize {
+        return p.*;
+    }
+    pub fn start() usize {
+        const t = .{ 1, true, 'a' };
+        return read(&t.len);
+    }
+}.start, 3 };

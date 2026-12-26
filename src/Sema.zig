@@ -6128,7 +6128,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const src = block.nodeSrc(extra.node);
             const ty = sema.unwrapOptEu(try sema.resolveType(block, src, extra.operand));
             if (ty == .generic_poison_type) break :blk .fromInterned(ty);
-            break :blk .fromInterned(switch (Type.class(sema.ip, ty)) {
+            break :blk .fromInterned(switch (Type.class(sema.ip, Type.scalarType(sema.ip, ty))) {
                 .float, .comptime_float => ty,
                 else => .generic_poison_type,
             });
@@ -16015,6 +16015,9 @@ fn fieldPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, name: []const u8) Co
         },
         .type => return sema.fieldPtr(block, src, try sema.analyzeLoad(block, src, ptr), name),
         .@"struct", .tuple => {
+            // An anonymous struct type is a tuple type with names.
+            if (ip.keyTag(child) == .tuple_type and ip.keyPayload(.tuple_type, child).names.len == 0 and std.mem.eql(u8, name, "len"))
+                return sema.analyzeRef(block, src, .fromInterned(try sema.intValue(.usize_type, ip.keyPayload(.tuple_type, child).types.len)));
             const i = try sema.structFieldIndex(block, src, child, name);
             // `structFieldIndex` resolved the layout unless it found the
             // field types alone.
