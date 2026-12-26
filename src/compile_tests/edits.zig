@@ -1186,8 +1186,8 @@ test "edits of a linked shared library" {
     try with(struct {
         fn check(p: *Project) !void {
             try p.addLibc();
-            const source = "extern fn shared_get() c_int;\nextern fn shared_twice(c_int) c_int;\npub fn main() u8 {\n    return @intCast(shared_get() + shared_twice(21));\n}\n";
-            var options: Project.Options = .{ .target = "x86_64-linux-gnu", .flags = &.{"-lc"}, .library = cases.shared };
+            const source = "export fn seen() void {}\nextern fn shared_get() c_int;\nextern fn shared_twice(c_int) c_int;\npub fn main() u8 {\n    return @intCast(shared_get() + shared_twice(21));\n}\n";
+            var options: Project.Options = .{ .target = "x86_64-linux-gnu", .flags = &.{ "-lc", "-rdynamic", "-rpath", "/lib/x" }, .library = cases.shared };
             try p.write("m.zig", source);
             try p.expectFull("m.zig", options, "no manifest");
             try p.delete("out");
@@ -1213,6 +1213,78 @@ test "edits of a linked shared library" {
             for ([_]struct { []const u8, []const u8 }{ .{ "__attribute__((weak)) ", "no manifest" }, .{ "", "imports" } }) |step| {
                 try p.write("c.c", try p.arena.print("{s}int shared_get(void);\nint c_fn(void) {{ return shared_get ? shared_get() : 0; }}\n", .{step[0]}));
                 try p.expectFull("m.zig", linked, step[1]);
+            }
+        }
+    }.check);
+}
+
+// The link from the manifest alone has every option and symbol that the
+// link of the first build had from Emit.
+test "a relink writes the first build's bytes, whatever the command line" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\extern fn no_weak() void;
+                \\const weak = @extern(?*const fn () callconv(.c) void, .{ .name = "no_weak", .linkage = .weak });
+                \\extern const __ehdr_start: u8;
+                \\var code: u16 = 2;
+                \\var x: f64 = 7;
+                \\export threadlocal var t: u8 = 1;
+                \\fn plain() callconv(.c) u8 {
+                \\    return 3;
+                \\}
+                \\fn other() callconv(.c) u8 {
+                \\    return 4;
+                \\}
+                \\comptime {
+                \\    @export(&plain, .{ .name = "weak_fn", .linkage = .weak });
+                \\    @export(&other, .{ .name = "hidden_fn", .visibility = .hidden });
+                \\    @export(&other, .{ .name = "protected_fn", .visibility = .protected });
+                \\}
+                \\pub fn main() u8 {
+                \\    if (weak) |f| f();
+                \\    const name = @errorName(@errorFromInt(code));
+                \\    return @as(u8, @truncate(@intFromPtr(&__ehdr_start))) + name[0] + t + @as(u8, @intFromFloat(@rem(x, 4)));
+                \\}
+                \\
+            );
+            try p.write("o.zig",
+                \\extern threadlocal var other_t: c_int;
+                \\extern fn strong() void;
+                \\const weak = @extern(?*const fn () callconv(.c) void, .{ .name = "weak", .linkage = .weak });
+                \\export fn f() c_int {
+                \\    strong();
+                \\    if (weak) |w| w();
+                \\    const hidden = @extern(*const u8, .{ .name = "hidden", .visibility = .hidden, .relocation = .pcrel });
+                \\    return other_t + hidden.*;
+                \\}
+                \\
+            );
+            try p.write("a.zig",
+                \\pub fn main() void {
+                \\    asm volatile (
+                \\        \\ nop
+                \\        \\ .globl label
+                \\        \\label:
+                \\        \\ nop
+                \\    );
+                \\}
+                \\
+            );
+            for ([_]struct { []const u8, Project.Options }{
+                .{ "a.zig", .{ .target = "aarch64-linux" } },
+                .{ "m.zig", .{} },
+                .{ "m.zig", .{ .flags = &.{ "--stack", "1048576" } } },
+                .{ "m.zig", .{ .flags = &.{"-fstrip"} } },
+                .{ "m.zig", .{ .command = .build_obj } },
+                .{ "o.zig", .{ .command = .build_obj } },
+                .{ "o.zig", .{ .command = .build_lib } },
+                .{ "a.zig", .{ .command = .build_obj, .target = "aarch64-linux" } },
+            }) |case| {
+                errdefer print("{s} {t} {s} {any}\n", .{ case[0], case[1].command, case[1].target, case[1].flags });
+                try p.expectFull(case[0], case[1], "manifest");
+                try p.delete("out");
+                try p.expectFull(case[0], case[1], "no input changed; relinked");
             }
         }
     }.check);

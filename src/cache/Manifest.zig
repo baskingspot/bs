@@ -842,7 +842,7 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir) !?Manifest {
     for (m.type_name_index) |t| if (t.node >= m.nodes.len) return corrupt(io, &map);
     for (m.stale_nodes) |i| if (i >= m.nodes.len) return corrupt(io, &map);
     for (m.link_symbols) |ls| {
-        if (ls.name.off > m.strings.len or ls.name.len > m.strings.len - ls.name.off or ls.flags > 7) return corrupt(io, &map);
+        if (ls.name.off > m.strings.len or ls.name.len > m.strings.len - ls.name.off or (ls.kind != .asm_label and ls.flags > 7)) return corrupt(io, &map);
     }
     errdefer m.overlay.deinit(gpa);
     try m.readLog(gpa, io, dir);
