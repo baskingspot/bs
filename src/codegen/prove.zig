@@ -403,8 +403,9 @@ const max_int_exits = 4;
 /// A walked integer block's last `IntExit` and how many it has.
 const IntBlock = struct { last: u32, n: u32 };
 
-/// `next` is the entry before it with its hash in `Numbers`, or `none`.
-const NumberSnap = struct { key: Key, value: Term, next: u32 };
+/// `hash` is `key`'s, and `next` the entry before it on its chain in
+/// `Numbers`, or `none`.
+const NumberSnap = struct { key: Key, value: Term, hash: u32, next: u32 };
 
 /// A map that forgets its newest entries, which the walk does at the end
 /// of every branch: the entries in the order added, chained by hash. (In
@@ -416,43 +417,54 @@ const Numbers = struct {
     /// least as long as `log`.
     heads: []u32 = &.{},
 
-    fn head(m: *const Numbers, key: Key) *u32 {
-        return &m.heads[@as(usize, @truncate(std.hash_map.getAutoHashFn(Key, void)({}, key))) & (m.heads.len - 1)];
+    fn hashOf(key: Key) u32 {
+        return @truncate(std.hash_map.getAutoHashFn(Key, void)({}, key));
+    }
+
+    fn head(m: *const Numbers, hash: u32) *u32 {
+        return &m.heads[hash & (m.heads.len - 1)];
     }
 
     fn get(m: *const Numbers, key: Key) ?Term {
+        return m.find(key, hashOf(key));
+    }
+
+    fn find(m: *const Numbers, key: Key, hash: u32) ?Term {
         if (m.log.items.len == 0) return null;
-        var i = m.head(key).*;
+        var i = m.head(hash).*;
         while (i != none) : (i = m.log.items[i].next) {
             const e = &m.log.items[i];
-            if (std.meta.eql(e.key, key)) return e.value;
+            if (e.hash == hash and std.meta.eql(e.key, key)) return e.value;
         }
         return null;
     }
 
-    /// Adds `key`, which must not be there.
-    fn add(m: *Numbers, gpa: Allocator, key: Key, value: Term) Allocator.Error!void {
+    /// `key`'s value, which is `value` if it had none.
+    fn getOrAdd(m: *Numbers, gpa: Allocator, key: Key, value: Term) Allocator.Error!Term {
+        const hash = hashOf(key);
+        if (m.find(key, hash)) |v| return v;
         if (m.log.items.len == m.heads.len) {
             const heads = try gpa.alloc(u32, @max(64, 2 * m.heads.len));
             gpa.free(m.heads);
             m.heads = heads;
             @memset(heads, none);
             for (m.log.items, 0..) |*e, i| {
-                const h = m.head(e.key);
+                const h = m.head(e.hash);
                 e.next = h.*;
                 h.* = @intCast(i);
             }
         }
-        const h = m.head(key);
-        try m.log.append(gpa, .{ .key = key, .value = value, .next = h.* });
+        const h = m.head(hash);
+        try m.log.append(gpa, .{ .key = key, .value = value, .hash = hash, .next = h.* });
         h.* = @intCast(m.log.items.len - 1);
+        return value;
     }
 
     /// Forgets all but the first `len` entries.
     fn drop(m: *Numbers, len: usize) void {
         while (m.log.items.len > len) {
             const e = m.log.pop().?;
-            m.head(e.key).* = e.next;
+            m.head(e.hash).* = e.next;
         }
     }
 };
@@ -1370,10 +1382,7 @@ const Walker = struct {
     /// The term of the first instruction that computed the value `key`
     /// names on every path here, else `own`, which is then that first one.
     fn numberOf(w: *Walker, key: Key, own: Term) Allocator.Error!Term {
-        const s = w.s;
-        if (s.numbers.get(key)) |t| return t;
-        try s.numbers.add(w.gpa, key, own);
-        return own;
+        return w.s.numbers.getOrAdd(w.gpa, key, own);
     }
 
     /// Forgets the values `numbers` added since its log had length `len`:
@@ -4344,7 +4353,7 @@ test "Numbers forgets as a map that is rebuilt" {
         const key: Key = .{ .tag = .load, .ty = .none, .x = x, .a = .none, .b = .none };
         try testing.expectEqual(model[x], if (numbers.get(key)) |t| t.a else null);
         if (model[x] == null) {
-            try numbers.add(gpa, key, .{ .tag = .inst, .a = @intCast(step) });
+            _ = try numbers.getOrAdd(gpa, key, .{ .tag = .inst, .a = @intCast(step) });
             model[x] = @intCast(step);
             order[len] = x;
             len += 1;
