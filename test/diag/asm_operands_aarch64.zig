@@ -20,6 +20,11 @@ export fn go() callconv(.naked) void {
     asm volatile ("sxtw w2, w2");
     asm volatile ("uxtb w2, x2");
     asm volatile ("ldr x2, [x3]!");
+    asm volatile ("ldr x1, [x2, , #8]");
+    asm volatile ("add x1, x2, x3,");
+    asm volatile ("ldr x1, [x2, #8]x!");
+    asm volatile ("add x1, x2, #x3");
+    asm volatile ("add x1, x02, x3");
     asm volatile ("mov w1, %w[a]"
         :
         : [a] "i" (1),
@@ -65,6 +70,16 @@ pub fn main() void {}
 //   | asm volatile ("uxtb w2, x2");
 // asm_operands_aarch64.zig:22:19: error[unsupported]: bs codegen (aarch64): inline assembly: '!' writes back an address with an offset: 'ldr x2, [x3]!'
 //   | asm volatile ("ldr x2, [x3]!");
-// asm_operands_aarch64.zig:23:19: error[unsupported]: bs codegen (aarch64): bad asm operand '%w[a]'
+// asm_operands_aarch64.zig:23:19: error[unsupported]: bs codegen (aarch64): inline assembly: an operand is missing at a comma: 'ldr x1, [x2, , #8]'
+//   | asm volatile ("ldr x1, [x2, , #8]");
+// asm_operands_aarch64.zig:24:19: error[unsupported]: bs codegen (aarch64): inline assembly: an operand is missing at a comma: 'add x1, x2, x3,'
+//   | asm volatile ("add x1, x2, x3,");
+// asm_operands_aarch64.zig:25:19: error[unsupported]: bs codegen (aarch64): bad asm memory operand: 'ldr x1, [x2, #8]x!'
+//   | asm volatile ("ldr x1, [x2, #8]x!");
+// asm_operands_aarch64.zig:26:19: error[unsupported]: bs codegen (aarch64): bad asm immediate: 'add x1, x2, #x3'
+//   | asm volatile ("add x1, x2, #x3");
+// asm_operands_aarch64.zig:27:19: error[unsupported]: bs codegen (aarch64): bs does not support this inline assembly instruction yet: 'add x1, x02, x3'
+//   | asm volatile ("add x1, x02, x3");
+// asm_operands_aarch64.zig:28:19: error[unsupported]: bs codegen (aarch64): bad asm operand '%w[a]'
 //   | asm volatile ("mov w1, %w[a]"
-// 18 errors
+// 23 errors

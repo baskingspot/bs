@@ -13,7 +13,7 @@ const builtin = @import("builtin");
 
 noinline fn arith(a: u64, b: u64, w: u32) [8]u64 {
     var r: [8]u64 = undefined;
-    r[0] = asm ("add %[o], %[a], %[b], lsl #3"
+    r[0] = asm ("add %[o], %[a], %[b], lsl#3"
         : [o] "=r" (-> u64),
         : [a] "r" (a),
           [b] "r" (b),

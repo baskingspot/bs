@@ -5276,7 +5276,7 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
 fn vecRegConstraint(c: []const u8) ?VReg {
     const name = regConstraint(c) orelse return null;
     if (name.len < 2 or std.mem.findScalar(u8, "vqdshz", std.ascii.toLower(name[0])) == null) return null;
-    return @fromBackingInt(std.fmt.parseInt(u5, name[1..], 10) catch return null);
+    return @fromBackingInt(asm_sve.regNumber(name[1..]) orelse return null);
 }
 
 /// The register of an asm operand if its constraint wants a SIMD one: the
@@ -5381,9 +5381,9 @@ fn parseReg(name: []const u8) ?ParsedReg {
     if (std.mem.eql(u8, name, "fp")) return .{ .reg = .fp, .width = .x };
     if (std.mem.eql(u8, name, "lr")) return .{ .reg = .lr, .width = .x };
     if (name.len < 2 or (name[0] != 'x' and name[0] != 'w')) return null;
-    const n = std.fmt.parseInt(u8, name[1..], 10) catch return null;
+    const n = asm_sve.regNumber(name[1..]) orelse return null;
     if (n > 30) return null;
-    return .{ .reg = @fromBackingInt(@intCast(n)), .width = if (name[0] == 'x') .x else .w };
+    return .{ .reg = @fromBackingInt(n), .width = if (name[0] == 'x') .x else .w };
 }
 
 /// Container-level assembly (`comptime { asm (...); }`), which
@@ -5622,6 +5622,7 @@ const AsmExpr = struct {
                 const start = p.i;
                 while (p.i < p.s.len and std.ascii.isAlphanumeric(p.s[p.i])) p.i += 1;
                 const digits = p.s[start..p.i];
+                if (std.ascii.startsWithIgnoreCase(digits, "0o")) return null;
                 // 64-bit patterns such as 0xffffffffffffffff are negative values.
                 const v: u64 = if (digits.len > 1 and digits[0] == '0' and std.ascii.isDigit(digits[1]))
                     std.fmt.parseInt(u64, digits[1..], 8) catch return null
@@ -5731,7 +5732,7 @@ fn asmCrossLabels(cg: *CodeGen, locals: *LocalLabels) Error!void {
 /// `tok` as a shift or extension: its name, any case, then an amount,
 /// with or without `#`, which extensions may leave out.
 fn parseModifier(tok: []const u8) ?AsmOperand {
-    const sp = std.mem.findAny(u8, tok, " \t") orelse tok.len;
+    const sp = std.mem.findAny(u8, tok, " \t#") orelse tok.len;
     if (sp != 3 and sp != 4) return null;
     var buf: [4]u8 = undefined;
     const name = std.ascii.lowerString(&buf, tok[0..sp]);
@@ -5739,7 +5740,8 @@ fn parseModifier(tok: []const u8) ?AsmOperand {
     const op: Modifier = if (msl) .lsl else std.meta.stringToEnum(Modifier, name) orelse return null;
     var amount_tok = std.mem.trim(u8, tok[sp..], " \t");
     if (amount_tok.len == 0) return if (msl) null else .{ .modifier = .{ .op = op, .amount = null } };
-    if (amount_tok[0] == '#') amount_tok = amount_tok[1..];
+    if (amount_tok[0] == '#') amount_tok = std.mem.trimStart(u8, amount_tok[1..], " \t");
+    for (amount_tok) |c| if (!std.ascii.isAlphanumeric(c)) return null;
     const amount = std.fmt.parseInt(u8, amount_tok, 0) catch return null;
     return if (msl) .{ .msl = amount } else .{ .modifier = .{ .op = op, .amount = amount } };
 }
@@ -5750,7 +5752,7 @@ fn parseVReg(tok: []const u8) ?AsmOperand {
     if (tok.len < 2) return null;
     const kind = VKind.of(tok[0]) orelse return null;
     const dot = std.mem.findScalar(u8, tok, '.') orelse tok.len;
-    const n = std.fmt.parseInt(u5, tok[1..dot], 10) catch return null;
+    const n = asm_sve.regNumber(tok[1..dot]) orelse return null;
     if (kind == .v and tok.len - dot >= 5 and tok[dot + 2] == '[' and tok[tok.len - 1] == ']') {
         const log2 = std.mem.findScalar(u8, "bhsd", std.ascii.toLower(tok[dot + 1])) orelse return null;
         const index = std.fmt.parseInt(u8, tok[dot + 3 .. tok.len - 1], 10) catch return null;
@@ -5822,25 +5824,10 @@ fn assembleStatement(cg: *CodeGen, line_in: []const u8, names: *const std.String
     }
     var operands: [6]AsmOperand = undefined;
     var n: usize = 0;
-    // Split at commas outside brackets.
-    const rest = line[sp..];
-    var depth: u32 = 0;
-    var start: usize = 0;
-    for (rest, 0..) |c, k| {
-        switch (c) {
-            '[', '{' => depth += 1,
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
-        if ((c == ',' and depth == 0) or k == rest.len - 1) {
-            const end = if (c == ',' and depth == 0) k else k + 1;
-            const tok = std.mem.trim(u8, rest[start..end], " \t");
-            start = k + 1;
-            if (tok.len == 0) continue;
-            if (n == operands.len) return cg.fail("asm instruction with too many operands: '{s}'", .{line});
-            operands[n] = try cg.asmOperand(tok, names, locals, line);
-            n += 1;
-        }
+    var it: asm_sve.Operands = .init(line[sp..]);
+    while (it.next()) |tok| : (n += 1) {
+        if (n == operands.len) return cg.fail("asm instruction with too many operands: '{s}'", .{line});
+        operands[n] = try cg.asmOperand(tok, names, locals, line);
     }
     // A post-index immediate follows the memory operand.
     if (n >= 2 and operands[n - 2] == .mem and operands[n - 1] == .imm and std.mem.find(u8, line, "]!") == null) {
@@ -5917,12 +5904,15 @@ fn asmNamedRegs(cg: *CodeGen, text: []const u8, names: *const std.StringHashMapU
 }
 
 fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnmanaged(AsmArg), locals: *LocalLabels, line: []const u8) Error!AsmOperand {
+    if (tok.len == 0) return cg.fail("inline assembly: an operand is missing at a comma: '{s}'", .{line});
     if (tok[0] == '[') {
         const close = std.mem.findScalarLast(u8, tok, ']') orelse return cg.fail("bad asm memory operand: '{s}'", .{line});
         const inner = tok[1..close];
-        const pre = std.mem.endsWith(u8, tok, "!");
-        var it = std.mem.tokenizeScalar(u8, inner, ',');
-        const base_tok = std.mem.trim(u8, it.next() orelse return cg.fail("bad asm memory operand: '{s}'", .{line}), " \t");
+        const after = std.mem.trimStart(u8, tok[close + 1 ..], " \t");
+        const pre = std.mem.eql(u8, after, "!");
+        if (after.len != 0 and !pre) return cg.fail("bad asm memory operand: '{s}'", .{line});
+        var it = std.mem.splitScalar(u8, inner, ',');
+        const base_tok = std.mem.trim(u8, it.first(), " \t");
         const base = switch (try cg.asmOperand(base_tok, names, locals, line)) {
             .reg => |r| if (r.width == .x and r.reg != .zr) r.reg else return cg.fail("bad asm memory base (an x register or sp): '{s}'", .{line}),
             else => return cg.fail("bad asm memory base: '{s}'", .{line}),
@@ -5967,8 +5957,11 @@ fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnma
     }
     if (tok[0] == '#') {
         const rest = std.mem.trimStart(u8, tok[1..], " \t");
-        if (rest.len == 0) return cg.fail("bad asm immediate: '{s}'", .{line});
-        return cg.asmOperand(rest, names, locals, line);
+        if (rest.len != 0 and rest[0] != '#') {
+            const op = try cg.asmOperand(rest, names, locals, line);
+            if (op == .imm or op == .fimm) return op;
+        }
+        return cg.fail("bad asm immediate: '{s}'", .{line});
     }
     if (tok[0] == '{') return cg.asmRegList(tok, names, locals, line);
     if (tok[0] == '%') {

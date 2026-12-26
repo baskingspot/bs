@@ -25,7 +25,12 @@ pub fn encode(mnemonic: []const u8, text: []const u8, sve: bool, msg: *[]const u
     }
     if (std.mem.findScalar(u8, text, '%') != null) return error.AsmUnsupported;
     var ops: [4][]const u8 = undefined;
-    const n = split(text, &ops) orelse return error.AsmUnsupported;
+    var n: usize = 0;
+    var it: Operands = .init(text);
+    while (it.next()) |op| : (n += 1) {
+        if (n == ops.len) return error.AsmUnsupported;
+        ops[n] = op;
+    }
     msg.* = "invalid operand for instruction";
     switch (kind) {
         .arith => |base| {
@@ -48,7 +53,9 @@ pub fn encode(mnemonic: []const u8, text: []const u8, sve: bool, msg: *[]const u
             if (n == 3) {
                 const m = ops[2];
                 if (!std.ascii.startsWithIgnoreCase(m, "mul")) return error.AsmInvalid;
-                const v = imm(std.mem.trim(u8, m[3..], " \t")) orelse return error.AsmInvalid;
+                const amount = std.mem.trimStart(u8, m[3..], " \t");
+                if (amount.len == 0 or amount[0] != '#') return error.AsmInvalid;
+                const v = imm(amount) orelse return error.AsmInvalid;
                 if (v < 1 or v > 16) return error.AsmInvalid;
                 mul = @intCast(v);
             }
@@ -129,8 +136,8 @@ pub const Kind = union(enum) {
     /// operand is a Z register.
     fn ofVectors(m: []const u8, text: []const u8) ?Kind {
         const base: u32 = if (std.ascii.eqlIgnoreCase(m, "add")) 0x04200000 else if (std.ascii.eqlIgnoreCase(m, "sub")) 0x04200400 else return null;
-        const first = text[0 .. std.mem.findScalar(u8, text, ',') orelse text.len];
-        return if (zReg(std.mem.trim(u8, first, " \t")) != null) .{ .arith = base } else null;
+        var it: Operands = .init(text);
+        return if (zReg(it.next() orelse return null) != null) .{ .arith = base } else null;
     }
 
     pub fn of(m: []const u8) ?Kind {
@@ -151,31 +158,33 @@ pub const Kind = union(enum) {
     }
 };
 
-/// The comma-separated operands of `text`, commas inside brackets and
-/// braces kept, into `out`; null if there are more than `out` holds.
-fn split(text: []const u8, out: [][]const u8) ?usize {
-    var n: usize = 0;
-    var depth: u32 = 0;
-    var start: usize = 0;
-    for (text, 0..) |c, k| {
-        switch (c) {
-            '[', '{' => depth += 1,
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
-        const last = k == text.len - 1;
-        if ((c == ',' and depth == 0) or last) {
-            const end = if (c == ',' and depth == 0) k else k + 1;
-            const tok = std.mem.trim(u8, text[start..end], " \t");
-            start = k + 1;
-            if (tok.len == 0) continue;
-            if (n == out.len) return null;
-            out[n] = tok;
-            n += 1;
-        }
+/// The operands of an instruction with text `rest`, split at the commas
+/// outside brackets and braces. One is empty where nothing is between two.
+pub const Operands = struct {
+    rest: ?[]const u8,
+
+    pub fn init(text: []const u8) Operands {
+        return .{ .rest = if (std.mem.trim(u8, text, " \t").len == 0) null else text };
     }
-    return n;
-}
+
+    pub fn next(it: *Operands) ?[]const u8 {
+        const text = it.rest orelse return null;
+        it.rest = null;
+        var depth: u32 = 0;
+        const end = for (text, 0..) |c, k| {
+            switch (c) {
+                '[', '{' => depth += 1,
+                ']', '}' => depth -|= 1,
+                ',' => if (depth == 0) {
+                    it.rest = text[k + 1 ..];
+                    break k;
+                },
+                else => {},
+            }
+        } else text.len;
+        return std.mem.trim(u8, text[0..end], " \t");
+    }
+};
 
 fn splitComma(text: []const u8, out: [][]const u8) ?usize {
     var n: usize = 0;
@@ -191,13 +200,19 @@ fn splitComma(text: []const u8, out: [][]const u8) ?usize {
 fn imm(tok_in: []const u8) ?i64 {
     var tok = tok_in;
     if (tok.len != 0 and tok[0] == '#') tok = tok[1..];
+    if (std.mem.findScalar(u8, tok, '_') != null) return null;
     return std.fmt.parseInt(i64, tok, 0) catch null;
+}
+
+/// The number in a register's name, which has one spelling.
+pub fn regNumber(digits: []const u8) ?u5 {
+    if (digits.len == 0 or !std.ascii.isDigit(digits[0]) or digits.len > 1 and digits[0] == '0') return null;
+    return if (digits.len > 2) null else std.fmt.parseInt(u5, digits, 10) catch null;
 }
 
 fn regNum(tok: []const u8, prefix: u8) ?u32 {
     if (tok.len < 2 or std.ascii.toLower(tok[0]) != prefix) return null;
-    const v = std.fmt.parseInt(u5, tok[1..], 10) catch return null;
-    return v;
+    return regNumber(tok[1..]) orelse null;
 }
 
 /// x0-x30, and xzr when `zr`.
@@ -301,6 +316,9 @@ test encode {
     try testing.expectError(error.AsmInvalid, encode("cntb", "x0", false, &msg));
     try testing.expectError(error.AsmInvalid, encode("ld1h", "z0.b, p0/z, [x1]", true, &msg));
     try testing.expectError(error.AsmInvalid, encode("ld1b", "z0.b, p0, [x1]", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("ptrue", "p0.b,", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("ptrue", "p01.b", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("cntb", "x0, all, mul 4", true, &msg));
     try testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p8, [x1]", true, &msg));
     try testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p0, [x1, #8, mul vl]", true, &msg));
 }
