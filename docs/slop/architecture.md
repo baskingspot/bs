@@ -390,7 +390,10 @@ record their own dependency lists (the memo entry's, the lowered body's),
 which must not miss a read.
 
 Function bodies depend on the *signatures* of the functions they call, not on
-their bodies. Editing a function body therefore re-analyzes and re-generates
+their bodies. A generic function's type lacks the parameter and return types
+that a call evaluates from its arguments, so its item has a hash of the
+prototype's source too (`InternPool.Func.proto`), and one with another
+prototype is another function. Editing a function body therefore re-analyzes and re-generates
 only that function. The one exception is an inferred error set: a caller
 that needs the callee's resolved set (to switch on it or coerce it to an
 explicit set) depends on it (`Dependee.func_ies`), and resolving it analyzes
@@ -5367,9 +5370,8 @@ records only what changed, and links from the manifest.
   a function of its own, with the declaration's ZIR and that type, and
   its calls instantiate it; it is not the declaration's value, but it is no
   stale function either. `Zcu.isCoercedFunc` tells one from the types (a
-  generic type, of a declaration that is generic, with its parameter
-  count, calling convention and comptime parameters); the old function
-  of a generic declaration that kept those passes as one
+  generic type, of a declaration that is generic, with its prototype,
+  calling convention and comptime parameters)
   (test/run/edit_coerced_generic.zig).
 - `BS_CACHE_VERIFY` compares a full build with the edit build's manifest
  , and also requires the full build's nodes to be neither

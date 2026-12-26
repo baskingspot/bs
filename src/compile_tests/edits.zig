@@ -329,6 +329,54 @@ test "inputs that come and go" {
     }.check);
 }
 
+// A generic function's type has no parameter or return type that depends on an
+// argument: a call evaluates it. An edit to one of those types alone left the
+// callers with the instance of the old types.
+test "edits to a generic function's prototype" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_]bool{ false, true }) |eager| for ([_]struct { []const u8, []const u8, []const u8, u8, []const u8 }{
+                .{ "@Int(.unsigned, @bitSizeOf(T))", "!T", "x", 1, "" },
+                .{ "@Int(.unsigned, @bitSizeOf(T) * 2)", "!T", "@intCast(x)", 2, "m.direct m.passed" },
+                .{ "@Int(.unsigned, @bitSizeOf(T) * 2)", "error{ Odd, Even }!T", "@intCast(x)", 2, "m.direct m.passed" },
+                // The body alone: no caller of it.
+                .{ "@Int(.unsigned, @bitSizeOf(T) * 2)", "error{ Odd, Even }!T", "@intCast(x + 0)", 2, "" },
+            }, 0..) |step, n| {
+                const param, const ret, const value, const size, const callers = step;
+                try p.write("m.zig", try p.arena.print(
+                    \\pub fn main() u8 {{
+                    \\    var x: u8 = 3;
+                    \\    _ = &x;
+                    \\    return direct(x) * 10 + passed(x);
+                    \\}}
+                    \\noinline fn direct(x: u8) u8 {{
+                    \\    return (size(u8, x) catch 0) - x;
+                    \\}}
+                    \\noinline fn passed(x: u8) u8 {{
+                    \\    return through(size, x);
+                    \\}}
+                    \\inline fn through(comptime f: anytype, x: u8) u8 {{
+                    \\    return (f(u8, x) catch 0) - x;
+                    \\}}
+                    \\noinline fn size(comptime T: type, x: {s}) {s} {{
+                    \\    return @as(T, {s}) + @sizeOf(@TypeOf(x));
+                    \\}}
+                    \\
+                , .{ param, ret, value }));
+                try p.expectExit("m.zig", .{ .eager = eager, .verify = false }, size * 11);
+                if (n == 0) continue;
+                for ([_][]const u8{ "m.direct", "m.passed" }) |name| {
+                    const again = for (p.redone.?) |r| {
+                        if (std.mem.eql(u8, r, name)) break true;
+                    } else false;
+                    try testing.expectEqual(std.mem.find(u8, callers, name) != null, again);
+                }
+                try p.verify("m.zig", .{ .eager = eager });
+            };
+        }
+    }.check);
+}
+
 // `f`'s inline decision keeps its node and result when its type changes. A
 // lazy build that left the node's subject naming the old function made the
 // next build crash.

@@ -682,6 +682,10 @@ pub const Func = struct {
     /// comptime parameters (`.none` for runtime parameters).
     generic_owner: Index = .none,
     comptime_args: []const Index = &.{},
+    /// Of a generic function, the hash of its prototype's source, else 0:
+    /// a call evaluates parameter and return types that `ty` does not have
+    /// (`.generic_poison_type`), so with others it is another function.
+    proto: u64 = 0,
 };
 
 pub const Key = union(enum) {
@@ -1505,7 +1509,7 @@ fn encode(ip: *InternPool, local: *Local, key: Key) !Item {
             .repeated_elem => |e| return .{ .tag = .aggregate_repeated, .data = try ip.addExtra(local, &.{ idx(a.ty), idx(e) }) },
         },
         .func => |f| {
-            const start = try ip.addExtra(local, &.{ @backingInt(f.owner_nav), idx(f.ty), @backingInt(f.zir_inst), idx(f.generic_owner), @intCast(f.comptime_args.len) });
+            const start = try ip.addExtra(local, &.{ @backingInt(f.owner_nav), idx(f.ty), @backingInt(f.zir_inst), idx(f.generic_owner), @truncate(f.proto), @intCast(f.proto >> 32), @intCast(f.comptime_args.len) });
             _ = try ip.addExtra(local, @ptrCast(f.comptime_args));
             return .{ .tag = .func, .data = start };
         },
@@ -1670,7 +1674,8 @@ inline fn decodeItem(ip: *const InternPool, comptime tag: Tag, index: Index, ite
             .ty = I.i(extra[d + 1]),
             .zir_inst = @fromBackingInt(extra[d + 2]),
             .generic_owner = I.i(extra[d + 3]),
-            .comptime_args = @ptrCast(extra[d + 5 ..][0..extra[d + 4]]),
+            .proto = extra[d + 4] | @as(u64, extra[d + 5]) << 32,
+            .comptime_args = @ptrCast(extra[d + 7 ..][0..extra[d + 6]]),
         } },
         .extern_func => .{ .extern_func = .{ .name = I.s(extra[d]), .ty = I.i(extra[d + 1]), .is_weak = extra[d + 2] != 0 } },
         .extern_var => .{ .extern_var = .{ .name = I.s(extra[d]), .ty = I.i(extra[d + 1]), .site = I.s(extra[d + 2]) } },
@@ -1998,6 +2003,7 @@ pub fn hashKey(ip: *const InternPool, key: Key) Hash {
             ip.hashIndex(&h, f.ty);
             ip.hashIndex(&h, f.generic_owner);
             ip.hashIndices(&h, f.comptime_args);
+            h.int(u64, f.proto);
         },
         .extern_func => |f| {
             ip.hashString(&h, f.name);
@@ -2208,6 +2214,7 @@ fn lookupHash(ip: *const InternPool, key: Key) u64 {
             h.int(u32, u.i(f.zir_inst));
             h.int(u32, u.i(f.generic_owner));
             u.list(&h, f.comptime_args);
+            h.int(u64, f.proto);
         },
         .extern_func => |f| {
             h.int(u32, u.i(f.name));
@@ -2311,7 +2318,7 @@ inline fn keyEql(ip: *const InternPool, a: Key, b: Key) bool {
         .func => |x| {
             const y = b.func;
             return x.owner_nav == y.owner_nav and x.ty == y.ty and x.zir_inst == y.zir_inst and
-                x.generic_owner == y.generic_owner and eqlIdx(Index, x.comptime_args, y.comptime_args);
+                x.generic_owner == y.generic_owner and x.proto == y.proto and eqlIdx(Index, x.comptime_args, y.comptime_args);
         },
         .extern_func => |x| x.name == b.extern_func.name and x.ty == b.extern_func.ty and x.is_weak == b.extern_func.is_weak,
         .extern_var => |x| x.name == b.extern_var.name and x.ty == b.extern_var.ty and x.site == b.extern_var.site,

@@ -20,6 +20,8 @@ Changes a user of bs notices, newest first, in the
 ### Fixed
 
 - A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line. A new export with the name of one in an unchanged file was reported only after the other errors were fixed.
+- An edit to a parameter or return type of a generic function that depends on a comptime argument, such as `[n]u8` to `[n + 1]u8`, reaches the function's callers. They went on calling the function with the old type, and so the program could give wrong results.
+- A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line.
 - `bs build --watch` builds again when an embedded file or a ZON file changes also after an edit elsewhere. After an edit that left the code that reads such a file alone, it no longer watched the file.
 - With `--error-format=json`, an error has all its notes, where bs left out those past the 64th, and its texts are always strings. A message with a byte that is not UTF-8, or a source line cut inside a character, was an array of numbers.
 - A `switch` with `inline else` works on the inferred error set of a function (`f() catch |err| switch (err) { inline else => |e| ... }`) and on integers of more than 12 bits, within the branch quota. bs said it cannot enumerate their values.

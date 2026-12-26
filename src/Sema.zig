@@ -21423,7 +21423,12 @@ fn zirFunc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     } });
     if (body_len == 0) return .fromInterned(fn_ty);
     if (sema.owner_nav == .none) return sema.fail(block, src, "function declared outside of a declaration", .{});
-    return .fromInterned(try sema.intern(.{ .func = .{ .owner_nav = sema.owner_nav, .ty = fn_ty, .zir_inst = inst } }));
+    // A prototype's hash follows the body and three words of locations.
+    const proto: u64 = if (Type.fnIsGeneric(ip, ip.keyPayload(.func_type, fn_ty))) blk: {
+        const words: [*]const u32 = @ptrCast(fn_info.body.ptr + body_len + 3);
+        break :blk @bitCast(words[0..2].*);
+    } else 0;
+    return .fromInterned(try sema.intern(.{ .func = .{ .owner_nav = sema.owner_nav, .ty = fn_ty, .zir_inst = inst, .proto = proto } }));
 }
 
 const CallArgs = union(enum) {

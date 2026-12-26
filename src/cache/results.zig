@@ -323,6 +323,7 @@ pub const Encoder = struct {
             .func => |f| blk: {
                 if (!try e.pushNav(f.owner_nav) or !try e.pushRef(f.ty)) break :blk false;
                 try e.push(@backingInt(f.zir_inst));
+                try e.push64(f.proto);
                 break :blk try e.pushRef(f.generic_owner) and try e.pushRefs(f.comptime_args);
             },
             .extern_func => |f| blk: {
@@ -795,6 +796,7 @@ pub fn Decoder(comptime Resolver: type) type {
                     const owner_nav = try d.nav(c) orelse return null;
                     const ty = try d.ref(c) orelse return null;
                     const zir_inst: Zir.Inst.Index = @fromBackingInt(@intCast(c.next()));
+                    const proto = c.next64();
                     const generic_owner = try d.ref(c) orelse return null;
                     const args = try d.refs(c) orelse return null;
                     return d.resolver.func(.{
@@ -803,6 +805,7 @@ pub fn Decoder(comptime Resolver: type) type {
                         .zir_inst = zir_inst,
                         .generic_owner = generic_owner,
                         .comptime_args = d.scratch.items[args..],
+                        .proto = proto,
                     });
                 },
                 .extern_func => blk: {

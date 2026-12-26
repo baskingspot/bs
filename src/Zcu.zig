@@ -1795,14 +1795,12 @@ pub fn isStaleFunc(zcu: *Zcu, func: InternPool.Index) bool {
 /// alone tell, and that holds through a chain of them (the parameter
 /// types need not: `anytype` between two types that do not coerce). The
 /// old function of a declaration that is not generic, or that changed its
-/// parameter count, calling convention or which parameters are comptime,
-/// is not one; that of a generic declaration that kept them passes, as
-/// the function it coerces to.
+/// prototype, is not one.
 fn isCoercedFunc(zcu: *Zcu, decl_val: InternPool.Index, item: InternPool.Func) bool {
     const ip = &zcu.ip;
     if (ip.keyTag(decl_val) != .func) return false;
     const decl = ip.keyPayload(.func, decl_val);
-    if (decl.zir_inst != item.zir_inst or decl.generic_owner != .none or item.generic_owner != .none) return false;
+    if (decl.zir_inst != item.zir_inst or decl.proto != item.proto or decl.generic_owner != .none or item.generic_owner != .none) return false;
     const s = ip.keyPayload(.func_type, decl.ty);
     const d = ip.keyPayload(.func_type, item.ty);
     // Only a generic type makes a function of its own, and only of a
