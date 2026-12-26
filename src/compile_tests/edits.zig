@@ -1270,7 +1270,20 @@ test "a relink writes the first build's bytes, whatever the command line" {
                 \\}
                 \\
             );
+            try p.write("c.zig",
+                \\extern var c_y: c_int;
+                \\extern fn c_fn(c_long) c_long;
+                \\var placed: u8 linksection("placed") = 1;
+                \\var code: u16 = 2;
+                \\export fn seen() void {}
+                \\pub fn main() u8 {
+                \\    return @as(u8, @intCast(c_y + c_fn(2))) + placed + @errorName(@errorFromInt(code))[0];
+                \\}
+                \\
+            );
             for ([_]struct { []const u8, Project.Options }{
+                .{ "c.zig", .{ .object = cases.edit, .flags = &.{ "--stack", "1048576" } } },
+                .{ "c.zig", .{ .object = cases.edit, .flags = &.{"-fstrip"} } },
                 .{ "a.zig", .{ .target = "aarch64-linux" } },
                 .{ "m.zig", .{} },
                 .{ "m.zig", .{ .flags = &.{ "--stack", "1048576" } } },
