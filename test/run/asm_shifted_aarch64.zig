@@ -144,7 +144,9 @@ noinline fn compare(a: u64, b: u64, w: u32) [4]u64 {
 
 noinline fn short(a: u64, b: u64) [6]u64 {
     var r: [6]u64 = undefined;
-    r[0] = asm ("add %[o], %[a], #0xfff000; sub %[o], %[o], #0xfff000"
+    r[0] = asm (
+        \\add %[o], %[a], #0xfff000
+        \\sub %[o], %[o], #0xfff000
         : [o] "=&r" (-> u64),
         : [a] "r" (a),
     );
