@@ -7069,148 +7069,41 @@ bs's own backend took 0.25 s and 0.03 s for them.
   source lines or reference traces). With `BS_CACHE=off` every update is
   a full build, which tells analysis failures from the cache's.
 
-## Diagnostics (designed 2026-11-03, accepted by the owner; being built)
+## Diagnostics
 
-Two owner decisions (AGENTS.md) shape this section: bs's main users are
-coding agents, so compile errors are shaped for them; and bs may reject
-more than upstream, as long as everything else upstream accepts keeps its
-meaning and upstream's std and `test/behavior` still compile. `zig build`
-integration comes after it.
-
-The owner's review (2026-11-03) settled:
+bs's main users are coding agents, so its compile errors are shaped for them:
+exact locations, the facts an agent needs to fix the error, and fixes where bs
+knows them, in a form a program can parse. The owner settled (2026-11-03):
 
 1. Text by default, JSON lines with `--error-format=json`.
 2. Upstream's wording stays where it's clear; the code, candidates,
    hints, notes and fixes are added around it.
-3. Fail early, as upstream: no recovery. A failed unit still fails its
-   dependents silently. More compile cycles are fine because bs is
-   fast, and the cache change below makes each cycle cheap. (AstGen
-   errors first stopped the build before Sema. Upstream does that only
-   when a file cannot be lowered, so since 2026-11-04 bs analyzes
-   after the others too, with replay; see "AstGen" below.)
+3. Fail early, as upstream: no recovery. A failed unit fails its dependents
+   silently. A poison error set for failed callees, which would show more
+   independent errors in one build, was rejected: builds are fast, so more
+   compile cycles are fine.
 4. No error limit.
-5. No bs-only checks other than the ziglint rules ("ziglint's
-   rules as compile errors", below), and no `-fanalyze-unreferenced`
-   for now. Their measurements stay below as background, marked not
-   adopted.
+5. No bs-only checks other than the opt-in ziglint rules ("ziglint's
+   rules as compile errors", below), and no `-fanalyze-unreferenced`.
 6. A failing build commits the manifest for the units that succeeded, so
-   the build after an error isn't cold.
-
-### What agents get today (measured)
-
-A three-function program with three independent mistakes an agent makes in
-0.17 (`std.io`, `std.ArrayList(u8).init(gpa)`, returning a `usize` as
-`u32`) shows the problems. Both upstream and bs:
-
-- **report one error per build.** `main` calls `try greet()`, so `main`
-  depends on `greet`'s inferred error set. `greet` fails, so `main` fails,
-  and `collect` and `count` are never analyzed. The agent needs three
-  compile cycles for three independent errors. Likewise, any AstGen error,
-  even "unused function parameter", stops the build before Sema, so no
-  semantic error is shown with it. (The owner kept this fail-early
-  behavior; see decision 3.)
-- **spend tokens on noise.** Upstream adds a reference trace through
-  `std/start.zig` (four frames plus "2 reference(s) hidden"), a caret line
-  per location, and a note "struct declared here" pointing at
-  `std.zig:1:1`, whose source line is `pub const AutoHashMap = ...`. bs
-  prints three "called inline here" notes through `start.zig` instead.
-  Upstream's output for the three errors (one build each) is 642 tokens
-  (o200k tokenizer).
-- **omit the facts the agent goes looking for.** "has no member named
-  'io'" gives no candidate (`Io`). The rename of `std.ascii.indexOfIgnoreCase`
-  to `findIgnoreCase` gives none either, and neither says what replaced a
-  removed API. A type mismatch prints an inferred error set as
-  `@typeInfo(@typeInfo(@TypeOf(a2.leak)).@"fn".return_type.?).error_union.error_set!u32`.
+   the build after an error isn't cold. This is not built (see "Errors and
+   the cache").
 
 API drift is likely the largest class of agent mistakes in Zig, since
-models are trained on several std versions. That's not measured across
-agents; the corpus below should track it. Writing this section's scratch
-tools hit three drift errors (`Ast.parse` options,
-`std.ascii.indexOfIgnoreCase`, `std.fs.cwd`), and none of the messages
-named the replacement.
-
-The accepted form carries more facts (candidates, a migration hint, the
-declaration of `n`, a fix, a user-code reference) in 304 tokens for the
-same three errors. Since bs fails early as upstream does, they still
-take three builds; the listing shows them together:
-
-```
-e.zig:4:21: error[no-member]: 'std' has no member named 'io'
-  | const out = std.io.getStdOut().writer();
-  candidates: Io
-  hint: std.io was replaced by std.Io; stdout is std.Io.File.stdout().writer(io, &buffer)
-  ref: main e.zig:20:14
-e.zig:9:33: error[no-member]: 'std.ArrayList(u8)' has no member named 'init'
-  | var list = std.ArrayList(u8).init(gpa);
-  candidates: initCapacity, initBuffer, empty
-  hint: std.ArrayList is unmanaged: `var list: std.ArrayList(u8) = .empty;`, then pass the allocator to each call (`list.append(gpa, x)`, `list.deinit(gpa)`)
-  ref: main e.zig:21:16
-e.zig:16:12: error[type-mismatch]: expected 'u32', found 'usize'
-  | return n;
-  note: u32 cannot represent all usize values
-  note e.zig:13:29: return type declared here
-  note e.zig:14:9: 'n' declared here: var n: usize = 0;
-  fix? e.zig:16:12-16:13: "@intCast(n)"
-  ref: main e.zig:22:14
-3 errors
-```
-
-The same three records as JSON lines are 428 tokens (cl100k: 633, 301 and
-414 for upstream, text and JSON).
-
-### Lessons from other compilers
-
-- **rustc**: a stable code per error (`E0308`, lint names such as
-  `unused_variables`), a primary span plus labeled secondary spans,
-  `help`/`note` children, `rustc --explain` for long explanations, and
-  `--error-format=json` with byte and line/column spans and suggestions
-  graded by applicability (`MachineApplicable`, `MaybeIncorrect`,
-  `HasPlaceholders`, `Unspecified`); `cargo fix` applies only the first
-  kind. bs takes all of this. The human rendering (ASCII art,
-  multi-line labels) costs tokens without adding facts.
-- **Go**: compiler errors are one `file:line:col: message` line each, and
-  the compiler rejects some things other languages only warn about
-  (unused imports and variables), which is the precedent for bs's extra
-  errors. `go vet` analyzers report `Diagnostic{Pos, End, Category,
-  Message, SuggestedFixes []{Message, TextEdits}, Related}`, and `go
-  test` runs only a high-confidence subset of vet automatically. Checks
-  that fail a build must be nearly free of false positives.
-- **Elm**: every error says what it found, what it expected, and what to
-  try ("These names seem close though:" with candidates, plus "Hint:" lines
-  that teach the language), and `--report=json` exposes the same content.
-  bs takes the candidates and hints, not the conversational prose.
-- **TypeScript**: numeric codes (`TS2322`), a compact non-pretty mode
-  (`file(3,5): error TS2322: ...`), an elaboration chain for nested type
-  mismatches ("Type 'X' is not assignable to type 'Y'. Property 'z' is
-  missing..."), `relatedInformation` locations, and code fixes served
-  by the language service. bs takes the chain for nested mismatches
-  (a field of a struct literal, a parameter of a function type) and the
-  related locations.
-
-Codes are mnemonic names (`no-member`, `type-mismatch`), as rustc's lint
-names and Go's analyzer names are, rather than numbers. An agent can read a
-name without looking it up, and the name costs one to three tokens.
+models are trained on several std versions. Upstream's message for
+`std.io.getStdOut()` or `std.ArrayList(u8).init(gpa)` names no replacement.
+`tools/diag/eval` scores bs and upstream on such mistakes.
 
 ### Output form
 
-**Recommendation: text by default, JSON lines with
-`--error-format=json`.** Both render from the same record, so neither form
-has a fact the other lacks; JSON adds byte offsets. Text is the default
-because:
+Both forms render from one record (`diag.Diagnostic`, `diag.render`). Text is
+the default because an agent reads the compiler's stderr directly, it took
+29% fewer tokens than the same JSON for three typical errors, and the first
+line of each error keeps the universal `path:line:col: error...:` shape that
+editors, `grep` and agent harnesses parse. JSON is for programs: harnesses
+that apply fixes, and editors.
 
-- an agent reads the compiler's stderr directly in a shell tool, and
-  measured on the example above, text costs 29% fewer tokens than the
-  same JSON;
-- models read compiler text well, trained on rustc, gcc and upstream zig
-  output;
-- the first line of each error keeps the universal
-  `path:line:col: error...:` shape, so editors' problem matchers, `grep`,
-  and agent harnesses that parse upstream's output keep working.
-
-JSON is for programs: harnesses that apply fixes, editors, and a later
-`bs fix`.
-
-**Text grammar.** One error is a header line followed by indented detail
+**Text.** One error is a header line followed by indented detail
 lines, each starting with a keyword:
 
 ```
@@ -7222,11 +7115,10 @@ lines, each starting with a keyword:
   fix[?] <path>:<line>:<col>-<line>:<col>: "<replacement text>"
   call: <path>:<line>:<col> inline|comptime|generic, ..., +<n> std
   ref: <fn> <path>:<line>:<col> <- <fn> <path>:<line>:<col> (+<n> std frames)
-  in <n> instances: <comptime args of the first ones>
 ```
 
-The output ends with `<n> errors`; there is no limit. Lines and columns are 1-based, and columns count
-bytes, as upstream. `fix` is exact (apply as is); `fix?` is valid code
+The output ends with `<n> errors`. Lines and columns are 1-based, and columns
+count bytes, as upstream. `fix` is exact (apply as is); `fix?` is valid code
 that may not be what the author meant, or has a placeholder
 (`@panic("TODO")`). The replacement is a Zig string literal, so
 insertions of whole lines (`"    _ = x;\n"`) and deletions (`""`) read
@@ -7239,51 +7131,43 @@ the fix there (`Zcu.argumentOrigin`). No fix edits a file under the zig
 lib directory.
 
 **JSON lines.** One object per error, with short keys:
-`{"code", "file", "line", "col", "span": [start, end], "msg", "src",
-"notes": [{"file", "line", "col", "span", "msg", "src"}], "candidates",
-"hint", "fixes": [{"applicability": "exact"|"maybe"|"placeholder",
-"edits": [{"file", "span", "text"}]}], "calls": [{"file", "line", "col",
-"kind"}], "ref": [{"fn", "file", "line", "col"}], "instances"}`. `calls`
-lists every frame, the lib directory's included. Spans are 0-based byte offsets, end exclusive.
-Absent fields are omitted, not null. The last line is
-`{"summary": {"errors": n}}`. As with rustc, consumers must
+`{"code", "rule", "file", "line", "col", "span": [start, end], "msg",
+"count", "src", "notes": [{"file", "line", "col", "span", "msg", "count",
+"src"}], "candidates", "hint", "fixes": [{"applicability":
+"exact"|"maybe"|"placeholder", "edits": [{"file", "span", "text"}]}],
+"calls": [{"file", "line", "col", "kind", "count"}], "ref": [{"fn", "file",
+"line", "col"}]}`. `calls` and `ref` list the lib directory's frames too, up
+to 64. Spans are 0-based byte offsets, end exclusive. Absent fields are
+omitted, not null. `{"compile_log": [...]}` follows the errors when there is
+output, and the last line is `{"summary": {"errors": n}}`. Consumers must
 ignore unknown keys.
 
-**Token efficiency rules**, each checked by the corpus tests below:
+**Token efficiency rules:**
 
 1. The primary location's source line is printed once, without a caret
    line. The column is in the header, and models misread caret alignment.
    Notes print their source line only when it is a declaration (one line,
-   trimmed).
+   trimmed). A line over 160 bytes prints as a window around the column.
 2. Paths are relative to the working directory. Files under the zig lib
    directory print as `std/...` (or `compiler_rt/...`, `lib/...`), not as
    an absolute cache path (about 15 tokens each).
-3. Frames in std, `builtin` and compiler_rt collapse into a count. The
-   nearest frame in a user module (a module given on the command line
-   whose files are not under the zig lib directory) is always shown. When an error's own location is inside std
-   (a `std.fmt` format-string error, a comptime `assert`) and the call
-   chain reaches user code, the innermost user frame becomes the header
-   location, and the std location becomes a note `raised at std/...`.
-   That changes only the rendering.
-4. Identical errors from several generic instances of one source location
-   render once, with `in <n> instances:`.
-5. Cascades are not reported: a failed unit fails its dependents
-   silently, as upstream.
-6. Types print in full, as fully qualified names with generic arguments,
-   but an inferred error set prints as its names when it has at most six
-   (`error{A,B}!u32`), else as `<fn>'s error set (<n> names)`. A type
-   printed in full once may be referred to by name in the same error.
-7. No color unless stderr is a terminal (upstream's `.auto` already does
-   this).
-8. Long explanations live behind `bs explain <code>` (a paragraph, an
-   example, the usual fix), not in the output.
+3. Frames in std, `builtin` and compiler_rt collapse into a count, and a
+   `call:` or `ref:` line with no other frame is left out. An error whose
+   location is in std keeps it, as upstream; its `ref:` line names the user's
+   call.
+4. Cascades are not reported.
+5. No color.
+
+An error in several generic instances of one source location prints once per
+instance, and an inferred error set prints as upstream's `@typeInfo`
+expression.
 
 ### The diagnostic record
 
-`src/diag.zig` holds the record, the codes, and the text and JSON
-renderers. Sema keeps recording `Zcu.ErrorMsg` (file, absolute
-`Ast.Span`, message, notes), which gains a `code`, and notes gain `call`,
-which marks a call-site frame (`Zcu.addCallFrame`, from `noteCallSite`).
+`src/diag.zig` holds the record, the codes, the facts, the fixes and the
+renderers. Sema records a `Zcu.ErrorMsg` (file, absolute `Ast.Span`, code,
+message, notes); a note with `call` set is a call-site frame
+(`Zcu.addCallFrame`, from `noteCallSite`).
 An error or note with `embed` set is located in an embedded file (an
 imported ZON file) instead of a frontend file. `@compileLog` output is
 `Zcu.compile_logs`, one line per call with its unit; it fails the build
@@ -7291,62 +7175,31 @@ like an error (`Zcu.failed`) and renders after the diagnostics as
 upstream's "Compile Log Output:" block (`Diagnostic.log`), with a "found
 compile log statement" error and an "also here" note per other logging
 unit when nothing else failed.
-At the end, `Zcu.diagnostics` resolves every error, AstGen's included
-(`diag.fromBundle`), into the record that is rendered:
-
-```zig
-pub const Diagnostic = struct {
-    code: Code = .unclassified, // enum(u16) with kebab-case tag names
-    loc: ?Loc,
-    msg: []const u8,
-    count: u32 = 1,
-    notes: []const Note = &.{},
-    refs: []const Ref = &.{}, // the reference trace
-    candidates: []const []const u8 = &.{},
-    hint: ?[]const u8 = null,
-    fixes: []const Fix = &.{},
-    log: []const []const u8 = &.{}, // compile log lines, after the diagnostics
-    // Later: instances.
-};
-pub const Loc = struct {
-    path: []const u8, // displayed: relative to the cwd, or to the zig lib directory
-    line: u32,
-    col: u32, // 1-based, bytes
-    start: u32,
-    end: u32, // byte span, end exclusive
-    source_line: []const u8,
-    in_lib: bool, // std, builtin, compiler_rt: frames here collapse to a count
-};
-pub const Note = struct { loc: ?Loc, msg: []const u8, count: u32 = 1, call: ?CallKind = null };
-pub const Fix = struct { applicability: enum { exact, maybe, placeholder }, edits: []const Edit };
-pub const Edit = struct { path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32, start: u32, end: u32, text: []const u8 };
-```
-
-Locations stay absolute spans until rendered. Declaration-relative
-locations would matter only for diagnostics loaded from the cache, and the
-accepted design caches none: a failed unit is always re-analyzed.
+At the end, `Zcu.diagnostics` resolves every error, sorted by unit key and
+position, into the record that is rendered; AstGen's come through
+`diag.fromBundle`. std's `ErrorBundle` is not enough as the record: it has
+no code and no fixes, and bakes line and column in at creation. It is the
+output for `--listen=-` (`diag.toBundle`; see "The command line and `bs
+build`"), where every edit becomes a location-less note.
 
 The call line (`call:`) collects the comptime and inline call-site frames,
 and the calls whose generic instantiation failed in its parameter or
 return types (`generic`, upstream's "generic function instantiated here").
-Frames in the zig lib directory print only as a count, and the line is
-omitted when every frame is in the lib directory.
 
 The reference trace (`ref:`) is computed when rendering from
 `Zcu.referenced_by`: for each analyzed unit, the first unit that referred
 to it and where (a call, a function's address or export, a declaration's
 value, a type's layout). Sema records it in `noteReference` only for a
-unit not yet analyzed or queued (a function's first queueing, which
-`Zcu.queueFunc` reports from its existing lookup), so the hot path pays
-nothing new; the map costs about 8 MB on the std test build. The site
-is a lazy `Src` resolved only when an error is rendered. Each error records its failed unit, and the trace follows
-first references from it until a unit nothing referred to. It prints by
-the call line's rule (`ref: main ret.zig:6:12 (+3 std frames)`); JSON
-lists every frame. First references are deterministic because analysis
-order is; parallel function bodies will need the smallest unit key
-instead. Gap: in an edit build, a referrer loaded green from the cache
-records nothing, so its frame is missing. Closing it needs the manifest
-to keep each unit's first reference site, alongside step 6.
+unit not yet analyzed or queued, so the hot path pays nothing; the map costs
+about 8 MB on the std test build. The site is a lazy `Src` resolved only when
+an error is rendered. Each error records its failed unit, and the trace
+follows first references from it until a unit nothing referred to. First
+references are deterministic because one thread analyzes in a fixed order.
+*Known gap:* in an edit build, a referrer loaded green from the cache
+records nothing, so its frame is missing: an error in a function whose
+callers did not change has no `ref:` line, and a build without a cache shows
+it. Closing the gap needs the manifest to keep each unit's first reference
+site.
 
 Notes that point at declarations (`decl` in the record) show the
 declaration's source line after the message: `function return type
@@ -7354,26 +7207,26 @@ declared here: fn len(n: usize) u32 {`. As upstream's `fail`, every
 declared type an error's message names gets a "struct declared here"
 note.
 
-**Codes.** Each code is a kebab-case name, never renamed or reused once
-released; a retired code stays reserved. A code names a kind of error, not
-a call site. Sema, the linker and the backends make about 470 errors from
-about 300 distinct formats, which group into 50 codes (`diag.Code`).
+**Codes.** Each code is a kebab-case name (`diag.Code`), never renamed or
+reused once released; a retired code stays reserved. They are names, not
+numbers, because an agent can read a name without looking it up, for one to
+three tokens. A code names a kind of error, not a call site.
 An error's kind follows from its wording, so the code comes from the
-format string, not the call site: `Zcu.addError` and `Sema.fail` look it
+format string: `Zcu.addError` and `Sema.fail` look it
 up at comptime in `diag.format_codes` (`diag.formatCode`), which costs
 nothing at run time and leaves the call sites unchanged. Formats starting
-with "bs " (what bs does not support yet) are `unsupported`. The rare
+with "bs " (what bs does not support) are `unsupported`. The rare
 format that needs another code passes it explicitly (`Sema.failCode`,
 `Zcu.addErrorCode`); ZON's errors take their inner message's code that
 way. A unit test tokenizes Sema.zig, Zcu.zig and Emit.zig and fails on any
 error format without a code, so a new format needs a table entry.
-AstGen has 186 error sites with 118 distinct formats; its codes come from
+AstGen's codes come from
 a table of upstream's message formats (pinned at 0.17.1, so the table is
-complete), matched against the rendered message, and a test extracts
-every format string from `AstGen.zig` and checks that each one maps to a
-code.
+complete), matched against the rendered message (`diag.classifyAstGen`), and
+a test extracts every format string from `AstGen.zig` and checks that each
+one maps to a code.
 
-**Facts**, computed only on the error path from data Sema already has:
+**Facts** are computed only on the error path, from data Sema already has:
 
 - *Failed lookups* (`no-member`, `undeclared`, `no-field`): candidates
   with Damerau-Levenshtein distance at most 2, and at most a third of the
@@ -7385,39 +7238,22 @@ code.
   lookup the fields, a method call both (`diag.closeNames`,
   `Sema.addCandidates`). They read the whole namespace, so the failing
   unit declares a `namespace` dependency.
-- *Type mismatches*: both types in full, the declaration that fixed the
-  expected type (return type, parameter, variable type) and the
-  declaration of the value's origin (a local or parameter, with its source
-  line). Nested mismatches (a field of a struct literal, a parameter of a
-  function type) are an elaboration chain of notes, as in TypeScript.
-- *Calls*: the callee's signature line and location on argument-count and
-  argument-type errors.
-- *Switches*: the missing tags (and a placeholder fix adding their prongs).
-- *Comptime*: the comptime call chain, compressed as in the token
-  efficiency rules.
-- *Migration and pattern hints*: a curated table keyed by (container,
-  missing name) or by builtin name, holding the 0.17 replacement for APIs
-  and syntax models still emit (`std.io`, `ArrayList.init`,
-  `std.fs.cwd`, `std.mem.indexOf*` to `find*`, `@intToEnum` and the other
-  pre-0.11 builtin names, `usingnamespace`, `async`). It's seeded by
-  diffing the `pub` declaration sets of std between upstream releases 0.11
-  and 0.17 (a script in `tools/diag/`), with the replacement text written
-  by hand and checked against 0.17's std. Expect a few hundred entries.
+- *Type mismatches*: both types in full and the declaration that fixed the
+  expected type (return type, parameter, variable type), with upstream's
+  chain of notes for nested mismatches. For an error union, an optional or a
+  `const` where the code wanted something else, the value's origin in the
+  function (`diag.valueOrigin`, `originNote`).
+- *Migration and pattern hints* (`diag.migrations`, `builtin_hints`): a
+  curated table keyed by (container, missing name) or by builtin name, with
+  the 0.17 replacement for what models still emit (`std.io`,
+  `ArrayList.init`, `std.fs.cwd`, `std.mem.indexOf*`, `@intToEnum`). A `*`
+  entry covers a container whose misses share one answer. The replacement
+  text is written by hand and checked against 0.17's std.
   `tools/diag/std_removed.py` takes the lib/std directories of older
-  releases and 0.17's and lists what 0.17 lacks, collapsed to the
-  outermost missing container and ranked by how often the old std used
-  it. Over 0.11, 0.13, 0.14.1 and 0.15.2 it lists about 5300 entries,
-  most of them internal (std.os.windows, Build internals); `std.io`
-  leads by far (1305 uses), then `posix.close`, `crypto.random`,
-  `fs.cwd`, `mem.page_size`. The table (`diag.migrations`) starts with
-  the most used public ones: 43 API entries, a `*` entry per container
-  whose misses share one answer (`os`, `posix`, `lang.Type`), and 14
-  builtins. Every replacement was compiled with upstream 0.17 and bs.
-  Not yet covered: `usingnamespace` and `async`, which are parse errors,
-  and arity-change patterns such as `list.append(x)` on an unmanaged
-  list.
+  releases and 0.17's and lists what 0.17 lacks, ranked by how often the old
+  std used it; most of its 5,300 entries are internal.
 
-**Fixes bs knows**, first set (step 5, built):
+**Fixes bs knows:**
 
 | error | fix | applicability |
 |---|---|---|
@@ -7429,7 +7265,10 @@ code.
 | unused block, loop or switch label (AstGen) | drop `label: ` | exact |
 | local variable is never mutated (AstGen) | `var` → `const` | exact |
 | pointless discard (AstGen) | delete the `_ = name;` statement, and its line when it is alone there | exact |
-| invalid builtin `@intToEnum(T, x)` and the other renamed builtins with a direct replacement (10) | `@as(T, @enumFromInt(x))`, `@intFromEnum(e)`, ... | exact |
+| a renamed builtin with a direct replacement, or a cast with its type first | `@as(T, @enumFromInt(x))`, `@intFromEnum(e)`, ... | exact |
+| extra capture in a `for` loop, as an index without its input (AstGen) | insert the `0..` input | exact |
+| a moved std API whose new form is a plain rewrite, or a `@typeInfo` field spelled as before 0.14 | the new spelling (`diag.migrationFix`, `typeInfoFix`) | exact |
+| container-level `try` (AstGen) | drop it | maybe |
 | error union ignored or discarded, where the function returns an error union | insert `try ` (`_ = try ` for a statement whose payload is not void); none inside `defer` | maybe |
 | integer or float mismatch | wrap in `@intCast`, `@floatCast`, `@floatFromInt` or `@intFromFloat` | maybe |
 | failed lookup (undeclared, member, field, method) with one candidate at distance 1 or differing in case, and no migration hint | rename | maybe |
@@ -7440,284 +7279,96 @@ read and parsed again (as for its candidates), and only when the line
 AstGen reported is unchanged in it. Sema's are computed when the error is
 made, from the file's AST, and travel in `Zcu.ErrorMsg.fix`; each one
 checks that its span is exactly one expression (`diag.isExpression`)
-before wrapping it. Under `bs build` every edit becomes a location-less
-note in the error bundle, worded as the text line.
+before wrapping it.
 
-Reaching upstream's messages for these errors also took four checks bs
-lacked, all upstream's: a call statement's ignored result (`f();` with
-an error union or a non-void value; bs checked only non-call
-expressions), `_ = f();` on an error union ("error union is discarded"),
-`if (x) {} else |err|` with a non-void payload ("error union payload is
-ignored"), and error-set switches without `else` ("unhandled error value"
-notes; `anyerror` needs `else`). The enum case gained upstream's
-"unhandled enumeration value" notes at each field.
+### AstGen's errors and Sema's
 
-### Where errors come from, and what changes
-
-- **AstGen** errors are upstream's AstGen unchanged. Frontend collects them
-  as ErrorBundles (`loadAll`'s bundle and `late_errors`). bs converts each
-  message into a Diagnostic: its code from the format table, its fix from
-  the table above. As upstream, the build stops before Sema only when a
-  file could not be lowered (`Zir.loweringFailed`: a syntax error, an
-  unreadable import). Otherwise Sema runs and its errors follow
-  AstGen's: an agent gets "unused local constant" and the type errors
-  in one build. A declaration AstGen could not generate is an
-  `astgen_error` instruction, which fails the declaration and the units
-  that read it with no error of their own. Such a build replays like any
-  failing build and emits and records nothing. A one-line edit that adds
-  an unused variable to a std.debug.print program builds in 18–22 ms
-  (the stop-after-AstGen build took 15–19 ms); without a cache it is a
-  full analysis.
-- **Sema** errors go through `sema.fail`/`addNote` into `zcu.errors`,
-  which are sorted by unit key and position at the end (see "Parallel
-  function bodies"). `Zcu.diagnostics` turns them into `Diagnostic`s, and
-  `diag.render` writes those as text or JSON. `noteCallSite`'s "called
-  inline here" notes are `ref` frames, so the collapsing rules apply to
-  them.
-- **ErrorBundle is not enough** as the record: it has no code, no fixes,
-  and only strings for facts, and it bakes absolute line and column in at
-  creation. It is the input format for AstGen's errors (`diag.fromBundle`)
-  and the output for `--listen=-` (`diag.toBundle`; see "The command line
-  and `bs build`").
-- **No recovery.** A failed function fails its dependents silently, as
-  upstream (owner decision). A proposed poison error set for failed
-  callees, which would have shown independent errors in one build, is not
-  adopted.
+AstGen's errors are upstream's AstGen unchanged. As upstream, the build stops
+before Sema only when a file could not be lowered (`Zir.loweringFailed`: a
+syntax error, an unreadable import). Otherwise Sema runs and its errors follow
+AstGen's: an agent gets "unused local constant" and the type errors
+in one build. A declaration AstGen could not generate is an
+`astgen_error` instruction, which fails the declaration and the units
+that read it with no error of their own.
 
 ### Errors and the cache
 
-Today a failing build records nothing: `compilation.zig` returns the
-errors before `Incremental` records the manifest, so the build after a compile error is
-cold. An agent's loop is edit, compile, read errors, so this is the build
-an agent waits for most. The change:
+A failing build emits and records nothing: `compilation.zig` returns the
+errors before `Incremental` records the manifest. It replays the last build
+that succeeded, so with a good build behind it, an agent's loop of edits and
+errors makes edit builds. A project's first builds are cold until one
+succeeds. AstGen's errors are in the ZIR cache entry, keyed by content.
 
-- **A failing build commits its manifest** for every unit that succeeded,
-  and records failed units as failed nodes with no result. A failed node
-  is always red: an edit build re-analyzes it, which regenerates its full
-  diagnostics by construction. Its dependents that failed with it are red
-  too. Failed units are few, so this costs little and needs no serialized
-  form for failures.
-- **A unit that succeeded has no diagnostics**, so no result entry stores
-  any. (If bs-only checks are adopted later, their diagnostics would be
-  stored in the unit's result entry with declaration-relative `Loc`s and
-  replayed when it loads green.)
-- **A no-edit rebuild of a failing build** is an edit build with no seeds.
-  It loads every green unit, re-analyzes only the failed ones, and prints
-  the same diagnostics. There is no relink.
-- **AstGen errors** are already in the ZIR cache entry, keyed by content.
-- `BS_CACHE_CHECK` also compares replayed diagnostics with a fresh
-  build's, as rendered text, byte for byte.
+The accepted design for recording failing builds (decision 6) is not built:
 
-**How it meets replay step 4b** (agreed with the cache thread; to be
-built after 4b lands):
+- Record every unit that succeeded, and a failed unit as a node with its
+  dependencies and no result, which is always red. An edit build analyzes it
+  again, which makes its diagnostics again, so no diagnostic needs a
+  serialized form.
+- Record no link node and no output stat, and never relink a manifest with
+  failed nodes, or a no-edit build after an error would relink the last good
+  binary.
+- Emit would still have to finish the bodies that succeeded. Marking green
+  functions as needing CodeGen does not work: a green function keeps no IR,
+  so generating its code means analyzing it again.
 
-- *Emit, then record as usual.* After Sema errors, Emit finishes partly:
-  merge the jobs, stop the workers, lower the declarations and group the
-  atoms, but skip extern slots, the error table and the entry check. If
-  lowering itself fails, nothing is recorded. Marking green functions as
-  still needing codegen does not work: a green function keeps no IR, so
-  generating its code means analyzing it again.
-- *No link.* Record writes entry 0, no link node, and no `noteOutput`.
-  A `failed` bit in `Manifest.Flags` marks failed nodes, counted like
-  `base_unlinked`; `relinkIfUnchanged` refuses while the count is not 0,
-  so a no-edit build after an error never relinks the last good binary.
-- *Failed always loses.* Failed nodes are seeded like `stale` ones, and
-  `Replay.greenNode` answers red for a failed node before any other
-  check. A failed unit is recorded with its deps and refs and no
-  result, so the walk reaches it along the cold build's edges. On a
-  failing lazy build, a fallback from `recordDelta` skips the record
-  instead of rebuilding eagerly: the diagnostics are already final.
-- *The reference trace.* Each node records its first referrer (node and
-  span; the file follows from the referrer) in a base section and in
-  `NodeDelta`, and Replay supplies `referenced_by` from it for units it
-  hands to analysis that nothing in this build referred to. Recording a
-  node again keeps its old referrer while that one still refers to it,
-  so a lazy build names the same first referrer as a cold build.
-- Error order needs nothing: `zcu.errors` is sorted by unit key and
-  position, so the same failed set prints in the same order.
+### Rejected: bs-only checks
 
-### Extra errors: bs-only checks (not adopted; background)
+The owner decided against checks that upstream lacks (2026-11-03). A check
+that fails a build must be nearly free of false positives, as the vet checks
+`go test` runs are. These were counted on std, upstream's compiler, libvaxis
+and `test/behavior`:
 
-The owner decided against bs-only checks for now (2026-11-03). This
-subsection keeps the framework that was proposed and the measurements
-behind it, for when the question comes back.
+- *`catch unreachable` on a non-empty error set*: 258 sites in std and 315 in
+  the compiler, almost all deliberate. Narrowed to direct calls into `std.Io`,
+  `std.fs`, `std.posix`, `std.process` or `std.net` whose error set names an
+  OS error, it had no finding.
+- *`!T` whose inferred error set is empty*: 35 functions in std, 63 in the
+  compiler, pruned by the configuration or kept for symmetry. Rejecting them
+  would make code depend on the target it is built for.
+- *Unused `pub` declarations*: 2,641 of the compiler's 8,058, which are API
+  surface, debug helpers and other build configurations.
+- *`@intCast` that can truncate*: 2,170 lines in std. Narrowing is what it is
+  for, and Debug checks it at run time.
+- *An allocation not freed on a later error path, a returned slice of a local
+  array, and a `defer` that frees what the function returns*: no true finding
+  in any of them. Upstream accepts the last two, which return dangling or
+  freed memory.
 
-**Framework (proposed).** A check is a pass over a function's typed IR, plus its
-file's AST and the InternPool, and runs right after Sema produces that IR,
-in the same worker, before CodeGen. Each check lives in its own file in
-`src/check/` and reports `Diagnostic`s with its own code. The header
-names it as bs-only (`error[leak-on-error, bs-only]`) so that an agent
-or a person knows why upstream accepts the program. Checks:
-
-- run only on **checked modules**: modules given on the command line (the
-  root and `-M` modules) whose files are not under the zig lib directory.
-  Never std, `builtin` or compiler_rt, even when std is the root module
-  (`run.py --std`). With `zig build` integration, only the root package's
-  modules count, not dependencies from the package cache. `test/behavior`
-  files are root modules in conformance runs, so they are in scope, and
-  conformance with checks on is the first precision gate.
-- run on inlined code only when the inline callee's file is checked, and
-  report generic instances once per source location. A check whose answer
-  depends on comptime arguments runs only on non-generic functions.
-- are part of the unit's cached result (above). Check results depend only
-  on the unit's IR and its file, so they need no dependency of their own.
-- have a source-level way out that is valid upstream Zig and states the
-  intent (listed per check), plus `-fno-check=<code>` for a whole build.
-  There are no suppression comments: ZIR doesn't see comments, and
-  suppressions rot. (The ziglint rules are the exception: their
-  `// ziglint-ignore:` comments are part of ziglint's config language.)
-- must cost under 2% of Sema time on the libvaxis workload (a linear
-  pass over IR), measured with `BS_TIMING`.
-
-The bar for making a check an error: zero findings on `test/behavior`, on
-libvaxis, and on upstream's compiler source (the bench workloads), except
-real bugs, and few on std (out of scope, but measured with
-`BS_CHECK_ALL=1` as a precision report). Go makes the same choice for
-the vet checks `go test` runs.
-
-**Candidates, measured** on std (563 files, 483 k lines), the compiler
-source (`upstream/src`, 182 files, 545 k lines), libvaxis `src/` (53
-files, 22 k lines) and `test/behavior`. The semantic counts come from a
-temporary probe in Sema while building std's tests, the compiler, and
-libvaxis's tests. The syntactic ones come from a scratch scanner using
-`std.zig.Ast`.
-
-| check | std | compiler | libvaxis | behavior | assessment (not adopted) |
-|---|---|---|---|---|---|
-| `catch unreachable` on a non-empty error set | 258 sites | 315 | 1 | 44 (30 on `anyerror`) | no: almost all deliberate (writes into fixed buffers, known-valid parses) |
-| … narrowed: the operand is a direct call into `std.Io`, `std.fs`, `std.posix`, `std.process` or `std.net`, and its error set names an OS error (`FileNotFound`, `AccessDenied`, ...; not `Canceled`, not `anyerror`) | 0 | 0 | 0 | 0 | **yes** |
-| `!T` whose inferred error set is empty | 35 functions | 63 | 3 | — | no: configuration-pruned (`builtin.is_test`, OS switches) or kept for interface symmetry |
-| allocation not freed on a later error path | 14 (syntactic) | 1 (syntactic) | 0 | 0 | **yes**, semantic form |
-| `@intCast` that can truncate | 2170 lines | 4205 | 157 | — | no: narrowing is what `@intCast` is for; Debug checks it at run time |
-| unused `pub` declarations | — | 2641 of 8058 `pub` declarations unreferenced | — | — | no: API surface, debug helpers, other build configurations |
-| returning a slice or pointer of a local array | 0 | 0 | 0 | 0 | **yes** |
-| `defer` frees or deinits what the function returns | 0 | 0 | 0 | 0 | **yes** |
-
-Notes on the evidence:
-
-- *`catch unreachable`, narrowed*: the probe listed every site with its
-  error set. Only seven name an OS error: three `Canceled` sets in std's
-  Io and test runner, two compiler-internal sets that include `Canceled`,
-  `Compilation.zig:4849` (a `resolveTargetQuery` for a non-native target,
-  which never touches the OS), and `link/Dwarf.zig:1044` (a debug check on
-  a large inferred set). Excluding `Canceled` and requiring a direct call
-  into the OS-facing namespaces removes all seven. That's by inspection;
-  the check itself must re-measure. In ReleaseFast, which users run
-  upstream for, `openFile(...) catch unreachable` on a missing file is
-  undefined behavior, so this is a real bug, and it's the shortcut
-  agents take. The way out is `catch |err| std.debug.panic("...: {t}",
-  .{err})` or handling the error. Fix: `fix?` replacing `unreachable`
-  with `|err| std.debug.panic("<callee> failed: {t}", .{err})`.
-- *Empty inferred error sets*: in libvaxis all three are
-  configuration-pruned (`Loop.installResizeHandler` on non-Windows,
-  `_ttyRun` under `builtin.is_test`, `nextEvent` through a queue whose
-  `pop` can't fail). In the compiler they're backend hooks such as
-  `Select.prepareReturn`, kept as `!void` for symmetry with siblings that
-  fail. Rejecting them would make code depend on the target it's built
-  for.
-- *Leaks*: the syntactic scan flags `const x = try a.alloc(...)` followed
-  by a `try` or `return error` before any `defer`/`errdefer` naming `x`,
-  ignoring arenas and stopping at any other use of `x` (a possible
-  ownership move). All 14 std hits are allocator self-tests or pool
-  allocations freed with the pool, and the compiler's one hit is
-  `cg.alloc`, a SPIR-V instruction, not an Allocator. The semantic check
-  requires the receiver's type to be `std.mem.Allocator`, skips `test`
-  blocks (a failing test leaks harmlessly, and the testing allocator
-  reports it), and treats passing `x` anywhere as a move. That removes
-  every hit above. Exact fix: insert `errdefer a.free(x);` (or
-  `a.destroy(x)` for `create`) after the declaration.
-- *Dangling returns*: upstream rejects `return &x` for a runtime local, but
-  accepts `return buf[0..n]` and `return s` where `s` came from
-  `bufPrint(&buf, ...)` on a local `buf`. Both return dangling stack
-  memory, and both compile without complaint (checked with upstream 0.17).
-  The check follows the IR from a slice or pointer of a runtime local
-  array to `ret`. Comptime functions are excluded (returning a comptime
-  local is fine). No exact fix: the way out is a caller-provided buffer or
-  an allocation.
-- *`defer` frees the returned value*: `defer a.free(b); return b;` compiles
-  upstream and returns freed memory. Fix (`fix?`): `defer` → `errdefer`,
-  which hands ownership to the caller.
-
-**Not a check, but measured: unreferenced code is never analyzed.**
-Forcing analysis of every declaration in libvaxis (`_ = &@field(T,
-name)` recursively, with upstream zig) gives 27 errors. Four are real
-latent bugs that compile today only because nothing references them:
-`std.posix.getenv` (Vaxis.zig:1659), `std.debug.FormattedPanic`
-(main.zig:52), `std.io` (widgets/TextView.zig:14), and `readCell` doing
-`return;` in a function returning `?Cell` (widgets/ScrollView.zig:125).
-The rest are Windows-only code and deliberate `@compileError` guards in
-zigimg. Agents write a helper, never call it, and see a clean build, so
-this matters. But analyzing everything rejects target-specific code, so
-it shouldn't be the default. An opt-in `-fanalyze-unreferenced` for
-user modules (non-generic functions only) was proposed and not adopted.
+Forcing the analysis of every declaration in libvaxis gave 27 errors, four of
+them real bugs in code nothing references, and the rest code for other targets
+and deliberate `@compileError` guards. So analyzing everything cannot be the
+default, and the opt-in `-fanalyze-unreferenced` was not adopted.
 
 ### Testing
 
 - **Corpus**: `test/diag/<case>.zig`, one mistake per file, with bs's
   exact stderr in a trailing comment block (`// error`, an optional
   `// args: --error-format=json`, then the expected lines; see
-  "compile errors" in `src/compile_tests.zig`). `zig build test-compile` compiles
-  them in memory, in one process, and compares the errors exactly.
+  "compile errors" in `src/compile_tests.zig`). `zig build test-compile`
+  compiles them in memory, in one process, and compares the errors exactly.
   Those whose errors need the real std are compiled together by
-  `test-fast`. `zig build
-  test-upstream` checks that upstream rejects every case too.
+  `test-fast`. `zig build test-upstream` checks that upstream rejects every
+  case too, unless it says `// bs-only: `.
 - **Fixes round-trip**: applying every `exact` fix must give a program
   that compiles, or that fails with the case's next expected error.
   `python3 tools/diag/roundtrip.py [--all] test/diag/*.zig` checks it
   (`--all` adds `maybe` and placeholder fixes): no error may remain or
   appear at an edited place, by bs's and by upstream's account, and no
   syntax error anywhere. New errors elsewhere are ones the fixed errors
-  hid, since AstGen errors stop Sema. It needs Python, so `zig build
-  test` does not run it yet; `bs fix` (step 8) will let it.
-- **Cache**: the corpus runs twice in one cache directory, the second time
-  as a no-edit rebuild and then after an edit above each error. Output
-  must be byte-identical, with `BS_CACHE_CHECK=1`.
+  hid. No test step runs it.
 - **Parity with upstream**: `run.py --compile-errors` runs upstream's
-  `test/cases/compile_errors` (1017 files; 994 apply to x86_64-linux) and
+  `test/cases/compile_errors` and
   counts cases where bs reports the same error lines (location and
-  message), and those with the same locations. With a ReleaseSafe bs,
-  step 1 (c0f7c7d) gave 338 exact, 431 at the same locations (exact
-  included), 416 different, 132 accepted, and 15 crashes. After the crash
-  fixes (08d7c40): 365 exact, 466 at the same locations, 397 different,
-  131 accepted, and no crashes. The location share is the number to
-  raise. Crashes come first: a crash is the worst diagnostic.
+  message), and those with the same locations.
   Like upstream's case harness, run.py compiles each case as `tmp.zig`
   (its types are `tmp.T`) and reads bs's JSON lines. Call frames count
   as upstream's "called inline/at comptime here" notes, and notes outside
   the case file compare by message only, as upstream's `:?:?: note:`
-  lines do. Measured that way, with the lookup facts of step 3: 404
-  exact (336 with notes), 489 at the same locations, 374 different, 131
-  accepted, no crashes. Before the harness change, the same bs measured
-  373 exact (294 with notes) and 486 at the same locations.
-
-### Steps
-
-Each step is mergeable on its own and keeps today's errors otherwise
-unchanged:
-
-1. The record and the text and JSON renderers, AstGen code
-   classification, the token-efficiency rules (paths, collapsed std
-   frames, no carets), and the `test/diag` corpus. (Done.)
-2. Codes for Sema's, the linker's and the backends' errors, from their
-   format strings. (Done.)
-3. Facts: candidates, declaration sites, user frame first, the reference
-   trace from `referenced_by`, and inferred error sets printed by name.
-   (Done: upstream's type-mismatch notes, declared-here notes with their
-   source lines, the reference trace, and candidates for failed member
-   and field lookups and for undeclared identifiers, the latter by
-   parsing the failing file again. Not yet: the value's origin on type
-   mismatches, and inferred error sets by name.)
-4. The migration and pattern table. (Started: the first set above.)
-5. Fixes, first set. (Done: the table above, and
-   `tools/diag/roundtrip.py`, which applies a file's fixes round after
-   round and checks with bs and upstream that no error is left or made
-   at an edited place; all 33 corpus fixes pass.)
-6. The cache: failing builds commit the manifest for the units that
-   succeeded.
-7. Alongside: `run.py --compile-errors`, and fixing bs's crashes and
-   wrong locations on upstream's compile-error cases. (Harness done; no
-   crashes left.)
-8. Later: `bs explain` and `bs fix` (applies exact fixes).
+  lines do.
+- **What agents write**: `tools/diag/eval/run.py` rewrites correct programs
+  into the mistakes agents make and checks the location, the facts and the
+  fixes.
 
 ## ziglint's rules as compile errors (designed and owner-approved 2026-11-07; opt-in through `.bs.zon` since 2026-11-09, through `.bs.zon` alone since 2026-11-14)
 
