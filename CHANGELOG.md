@@ -5,6 +5,8 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
 ### Changed
 
 - `@tagName` is a table lookup, unless the enum's tags are far apart. It compared the tag with each of the enum's, wherever it was used. Naming one of 117 tags takes 2 ns instead of 24, and a program with 4,000 uses on an enum of 4,000 tags compiles in a quarter of the time and a tenth of the memory.
@@ -344,7 +346,8 @@ The first release.
 - Copying a struct that the optimizer splits into a global variable no longer crashes bs (upstream's `lib/c.zig` `drand48` does).
 - `callconv` takes a `std.builtin.CallingConvention` value computed at comptime, such as `callconv(cc orelse .c)`.
 
-[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/baskingspot/bs/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/baskingspot/bs/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/baskingspot/bs/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/baskingspot/bs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/baskingspot/bs/compare/v0.1.3...v0.2.0
