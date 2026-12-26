@@ -1,11 +1,10 @@
 # bs architecture
 
-This document fixes the boundaries between bs's stages so that the speed
-features in AGENTS.md (the on-disk per-declaration cache, parallel analysis of
-function bodies, the bytecode comptime evaluator, fast SSA backends, and write-once
-linkers) can land later without redesigning the stages. AGENTS.md holds the
-scope and the settled decisions; this file says how they fit together. Change
-it when a boundary changes.
+This document says what the boundaries between bs's stages are and why. They
+exist for the speed features in AGENTS.md: the on-disk per-declaration cache,
+parallel CodeGen, the comptime evaluator, fast SSA backends, and linkers that
+write their output once. AGENTS.md holds the scope and the settled decisions.
+Change this file in the same commit when a boundary changes.
 
 ## Pipeline
 
@@ -76,51 +75,34 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
   - `superseded` (both caches): `Superseded` records (content hash,
     when), replaced whole.
 - A file is first *probed*: stat it and, if the index matches, take its
-  imports and whether it has AstGen errors from the index (each entry
-  keeps its summary, ZAPZIX02), without opening its ZIR. The ZIR is mapped
-  on first use (`Frontend.file`, once per file under its mutex): most files
-  a build reaches are never analyzed, or replay from the cache without
-  their ZIR (a zls body edit uses the ZIR of 59 of its 610 files). A file
-  with errors is mapped at once, for its messages. A stat hit renews its
-  ZIR's mtime once a day (`IndexEntry.renewed_ns`), as mapping it would,
-  so the global cache's maintenance keeps it; ZIR that is gone by its
-  first use (trimmed, or superseded by another worktree's edit) is
-  lowered again from the source, which must still have the indexed
-  content, and cached again. Measured on the zls body edit (2026-11-04,
-  ReleaseFast, median of 15, two rounds): frontend 6.1 / 6.2 → 4.5 /
-  4.7 ms, sema 35.2 / 37.3 → 37.1 / 37.7 ms (the 59 files are now mapped
-  there), wall 71.5 / 73.9 → 69.7 / 71.3 ms; the rest of the frontend's
-  time is lowering the edited file. A probe miss reads and hashes the source; a known content hash is mapped,
-  otherwise the file is parsed and lowered into a per-thread arena, written
-  to the cache, and mapped. Only the main thread probes (mapping files from
-  several threads contended on the address-space lock and made a warm build
-  3x slower), breadth-first so a changed file near the root is found early;
-  helper threads start one at a time when a file needs lowering and none is
-  idle, and lower largest file first. While a changed file is lowered, the
-  imports of its previous content (from its old cached summary) are probed
-  as guesses; guessed files it no longer imports are dropped when files are
-  numbered, and a missing file is an error only if it is reachable. Sources and ASTs are not kept: `Frontend.tree`/`source` reload and
-  reparse a file when an error in it is rendered.
-- Measured (2026-11-02, orb: 2 cores / 4 threads Xeon 2.6 GHz, bs
-  ReleaseFast, hello world, 559 files, `BS_FRONTEND_TIMING=1`): before the
-  cache, every build spent 0.56–0.66 s here on one thread. Now a cold build
-  (empty caches) takes 0.22–0.25 s, a warm build 5–6 ms, and a build after a
-  one-line edit to `std/debug.zig` about 7.5 ms (9.7 ms before the guesses,
-  breadth-first probing, and on-demand helpers). Cold is bounded by the two
-  physical cores (the same build on one CPU takes as long as before). In an
-  edit build the edited file's own lowering (about 5 ms for `debug.zig`) is
-  the critical path. std's
-  cached ZIR takes 41 MB.
-- Project ZIR in the global cache (2026-11-04, `bench/bench.py`, bs
-  ReleaseFast, median of 10, cold 5): a cold-local build (empty local
-  cache) no longer lowers the project's files. Before → after: vaxis
-  226 → 98 ms, the zig workload 3.95 → 3.32 s; with lazy donor builds,
-  hello 14 ms, vaxis 23 ms, the zig workload 155 ms and a fresh zls
-  worktree 31 ms. Cold builds (hello 374 / 368 ms, vaxis 618 / 585 ms,
-  zig 10.01 / 10.02 s), warm builds and edit builds of the root and of a
-  library file stay within noise. The global cache grows by the
-  project's ZIR: 70 MB for the zig workload (184 files, the largest
-  35 MB), 20 MB for vaxis, on 408 and 55 MB before.
+  imports and whether it has AstGen errors from the index, without opening
+  its ZIR. The ZIR is mapped on first use (`Frontend.file`, once per file
+  under its mutex): most files a build reaches are never analyzed, or replay
+  from the cache without their ZIR (a zls body edit uses the ZIR of 59 of its
+  610 files). A file with errors is mapped at once, for its messages. A stat
+  hit renews its ZIR's mtime once a day (`IndexEntry.renewed_ns`), as mapping
+  it would, so the global cache's maintenance keeps it. ZIR that is gone by
+  its first use (trimmed, or superseded by another worktree's edit) is
+  lowered again from the source, which must still have the indexed content.
+- A probe miss reads and hashes the source. ZIR of a known content hash is
+  mapped; otherwise the file is parsed and lowered into a per-thread arena,
+  written to the cache, and mapped. The main thread probes, because mapping
+  files from several threads contends on the address-space lock and made a
+  warm build 3x slower; helpers probe only while the main thread lowers a
+  file itself. Probes run breadth-first, so a changed file near the root is
+  found early. Helper threads start one at a time, when a file needs lowering
+  and none is idle, and lower the largest file first.
+- While a changed file is lowered, the imports of its previous content (from
+  the index) are probed as guesses. Guessed files that it no longer imports
+  are dropped when files are numbered, and a missing file is an error only if
+  it is reachable.
+- Sources and syntax trees are not kept: `Frontend.tree` and
+  `Frontend.source` read and parse a file again when an error in it is
+  rendered.
+- `BS_FRONTEND_TIMING=1` prints what the frontend did and how long it took.
+  On a 4-thread orb, hello world's 559 files take about 0.25 s with empty
+  caches and 5 ms warm. After an edit, lowering the edited file is most of the
+  time.
 - ZON imports (`@import("x.zon")`) are not frontend files. Sema reads the
   file through the `@embedFile` path, so the importing unit depends on its
   bytes (`embed_file`), parses it with `Ast.parse(.zon)` and std's
@@ -154,7 +136,8 @@ Every unit has a **stable key** that does not depend on analysis order or on
 in-memory indices: module name + file path within the module + the
 declaration's name path (for example `std:array_list.zig:Aligned.append`), plus
 the hashes of comptime arguments and captured values for instantiations and
-anonymous types. The same key, rendered, becomes the linker symbol name.
+anonymous types. The key is an atom's identity. Its symbol name is upstream's
+qualified name, which is separate (see "Type names").
 
 Anonymous types (a `struct {}` expression inside a declaration or function
 body, or a type a function returns) are keyed by the *path* of the
@@ -207,12 +190,11 @@ gave a new one, and with it the keys of every instance the type reaches.
 An edit that moves a type within its declaration or member body gives it
 another key, so the map from the old ZIR to the new leaves such a type
 out, with all it declares (`seeds.KeyBases`): its old nodes are seeds, and
-a result that names it does not decode until analysis has made it. Until
-2026-12-24 the type stayed mapped. Then a type moved onto the old offset
-of the next one took over that one's recorded methods, which no edit had
-reached, or the next one, decoded before analysis made it, kept the key
-that the first now has. Either linked one type's method for the other's:
-a wrong program (found by the edit hunter on zf, seed 9500).
+a result that names it does not decode until analysis has made it.
+Were it mapped, a type moved onto the old offset of the next one would take
+over that one's recorded methods, which no edit had reached, or the next one,
+decoded before analysis made it, would keep the key that the first now has.
+Either links one type's method for the other's: a wrong program.
 `Zcu.createContainerType` asserts in Debug that a type found again has the
 key it is made under.
 
@@ -225,8 +207,7 @@ T = 0; }; }` makes one `S` for `F(u8)` and `F(u16)`), or one made by an
 inline or comptime call whose uncaptured arguments differ. Upstream names
 such a type after its first creator, so the name depends on analysis
 order. bs names it after the *least* creator by key, so that every build,
-in any order, names it the same, clean or edit (built 2026-11-04, in
-three parts):
+in any order, names it the same, clean or edit:
 
 - *Candidates.* Every container type and named tuple (an anonymous struct
   literal's type) has a mutable name slot (`InternPool.TypeName`, the
@@ -240,36 +221,35 @@ three parts):
   *template*: the name with holes where other types' names go. The slot
   keeps the candidate with the least creator.
 - *Rendering.* Names are rendered when read (`print.writeTypeName`,
-  `writeNavName`), not stored: `Nav.parent` replaces `Nav.fqn`, a
-  declaration's name is its parent type's and its own, and a nested
-  type's template has a hole for its parent's name. So when `S` is
-  renamed, its declarations, its nested types and their functions'
-  symbols follow. `Namespace.fqn` is gone.
+  `writeNavName`), not stored: a declaration's name is its parent type's
+  (`Nav.parent`) and its own, and a nested type's template has a hole for
+  its parent's name. So when `S` is renamed, its declarations, its nested
+  types and their functions' symbols follow.
 - *Reads.* Analysis reads a name when it renders it into a value
   (`@typeName`) or into an error message (`print.Names.read`, Sema's
   `fmtType`, and test filters). A read marks the slots it rendered. If a
   marked slot's name changes afterwards, `Zcu.finalizeNames` returns the
-  final names, keyed by stable hash, and main redoes the build with them
+  final names, keyed by stable hash, and the build runs again with them
   pinned (`TypeName.pinned`); a pinned slot renders its pin. A type that
-  only the second attempt makes and reads is not pinned. Measured on main
-  459e1fe: types with conflicting creators number 56 on the std tests,
-  108 on the zig workload and 5 on libvaxis, and no `@typeName` read
-  is of one, so a build is redone essentially never
-  (test/run/type_names.zig forces one).
+  only the second attempt makes and reads is not pinned. A program has few
+  types with conflicting creators (56 in std's tests, 5 in libvaxis), and
+  no `@typeName` in them reads one, so a build essentially never runs twice
+  (test/run/type_names.zig forces it).
 - *Atom names.* CodeGen runs while names can still change, on workers,
   so a function's or declaration's atom is named in `Emit.finish`
   (`Emit.nameAtoms`), after `finalizeNames`, and so is a unit's atom that
   an eager edit build loaded. `Emit.atom_names` keeps, for the cache,
   which type's name each atom's name starts with (`nav.parent`; none for
-  an export's name). Since 2026-11-14 an exported function's ELF atom
+  an export's name). An exported function's ELF atom
   keeps its declaration's qualified name, and its export names are
   aliases in .symtab (`Emit.aliasSymbols`, `Elf.LocalSymbol.alias`), as
   upstream's LLVM backend makes every export an alias of the
   declaration's symbol: hidden ones local with STV_HIDDEN, the rest
   global or weak, as lld lists them. compiler_rt's linked functions get
   the names compiler_rt exports them under (`__udivti3`, local hidden)
-  unless the program exports the name. The manifest records both (an
-  export's flags, `LinkSymbol.Kind.rt_alias`), so a numbered relink lists
+  unless the program exports the name. The manifest records an export's
+  flags, and a numbered relink finds compiler_rt's names again in
+  `compiler_rt_exports.zig`, so it lists
   the same (`Elf.Symbols.local_symbols`). Mach-O still names an exported
   function's atom after its last export.
 - *Parents.* A type's namespace's parent is the nearest enclosing
@@ -279,13 +259,13 @@ three parts):
   ns.maybe_generic`), so a lookup from a nested type never finds a name in
   such a namespace, and skipping them makes the parent the same for every
   creator, with the `namespace_name` dependencies lookups record. Nothing
-  about parents depends on creators any more.
-- *The cache* (part 2, built 2026-11-04). Sema records each unit's
+  about parents depends on creators.
+- *The cache.* Sema records each unit's
   offers (`Zcu.name_offers`) and the types whose names it rendered into
   a value (`Zcu.name_reads`), and memo entries carry both
   (`Zcu.Memo.names`, `name_reads`), offered and noted again on a hit.
   - *Records.* Each unit's node keeps them in its `type_names`
-    (`Manifest.typeNames`, ZAPMAN13; `results.Names`): per offer the
+    (`Manifest.typeNames`; `results.Names`): per offer the
     type's stable hash, the creator, the template with each hole as the
     stable hash of the type named there, and the type's final name if
     the offer was the least creator's (it *won*); per read the type's
@@ -315,7 +295,7 @@ three parts):
     and the greatest creator, so any offer replaces it. Analyzed units
     offered as they ran, so every creator a full build would have
     counts, whatever this build loaded.
-  - *Names that change* (part 3, built 2026-11-04). Replay lists the
+  - *Names that change.* Replay lists the
     types whose name, or the creator that gives it, differs from the
     recorded one (the name in a won offer): one this build has under
     another creator, or with another template from a unit it analyzed
@@ -348,9 +328,9 @@ three parts):
   - `offerName` compares a read name by its rendering, not its
     template: a type made from a result has its recorded name without
     holes until its creators' offers arrive.
-- *Names in the manifest* (part 3). Atom records keep no symbol names
+- *Names in the manifest.* Atom records keep no symbol names
   (`cache/atoms.zig` writes none); the manifest keeps each atom
-  reference's (`Manifest.atom_names`, `AtomName`, ZAPMAN14/ZAPMLG07):
+  reference's (`Manifest.atom_names`, `AtomName`):
   the name, in `atom_name_bytes` (in its record's strings, for a node
   the log changed; a written base keeps only live atoms' bytes), and the
   stable hash of the type its first `prefix_len` bytes name. A relink
@@ -362,8 +342,7 @@ three parts):
 
 When a unit reads another unit's result (a declaration's value, a type's
 layout, a function's signature) it goes through one Sema function that records
-the dependency. Sema records dependencies from the first skeleton onward, even
-before anything persists them.
+the dependency (`Sema.declareDependency`).
 
 One unit has a first phase that other code may need on its own, as
 upstream has a separate unit for it. It does not read a unit that is
@@ -446,9 +425,10 @@ the callee's body first. Early cutoff on the set keeps such callers green.
   tag. Equality in `get` compares against the payload of the entry's own
   tag the same way. An index's top bits select the owning thread's list;
   with one thread the shift gives 0 without a branch.
-- Designed for concurrent use from the start: per-thread shards for appends
-  and lock-free reads of published items. The skeleton can run one thread, but
-  its API takes the per-thread handle so parallelism is not a retrofit.
+- Built for concurrent use: per-thread shards for appends (`Local`, which
+  the caller's `Tid` selects) and lock-free reads of published items. The
+  Sema thread is `Tid.main`, and each CodeGen worker has its own `Tid` for
+  what its IR passes intern.
 - Float values are stored as the IEEE bits of their type (c_longdouble as
   f80, comptime_float as f128) and hashed and compared by those bits, as
   upstream: -0.0 and 0.0 are distinct values, and so are NaNs with
@@ -510,45 +490,42 @@ the callee's body first. Early cutoff on the set keeps such callers green.
   and `@errorReturnTrace` follow the module of the code being analyzed,
   in an inline call the callee's (`Sema.error_tracing`). When no module
   traces, nothing pushes and non-`.auto` functions set up no trace.
-- Target-independent, and precise enough to interpret. The bytecode comptime
-  evaluator (milestone 6) runs lowered function bodies; it runs this IR
-  directly (it may move to a denser encoding derived from it), and it does
-  not get a second semantic lowering (see "Comptime evaluator").
+- Target-independent, and precise enough to interpret. The comptime
+  evaluator runs lowered function bodies as this IR, so there is no
+  second semantic lowering (see "Comptime evaluator").
 
 ### Comptime
 
-- Skeleton and milestone 3: Sema evaluates comptime code by walking ZIR, as
+- Sema evaluates comptime code by walking ZIR, as
   upstream does, with a comptime memory model (comptime allocations, mutable
   comptime values, comptime pointers) owned by Sema, not smeared across it.
+  The evaluator below takes over functions and loops that run often.
   Like upstream's `MutableValue`, a comptime allocation that code stores into
-  field by field or element by element holds a mutable tree that those
   stores write in place; it is interned only when read as a whole, so
   filling an n-element array costs O(n), not O(n²) interned aggregates.
   A store of a subarray (`a[i..][0..k].* = v`, as code that builds a
   string k bytes at a time makes) writes its k elements in the tree
-  too (`mutStore`, 2026-11-14); it used to take the general path, which
-  interned the whole array at every store.
+  too (`mutStore`).
 - Comptime strings stay bytes. A defined `[n]u8` value interns with
   `bytes` storage (one InternPool string), and `++`, slicing at
   comptime-known bounds, and reading a `[]const u8` as a name (`@field`,
   `@hasField`, `@hasDecl`) copy those bytes instead of going element by
   element. Upstream's compiler builds its x86_64 `mnemonic_table` from
   about 100 k such concatenations.
-- All comptime calls go through one entry point that memoizes by (function,
-  stable hashes of arguments). A memo entry keeps the dependencies its call
-  declared and the functions it referred to (an `Io` vtable's), and a unit
-  that reuses the result declares and refers to them too, as if it had made
-  the call. `@typeInfo(T)` goes through the same memo table,
-  keyed by `T`'s stable hash: its result depends only on `T` (and the
-  declarations of `std.builtin` it reads, which the entry's dependencies
-  record), and std.fmt and std.meta ask for the same types over and over.
-  Error sets are not memoized: the function whose inferred error set it is
-  sees it unresolved. Milestone 6 replaces the hot path behind this
-  entry point with compiled bytecode for function instances whose types are
-  fully known, falling back to ZIR walking for type-constructing code (see
-  "Comptime evaluator" below).
+- All comptime calls go through one entry point (`Sema.callComptime`) that
+  memoizes by (function, stable hashes of arguments). A memo entry keeps the
+  dependencies its call declared and the functions it referred to (an `Io`
+  vtable's), and a unit that reuses the result declares and refers to them
+  too, as if it had made the call. A hit also counts the backward branches
+  the call took and raises the quota as the call did, as upstream's does; a
+  hit that would exceed the quota runs the call, which fails at the right
+  branch. `@typeInfo(T)` goes through the same memo table, keyed by `T`'s
+  stable hash: its result depends only on `T` (and the std declarations it
+  reads, which the entry's dependencies record), and std.fmt and std.meta ask
+  for the same types over and over. Error sets are not memoized: the function
+  whose inferred error set it is sees it unresolved.
 
-### Comptime evaluator (designed 2026-11-03, accepted; being built)
+### Comptime evaluator
 
 The evaluator runs a function called at comptime from its lowered typed IR
 instead of walking its ZIR on every call. It changes speed only: every
@@ -574,8 +551,8 @@ blocks, declaration initializers, and functions called once run once
 each and stay with the walker, except for their long loops, which the
 evaluator takes over midway (on-stack replacement, below); a `comptime`
 block inside a lowered function is evaluated by the lowering, as runtime
-analysis does, and its branches replay as ticks (below). Not lowered,
-for now: instances called by value, inferred error sets, `noreturn`,
+analysis does, and its branches replay as ticks (below). Not lowered:
+instances called by value, inferred error sets, `noreturn`,
 naked, and comptime-only parameters (other than a specialization's
 comptime ones) and results, and bodies whose lowering creates a container
 type, embeds a file, exports, takes a function's address, or makes a
@@ -665,10 +642,7 @@ file root, or error code only once the walker has resolved it
 the first unresolved declaration (`blocker`) resolves, or else after
 twice as many walker runs. uucode's `computeGraphemeBreak` reads
 `isIndicConjunctBreakExtend` on a rarely taken path, so it is lowered
-after about 380 of its 2205 calls. The fix is deoptimization stubs (an
-unresolved reference lowers to an instruction that aborts the run, below)
-wherever the reference's type does not feed type resolution of the code
-around it.
+after about 380 of its 2205 calls.
 
 **The bytecode is the lowered IR.** `Zcu.Bytecode` holds the function's
 `Ir` (main body as for CodeGen), the dependencies its lowering declared,
@@ -702,14 +676,7 @@ call, an aggregate, or an instruction without a fast path. Every fast
 path covers only the cases whose result the walker's folding routines
 also give without an error (no division by zero, no negative remainder,
 no shift past the width); anything else takes the general path, which
-folds as the walker does. A denser encoding (a flat instruction stream
-with jump offsets and decoded operands) can replace the IR walk without
-touching Sema. `bcExec` itself, dispatch together with the inlined fast
-paths, is now about a quarter of the evaluator's instructions in the
-grapheme tables, so the encoding becomes the next evaluator step once
-comptime memory and the per-call overhead are cheaper, and only while
-the evaluator is a large share of Sema (about 9% of libvaxis's build
-instructions).
+folds as the walker does.
 
 **Comptime memory.** Loads and stores go through Sema's comptime memory
 functions (`comptimeStore`, `comptimeLoadOrNull`, the `MutValue` trees),
@@ -762,11 +729,9 @@ memoized as before, whichever tier ran them. The lowering itself runs the
 memoizable comptime calls in the body (it refuses non-memoizable ones),
 including ones on branches the walker has not taken, under the laziness
 rule (they cannot resolve a declaration, number an error, or report an
-error either). A later walker call of the same arguments then hits the
-memo and counts no branches: an accepted order dependence of the branch
-count, which is already memo-order-dependent, as upstream's is. A memo
-entry's dependencies (see "Comptime") keep their conditional flags,
-below.
+error either). A memo hit counts the branches of the call it replaces, so
+the count does not depend on who ran the call first. A memo entry's
+dependencies (see "Comptime") keep their conditional flags, below.
 
 **Dependencies.** A plain edge U → D means U resolves D itself, so replay
 may load D for a green U. A function's body also depends on its own
@@ -812,75 +777,16 @@ reads.
 
 **The cache.** Bytecode is in memory only, like all IR, and is not a cache
 artifact. A warm or edit build reuses the results of the units that made
-comptime calls, so it runs few of them, and a lowering is one analysis of
-the body, done after four walker runs. If edit builds ever show lowering cost,
-bytecode could become its own node kind keyed like `func_body` (the
-function's source hash) plus the results its lowering read (its recorded
-dependencies), which is the same check replay already does for a unit.
+comptime calls, so it runs few of them.
 
-**Parallel analysis.** A `Bytecode` is immutable once `ready` and shared
-read-only; `off` keeps it alive for runs in progress. With function bodies
-on a pool, `comptime_bodies` becomes a sharded map whose state changes by
-compare-and-swap, one worker lowers while others keep walking (no one
-waits on a lowering), and everything a run mutates (its frame, undo log,
-branch counter, comptime allocations) is per Sema, hence per worker. An
-OSR lowering and its run are per Sema too; `Zcu.comptime_osr_off` is a hint
-(a loop missing from it is only tried again), so it can be a sharded set
-that workers add to without ordering.
-
-**Measured (prototype, ReleaseFast, Sema only, minimum of 7–10 runs on a
-noisy orb; the spread between batches was ±10%).** libvaxis text_input:
-286 → 260–277 ms. hello (94–100 ms) and binary.zig (4.5 s): unchanged
-within noise, as they repeat little comptime code. uucode's grapheme break
-table built 8 times (each table calls `computeGraphemeBreak` 2205 times,
-non-memoizable): 600 → 370–400 ms, of which 95 ms is that file's Sema
-outside the tables. What remains is the walker running
-`buildGraphemeBreakTable`'s own loop (a generic function called once:
-about 40 ms of libvaxis's Sema), the walker runs before lowering, and the
-evaluator's interning of integers.
-
-**Measured (OSR, callgrind instructions for the whole build, ReleaseFast
-`-Dcpu=x86_64_v3`, against generic specializations).** libvaxis
-text_input 3.113 G → 3.024 G (−2.9%; it takes over uucode's
-`buildGraphemeBreakTable` loops and std's CRC table loop); hello
-925 M → 891 M (−3.7%); uucode's grapheme break table built 8 times
-3.369 G → 2.890 G (−14%); binary.zig 45.15 G → 45.37 G (+0.5%): no loop
-there reaches the threshold, and the cost is code layout of
-`analyzeBodyInner` around the new checks. What remains in the tables is
-the evaluator itself, mostly interning integers and the per-call
-overhead of `computeGraphemeBreak` (about 80 k instructions a call).
-
-**Measured (unboxed integers and the 64-bit `@bitCast` fast path,
-callgrind instructions for the whole build, against origin/main
-10e4219).** libvaxis text_input 2.636 G → 2.588 G (−1.8%); hello
-883 M → 869 M (−1.6%); the grapheme break table built 8 times
-2.790 G → 2.511 G (−10%). What remains in the tables' evaluator time is
-comptime memory (`comptimeLoadOrNull`, `comptimeStore`,
-`ptrElemPtrVal`, about a sixth), packed-struct `@bitCast`s (about an
-eighth), and per-call overhead (dependency declaration, argument
-checks). On libvaxis the evaluator is now about 9% of the build's
-instructions, while one unit, uucode's generated `table_0_stage2` (a
-47 k-row array of struct literals), takes about 40% of Sema: a literal
-costs about 21 k instructions a row, most of it repeated layout
-dependency declarations, field name lookups, and enum literal coercion.
-
-**Measured (large aggregate literals: `dep_cache` and `name_cache`, see
-"Analysis units"; callgrind instructions for the whole build, against
-origin/main 9d936c3).** libvaxis text_input 2.606 G → 1.901 G (−27%);
-`table_0_stage2` alone 102–110 → 41–51 ms (`BS_UNIT_TIMING`, 5 runs),
-and libvaxis's Sema 319–450 → 216–267 ms; a synthetic 47 k-row table of
-the same shape 21.8 k → 7.4 k instructions a row; hello 883 M → 871 M
-(−1.4%); binary.zig unchanged within noise (Sema 5.49–5.81 s before,
-5.34–5.87 s after; callgrind needs `--aspace-minaddr` on it, see
-bench/README.md).
-A row's remaining cost is the walker's generic per-instruction work (about
-16 ZIR instructions a row: four field types, four decl literals, four
-coercions, the struct init) and interning the row's aggregate.
-
-**Next steps** (later), in order of measured payoff: deoptimization stubs
-for references the walker has not resolved yet; generic calls whose
-comptime arguments are run-time values in the lowered code (uucode's
-`selectFieldIndexes` loop, refused today); then a denser encoding.
+**What it is worth.** uucode's grapheme break table, built 8 times, went
+from 600 to 370 ms of Sema, and P-384's base point tables from 293 to 47 ms.
+Programs that repeat little comptime code (hello world) do not change. A
+denser encoding than the IR (a flat instruction stream with jump offsets) is
+not worth building while the evaluator is a small share of a build: about 9%
+of libvaxis's instructions, of which dispatch is a quarter. The better next
+step would be stubs that abort the run for references the walker has not
+resolved, so that the laziness rule delays fewer lowerings.
 
 ### CodeGen (`src/codegen/<arch>/`)
 
