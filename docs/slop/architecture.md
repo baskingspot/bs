@@ -2590,585 +2590,300 @@ user branches are coverage points and are only learned from.
 
 ### Linkers (`src/link/`)
 
-- Take the set of Atoms, lay out sections, resolve relocations, and write the
-  output file once. No incremental patching of output files; a full relink is
-  a memcpy-dominated pass over cached Atoms.
-- x86_64-linux: static ELF first. aarch64-linux: static ELF, from the
-  same linker (`Options.arch = .aarch64`): EM_AARCH64; segments aligned to
-  64 KiB, the largest page an aarch64 Linux kernel may use, as lld's
-  aarch64 output; zero padding in .text; TLS variant 1 (the thread pointer
-  is 16 bytes, rounded up to the TLS alignment, below the TLS segment);
-  the aarch64 instruction relocations patched with the Mach-O linker's
-  helpers (`src/link/aarch64.zig`), GOT loads relaxed to the symbol, since
-  every target is defined; and an aarch64 CIE (return address x30, CFA
-  sp) with FDEs for the frame record (`stp x29, x30, [sp, #-16]!; mov
-  x29, sp`) or the outermost frame. The aarch64 code saves no other
-  registers and records no epilogue yet, so the FDEs describe neither.
-  aarch64-macos: Mach-O against libSystem,
-  ad-hoc code signature. The Mach-O linker (`src/link/MachO.zig`) has the
-  same phases as the ELF linker and shares its thread pool, symbol table,
-  and output buffers. Atom names are platform-neutral; the Mach-O linker
-  adds Darwin's leading underscore to the names it writes in the symbol
-  table and chained fixups, and not to DW_AT_linkage_name, as LLVM does.
-- The ELF linker (`src/link/Elf.zig`) writes every byte of the output once:
-  into one buffer (for `emit`, memory; for `link`, a shared mapping of the
-  output file), or for `link`, with pwrite: each copy task builds its
-  file-contiguous parts (its chunk's run of each section with the padding
-  before it, its symbols, their names; a debug chunk's .debug_info,
-  .debug_line, FDE, and search-table runs) in a buffer of its thread's and
-  writes each with one pwrite. The old output is
-  overwritten in place when it is a regular executable with one link, not
-  running (Linux refuses to open a running executable for writing), and at
-  least 7/8 in the page cache (mincore), resizing with ftruncate but never
-  through 0 (ext4 flushes a file truncated to 0 and rewritten on close);
-  otherwise it is replaced by a new file, so a running old binary keeps its
-  inode. Reuse skips allocating and zeroing every page cache page again:
-  on the orb, writing 38 MiB into a new file takes 31 ms, in place 11–15
-  ms, into fresh anonymous memory 10 ms. Mach-O keeps replacing, since
-  macOS kills signed binaries modified in place. `link` writes with
-  pwrite (see the numbers below); the mapping stays as an option, and
-  Mach-O writes through one. Segments: R (headers,
-  .rodata, and with debug info .eh_frame and .eh_frame_hdr), RX (.text),
-  RW (.tdata, .tbss, .data, .bss). Thread-locals start RW, covered by
-  PT_TLS (filesz the .tdata bytes, memsz through .tbss, align the larger
-  section alignment), which std.os.linux.tls.initStatic copies each
-  thread's block from. .tbss takes no room in the image or the file:
-  the sections after it overlap its addresses, as with lld (2026-11-05;
-  until then it took room, zeros in the file, which cost every program
-  std's 256 KiB signal stack). Only TLS offsets use those addresses, so
-  the TLS relocations' check that their target lies in the TLS segment
-  no longer catches a non-thread-local target that lands among .tbss's
-  addresses. TPOFF32
-  resolves to S + A - (TLS start + memsz rounded up to the alignment),
-  x86_64 variant 2, and TLS symbols' values are segment offsets. A
-  hand-built program with .tdata and .tbss variables of mixed alignments,
-  doing initStatic's setup itself, reads and writes them correctly; ld
-  -static on the same variables produces the same PT_TLS, symbol values,
-  and TP offsets. The section headers stay in address order, and outputs
-  without thread-locals are byte-identical to before.
-- Phases, each split into tasks over a thread pool: insert every key into a
+A linker takes the set of Atoms, lays out sections, resolves relocations, and
+writes the output once. There is no incremental patching of output files: a
+relink is a memcpy-dominated pass over cached Atoms. `Elf.zig` writes
+x86_64-linux and aarch64-linux (`Options.arch`), `MachO.zig` aarch64-macos.
+They share the thread pool, symbol table, output buffers and DWARF passes
+(`Dwarf.zig`).
+
+- **Phases**, each split into tasks over a thread pool: insert every key into a
   symbol table partitioned by the key's top bits (one thread per partition,
   first occurrence in input order wins); lay out chunks of 2048 atoms
   relative to the chunk; place chunks per section serially; replace atom
-  indices in the table with addresses; fault in the output once; then per
+  indices in the table with addresses; then per
   chunk copy bytes, resolve the atom's targets, apply its relocations, and
   write its symbol-table entries. The output is byte-identical for any
   thread count, and errors report the lowest failing atom.
-- Measured link throughput (2026-11-02, orb with 4 CPUs, `zig build
-  bench-link`, best of 15): 100k synthetic atoms (22 MiB of bytes, 650k
-  relocations). Floors copy the same bytes into a fresh buffer.
-
-  | | before (32-byte relocs, serial) | after |
-  |---|---|---|
-  | emit, 1 thread, random targets | 46–48 ms (3.9–4.3x floor) | 37 ms (3.4x) |
-  | emit, 4 threads, random targets | 46 ms | 14.6 ms (1.35x the 1-thread floor, 3.3x the 4-thread floor) |
-  | emit, 4 threads, mixed targets | 46–51 ms | 14.7 ms |
-  | link to a file, 4 threads | 111–119 ms | 28–33 ms |
-
-  "Mixed" sends half the references to 512 hot symbols, a fifth to nearby
-  constants, and the rest to random atoms; it is an assumption, not a
-  measured distribution. What remains in single-thread emit, beyond the
-  roughly 11 ms of copying and first-touch faults the floor also pays: about
-  9 ms of symbol-table probes (cache misses on random keys), about 6 ms of
-  stalls loading each atom's scattered targets, relocations, and name, about
-  4 ms applying relocations, about 5 ms of symbol-table output, and about
-  5 ms of dedup, layout, and address resolution.
-- Numbered symbols (`Options.symbols`): the caller, the cache's manifest,
+- **Numbered symbols** (`Options.symbols`): the caller, the cache's manifest,
   numbers every symbol densely and passes per atom its number and the
   start of its targets' numbers in one u32 array (`NumberedAtom`, 8 bytes,
   extern so a mapped manifest can be passed as is). The link then hashes
-  nothing: no key gathering, dedup, or probes; a chunked pass writes each
-  atom's address into a table indexed by number (u32 offsets from the base,
-  so 4 bytes per symbol: relocations index it at random), and the copy
+  nothing: a chunked pass writes each
+  atom's address into a table indexed by number, and the copy
   pass reads targets from it. The atoms must have distinct keys; the output
   is the same bytes as the key-based link of the same atoms, which
   bench-link and the Mach-O unit test check. It need not match the
-  key-based link of a list that still has duplicates: layout works in
-  chunks of 2048 input atoms, each aligned to its largest alignment, so
+  key-based link of a list that still has duplicates, since
   dropping duplicates moves chunk boundaries and can change padding.
   Values (error codes) are numbers too. Mach-O (`MachO.Symbols`) numbers
-  its imports as well; the address table marks values and imports apart
-  from addresses, atoms take precedence over imports and imports over
-  values, as with keys. On the orb (Mach-O emitted, not run), 4 threads:
-  keys 25–26 ms, numbered scattered 21.7 ms, packed 19.1 ms; the rest is
-  Mach-O's serial fixup chains and code-signature hashing.
-  Runs of target numbers can sit anywhere in the array, so a cache can
-  append the runs of an edit's new atoms and keep the rest. Measured
-  (2026-11-03, same session, best of 15; "packed" lays each atom's
-  targets, relocations, bytes, name, and line program out back to back in
-  link order, as a compacted pack does; "scattered" is the generator's
-  memory, atoms shuffled):
-
-  | random targets | 1 thread, debug / stripped | 4 threads, debug / stripped | link to a file |
-  |---|---|---|---|
-  | memcpy floor | 8.6–8.8 | 3.1–5.0 | |
-  | keys (current path) | 42.9–44.8 / 34.1–35.5 | 15.3–20.0 / 12.5–15.7 | 24.3–26.9 (40.5–42.1 before reuse) |
-  | numbered, scattered | 33.3–33.7 / 23.5–23.7 | 13.3–13.4 / 9.1–9.4 | 18.5–20.3 |
-  | numbered, packed | 22.2–23.2 / 15.2–15.3 | 9.8–10.0 / 6.3 | 14.3–15.4 |
-
-  Mixed targets give the same within noise. In a single-thread stripped
-  numbered packed emit, what remains is about 30% kernel time zeroing and
-  mapping fresh output pages (the floor pays it too), 23% copying atom
-  bytes, 31% the copy loop (relocations, reading the address table, symbol
-  table and string table output, prefetching), 6% layout, and 5% address
-  resolution and setup. Linking to a file adds page cache work per page
-  (page_mkwrite, dirtying, and tearing down the mapping). Against the
-  key-based path, the numbered code costs that path 0.5% more instructions
-  under callgrind (312.1M → 313.7M for three stripped emits), from code
-  layout; wall-clock time does not show it.
-- Input without `Atom` structs (`Elf.linkInput`/`emitInput`): the linker
+  its imports as well; atoms take precedence over imports and imports over
+  values, as with keys. `Symbols.targets_tail` continues `targets`, so a
+  manifest's base runs and its log's runs are passed without joining them.
+  On 100k synthetic atoms (`zig build bench-link`) and 4 threads, a numbered
+  link of records in link order takes 10 ms where the keyed one takes 15 to 20.
+- **Input without `Atom` structs** (`linkInput`, `emitInput`): the linker
   reads atoms through a comptime-duck-typed input with `AtomSlice`'s
   declarations (`len`, `check(i)`, `atom(i)`, `debugLen`, `debugAtom(j)`,
-  `debug(j)`, `prefetch`, `prefetchDebug`), so a cache can hand it its
-  mapped pack records without decoding them into Atoms. `atom` and `debug`
-  may return a value, built from a record header with arithmetic, or a
-  pointer; the linker takes the address either way, so the slice input
-  (what `link`/`emit` wrap) copies nothing. `check(i)` validates atom
-  `i`'s record, and its debug record, wholly (bounds, section, alignment,
-  frame kind, header lengths), in the first pass that reads it
-  (gatherKeys for keys, layout for numbers); a false result fails the link
-  with `error.InvalidInput`, reporting the lowest such atom in
+  `debug(j)`, `prefetch`, `prefetchDebug`), so the cache hands it its
+  mapped pack records without decoding them into Atoms. `check(i)` validates
+  atom `i`'s record, and its debug record, wholly (bounds, section, alignment,
+  frame kind, header lengths), in the first pass that reads it; a false result
+  fails the link with `error.InvalidInput`, reporting the lowest such atom in
   `Diagnostic.index`. The linker itself checks that `debugAtom(j)`
-  ascends and is in range before calling `debug(j)`. A relink from the
-  cache checks each record once: after a link checked every record of a
+  ascends and is in range before calling `debug(j)`.
+- **Each record is checked once.** After a link checked every record of a
   base manifest (its id and pack id, recorded in the compilation's
   `checked` file), later links of that base check only the bounds of the
   base's records (`Pack.LinkAtoms.trusted`) and wholly check the log's
   (`Manifest.LinkInput.fresh`). Packs are append-only and base packs are
   never rewritten, so a record once well-formed stays so; a new base
-  (fold, compaction, full build) is checked whole again. On zls this
-  saves about 1.1 ms of each edit build's 17 ms relink.
-  `Symbols.targets_tail` continues `targets` (index k ≥ targets.len reads
-  `targets_tail[k - targets.len]`; no run may straddle), so a manifest's
-  base runs and its log's runs are passed without joining them. Cost to
-  the slice path (2026-11-03, callgrind, three single-thread key-path
-  emits): stripped 319.3M → 320.8M instructions (+0.49%), debug 424.1M →
-  426.8M (+0.62%), from code layout in layout and the debug-copy loop;
-  wall clock is within noise (interleaved best of 40, 1 / 4 threads:
-  stripped 35.8 / 12.4 → 36.5 / 12.4 ms, debug 45.8 / 15.9 → 47.0 / 16.0
-  ms). The cache's prototype measured a numbered 100k-atom relink at 8.1
-  ms instead of 10.3 with decoding.
-- Writing the file through the mapping or with pwrite (2026-11-03, same
-  session, best of 15, ms; `Options.file_writes` forces either). Through
-  the mapping, each page costs a fault and page_mkwrite, a new file's
-  pages are zeroed first, and munmap tears the mapping down. pwrite skips
-  the faults and the zeroing (whole pages are written) but copies every
-  byte once more, from the thread's buffer, and ext4 holds the inode lock
-  for each write, so threads' writes do not overlap (on 4 threads, perf
-  shows a fifth of the CPU spinning on it). Both mark every page dirty,
-  which neither avoids.
+  (fold, compaction, full build) is checked whole again.
 
-  | map / pwrite, random targets | in place, 1 thread | in place, 4 threads | new file, 1 thread | 2 threads | 4 threads |
-  |---|---|---|---|---|---|
-  | keys, debug | 54.7 / 52.5 | 26.6 / 26.2 | 71.3 / 62.3 | 54.7 / 43.4 | 38.2 / 38.2 |
-  | numbered, scattered, debug | 43.7 / 42.2 | 21.8 / 22.6 | 62.4 / 49.9 | 45.3 / 38.3 | 34.8 / 34.4 |
-  | numbered, packed, debug | 32.2 / 31.6 | 18.2 / 19.6 | 47.9 / 39.4 | | 27.8 / 29.3 |
+#### Writing the output
 
-  (The 2-thread column is a separate run with the process limited to 2
-  CPUs.) Mixed targets give the same picture. So in place, the common
-  case of an edit-rebuild, the two tie on 1 thread and the mapping wins
-  on 4; into a new file (first build, a running or uncached old output),
-  pwrite wins by 15–20% on 1 and 2 threads and they tie on 4, where the
-  inode lock caps pwrite as threads grow. Later sessions (2026-11-03)
-  disagree on 4 threads. On one orb, three runs of bench-link: in place,
-  numbered packed, the mapping wins by 0.7–2.6 ms (14.3–17.1 against
-  16.1–18.0 ms) and the key and scattered paths tie; into a new file the
-  two are within 1 ms. On another, right after a full test run: into a
-  new file, map 31.0 against pwrite 20.1 ms; in place, map 14.9 against
-  pwrite 12.3.
-  With the writeback slowdown of the mapping seen earlier (3–4x, not
-  reproduced on demand), the mapping's worst case outweighs its best, so
-  `auto` is pwrite everywhere. A
-  small program links on 1 thread (fewer than 2048 atoms is one chunk).
-- Relinking in place (2026-11-04). An edit build's relink lays out what
-  the last one did with one function changed, so most of the output's
-  pages come out as they were. When the old output is reused, each
-  pwrite reads its range back with pread, compares it page by page, and
-  writes only the runs that differ (`Link.writeChanged`): the pages left
-  alone are not dirtied, and the threads no longer queue on the inode
-  lock for them. pread rather than a mapping of the old file, whose
-  faults and teardown cost 2 ms on zls. The copy phase starts the debug
-  chunks, which take longer each, before the atom chunks; the copy
-  threads' scratch is 2 MiB-aligned and advised for huge pages; and a
-  debug chunk records the file-table index of each entry's local files
-  when `layOutChunk` inserts them (`Chunk.locals`), so writing it
-  hashes no paths. Bytes and layout are unchanged: relinks after
-  same-size and size-changing edits that add no atoms equal a fresh
-  full build (an edit that adds one appends it, as `verifyNodes`
-  notes, before and after this change). zls lazy
-  body edit (src/Server.zig:1529), median of 10, same tree with and
-  without: link 18.3 → 14.1 ms, of which after gathering the inputs
-  14.9 → 11.4 (layout 2.4, address resolution and debug layout 2.1,
-  copy 3.7); vaxis (src/Vaxis.zig:407) link 7.0 → 6.1 ms. The copy
-  phase's pread costs one more read of the output, which a new file or
-  an edit that changes everything pays for nothing; on zls it is a
-  fraction of a millisecond across the threads.
-- Debug info (`src/link/Dwarf.zig`, shared with the Mach-O linker) is
-  DWARF 5: .debug_abbrev; in .debug_info a compile unit per
-  `Debug.unit` (the path of the module's root file; as upstream does, the
-  unit is named after its basename, which std.debug prints as "in main
-  (hello.zig)", with its directory as comp_dir), holding a
-  subprogram entry per function with `debug` (name; linkage_name, the
-  atom's name, which is upstream's qualified name and what gdb's `break
-  widgets.TextInput.update` and backtraces use; low_pc, high_pc,
-  decl_file, decl_line) and an inlined_subroutine entry per
-  `Debug.inlines` call (name, low_pc, high_pc, call_file, call_line,
-  call_column; nested by `parent`); a .debug_line program per unit
-  (debuggers and `dwarfdump --verify` expect each unit's own), whose
-  directory 0 is the unit's directory and file 0 its root file, with a
-  sequence per function of the unit; and each
-  unit's address ranges in .debug_rnglists, as DW_RLE_offset_pair entries
-  with offsets padded to 5 bytes, one per run of consecutive pieces of
-  the unit within a chunk. A function is one piece of its unit unless the
-  backend inlined code of another module into it: then the code of each
+- **ELF** goes out with pwrite: each copy task builds its
+  file-contiguous parts in a buffer of its thread's and
+  writes each with one pwrite. `Options.file_writes` can force a shared
+  mapping instead. The mapping costs a fault and page_mkwrite per page, zeroes
+  a new file's pages first, and has been 3 to 4 times slower when writeback
+  catches up; pwrite copies every byte once more, and ext4 holds the inode lock
+  for each write. pwrite wins or ties everywhere but in place on 4 threads,
+  where two machines disagree, so `auto` is pwrite.
+- **In place.** The old output is overwritten when it is a regular executable
+  with one link, not running (Linux refuses to open a running executable for
+  writing), and at least 7/8 in the page cache (mincore), resizing with
+  ftruncate but never through 0 (ext4 flushes a file truncated to 0 and
+  rewritten on close). Otherwise a new file replaces it, so a running old binary
+  keeps its inode. Reuse skips allocating and zeroing every page: 38 MiB take
+  11 to 15 ms in place and 31 ms into a new file.
+- **Only what changed.** Most of a relink's pages come out as they were, so
+  each pwrite into an old output reads its range back with pread, compares it
+  page by page, and writes only the runs that differ (`Link.writeChanged`).
+  The pages left alone are not dirtied, and the threads do not queue on the
+  inode lock for them. pread rather than a mapping of the old file, whose faults
+  and teardown cost 2 ms on zls.
+- **Mach-O** always writes a new file, because the kernel caches the signature
+  of a file it has run and kills a signed binary that was modified in place.
+  `link` builds and signs the output in memory and pwrites it. Building in a
+  shared mapping of the file took twice as long, and needs msync(MS_INVALIDATE)
+  before exec, or macOS kills every run despite a valid signature
+  (golang/go#42684). F_PREALLOCATE and parallel pwrite gained nothing.
+
+#### ELF executables
+
+- Segments: R (headers, .rodata, and with debug info .eh_frame and
+  .eh_frame_hdr), RX (.text), RW (.tdata, .tbss, .data, .bss).
+- Thread-locals start RW, covered by PT_TLS (filesz the .tdata bytes, memsz
+  through .tbss, align the larger section alignment), which
+  std.os.linux.tls.initStatic copies each thread's block from. .tbss takes no
+  room in the image or the file: the sections after it overlap its addresses,
+  as with lld. Giving it room cost every program std's 256 KiB signal stack.
+  Only TLS offsets use those addresses, so the TLS relocations' check that their
+  target lies in the TLS segment does not catch a non-thread-local target
+  that lands among .tbss's addresses. TPOFF32 resolves to S + A - (TLS start +
+  memsz rounded up to the alignment), x86_64 variant 2, and TLS symbols' values
+  are segment offsets.
+- aarch64-linux: segments aligned to 64 KiB, the largest page an aarch64 Linux
+  kernel may use, as lld's; zero padding in .text; TLS variant 1 (the thread
+  pointer is 16 bytes, rounded up to the TLS alignment, below the TLS segment);
+  the aarch64 instruction relocations patched with the helpers the Mach-O
+  linker uses (`src/link/aarch64.zig`); and GOT loads relaxed to the symbol when
+  the image defines it.
+
+#### Debug info in the output
+
+DWARF 5, the same for ELF and for Mach-O's dSYM:
+
+- .debug_info has a compile unit per `Debug.unit` (the path of the module's
+  root file; as upstream does, the unit is named after its basename, which
+  std.debug prints as "in main (hello.zig)", with its directory as comp_dir),
+  holding a subprogram entry per function with `debug` (name; linkage_name, the
+  atom's name, which gdb's `break widgets.TextInput.update` and backtraces use;
+  low_pc, high_pc, decl_file, decl_line) and an inlined_subroutine entry per
+  `Debug.inlines` call, nested by `parent`. .debug_line has a program per unit,
+  whose directory 0 is the unit's directory and file 0 its root file, with a
+  sequence per function. Each unit's address ranges are in .debug_rnglists, one
+  per run of consecutive pieces of the unit within a chunk.
+- A function is one piece of its unit unless the
+  backend inlined code of another module into it. Then the code of each
   such call (`Inline.unit`), outside the calls inside it that name their
   own, is a piece of the callee's module's unit (`Debug.foreign`), out
   of the function's unit's ranges and in the other unit's, which also
-  gets a sequence with the function's rows that cover the piece: its
-  fragment, copied and patched like the function's own. Codegen cuts
-  the fragments out (`Debug.splitForeign`) because decoding them in the
-  linker cost 20 ms on every link of the zig workload, edit rebuilds
-  included; now a one-line edit in Sema.zig relinks in 172.5 ms against
-  main's 169.4 (paired median +0.1 ms over 30 runs) and a cold link takes
-  54.5 against 56.4 ms. The fragments stay relative to base lines, so the
-  cache keeps them when a declaration moves, at about 6 bytes per piece
-  over absolute lines: on the zig workload .debug_line grows 20.1 → 23.2
-  MB and .debug_rnglists 0.37 → 1.78 MB (+4.5 MB, +9.5% of .debug). std's traces name
+  gets a sequence with the rows that cover the piece. CodeGen cuts
+  these fragments out (`Debug.splitForeign`) because decoding them in the
+  linker cost 20 ms on every link of the zig workload. std's traces name
   a frame's module after the first unit whose ranges hold its address and
   read its line from that unit's program, so a frame inlined across
   modules shows its callee's module, as upstream's call would
-  (`test/run/panic_module_*.zig`, `panic_main_inlined.zig`). The
-  function's entries and its own sequence stay whole in its unit: std
-  takes names from the innermost entry of any unit, and gdb finds
-  the function and its inlined calls, except that where a function holds
-  code of another module's function inlined directly into it, gdb maps
-  the address through the ranges to the callee's unit, finds no function
-  there, and names the frame after the caller (`m[main] at
-  debug.zig:442` for std's `assert` inlined into the root module's
-  `main`); that is accepted, as std's traces are what agents read. A dSYM's aranges stay per run of
+  (`test/run/panic_module_inlined.zig`, `panic_main_inlined.zig`).
+- The function's entries and its own sequence stay whole in its unit. gdb finds
+  the function and its inlined calls there, except where a function holds
+  code of another module's function inlined directly into it: gdb maps
+  the address to the callee's unit, finds no function there, and names the
+  frame after the caller. That is accepted, as std's traces are what agents
+  read. `dwarfdump --verify` reports such a function as a DIE not contained by
+  its unit's ranges. A dSYM's aranges stay per run of
   whole functions, as lldb maps addresses to units only through them and
   then looks for the function in that unit. Rejected: a separate unit per
-  module for the pieces, first in .debug_info, with the functions' units
-  left whole (std would find it first and `dwarfdump --verify` accepts
-  overlapping units, but gdb maps an address to the unit with the
-  smallest span holding it, which is such a unit, and loses the frame's
-  function). The cost: `dwarfdump --verify` reports a function whose
-  pieces are in another unit as a DIE not contained by its unit's
-  ranges. A run also covers code without `Debug`
-  between its functions; code before the first or after the last
-  function of a run is in no unit. Per-entry sizes depend only on the
+  module for the pieces, with the functions' units left whole. gdb maps an
+  address to the unit with the smallest span holding it, which is such a unit,
+  and loses the frame's function.
+- Per-entry sizes depend only on the
   entry (file indices and range offsets are padded LEB128s), so a pass
-  over chunks of 2048 `Debug` entries, run in the same parallel step as
-  address resolution, sizes them, checks their inline calls and patches,
-  and dedups their (unit, file path) pairs and units (both first by
-  address: a chunk's entries usually share the same path and unit
-  bytes); a serial step merges the paths into each unit's file table,
-  whose directories are resolved against `comp_dir`, and places each
-  unit's header, line program header, and range list, each followed by
-  the chunks' parts of it in chunk order; the debug
-  chunks are then written in place as extra tasks of the copy step, each
-  entry into its unit's part. A fragment is copied unchanged unless it
+  over chunks of 2048 `Debug` entries sizes them, checks their inline calls and
+  patches, and dedups their (unit, file path) pairs and units; a serial step
+  merges the paths into each unit's file table and places each unit's header,
+  line program header, and range list; the debug
+  chunks are then written in place as extra tasks of the copy step.
+- A line fragment is copied unchanged unless it
   has `Debug.patches`: a `set_file` operand (padded to 3 bytes) becomes
   the unit's file index, and an `advance_line` operand (padded to 5
   bytes) naming a base (the function's or an inline call's) becomes the
   difference from the previous base, so rows of inlined code stay
   relative to the callee's declaration and moving any declaration
   changes only a base line (`LineProgram.switchTo` writes the pair).
-  Entries whose atom lost to a duplicate are skipped. gdb (`break
-  file.zig:N`, `break fn`, `bt`, which shows inlined frames with their
-  call sites) and std.debug's ElfFile/Dwarf read it; std.debug requires a
-  .debug_str, so it holds the producer string. Types, variables, and
-  rbrace (epilogue) rows come later. Cost under callgrind (three
-  single-thread emits of bench-link, one unit, no inline calls): stripped
-  links unchanged (+465 instructions), debug links +19.3M (6.4M per emit,
-  about 80 per function, against 35M per emit for all debug info);
-  with 20 units interleaved entry by entry, the worst case for runs,
-  another 10M per emit. Linking hello (std) takes about 3 ms before and
-  after; x86_64/binary.zig (117k functions, 285 MB) takes 110–115 ms
-  before and after into tmpfs, and is dominated by writeback on disk.
-  Debug info's share of real links: hello, 0.93 → 1.10 ms on 1 thread
-  (in memory), about 0.94M instructions per link, which resolving each
-  line program directory spelling once cut by 75k; binary.zig, 118 →
-  135 ms on 1 thread and 38.0 → 42.6 ms on 4, and about 62M of a cached
-  relink's 269M instructions (530 per function): about 18M decoding
-  each entry from its cache record (once for layout, once for writing),
-  7M in compiler_rt memcpy calls for names and fragments, and the rest
-  spread over sizing, unit and file lookups, FDEs, and sequence
-  wrappers, with no single hot spot.
-- Call frame information: std.debug unwinds x86_64-linux stacks with DWARF
-  CFI (frame-pointer walking counts as unsafe there and is used only for
-  panics), looking first for PT_GNU_EH_FRAME. So each `Debug` entry whose
-  atom's `unwind` (`Atom.Unwind`) is `.frame_pointer` or `.outermost`
-  gets an FDE: 32 bytes for one that saves at most one register (and
-  is under 64 KiB), up to 48 for one that saves all five.
-  `.outermost` (std.start's `_start`, `.cfi_undefined rip`) keeps the
-  CIE's CFA of rsp+8 and marks rip undefined, which ends std.debug's
-  unwind (SelfUnwinder returns 0). `.frame_pointer` describes CodeGen's
-  `push rbp; mov rbp, rsp` prologue (CFA rsp+8, then rsp+16 with rbp at
-  CFA-16, then rbp+16), then the callee-saved registers it pushes
-  (`Unwind.saved`: rbx, r12–r15, in that order), each with a
-  `DW_CFA_offset` at CFA − 24 − 8k from the end of its push, so every
-  instruction of the prologue unwinds right, and with `Unwind.epilogue`
-  (x86_64 CodeGen has one epilogue per function, at the end of its code,
-  which other returns jump to, as upstream's backend does) a
-  `DW_CFA_def_cfa rsp, 8` row at its `ret`, upstream's epilogue row. At
-  the `ret` the saved registers' rules stay: their slots below rsp keep
-  the values the pops restored, in the red zone that signal delivery
-  skips. Code may follow the `ret` (`Unwind.epilogue` is its distance
-  from the end): first frameless stubs (CodeGen's synthetic inline
-  frames, 5-byte `call`s with the CFA at rsp+8 and rbp and the saved
-  registers holding the physical frame's values), for which the FDE adds
-  `DW_CFA_restore` of rbp and each saved register after the `def_cfa`, since
-  their slots are no longer just below rsp, and the CIE's unspecified rule
-  is the same-value one std and gdb apply; then the out-of-line stack
-  probes (`Unwind.probes` bytes), which run in the body's frame, so a
-  `DW_CFA_remember_state` before the `def_cfa` and a
-  `DW_CFA_restore_state` at the probes' start bring the body's rules
-  back. A function with neither keeps its FDE as before (built
-  2026-11-04; an FDE with stubs or probes takes up to 64 bytes, the
-  others up to 48 as before). All FDEs share one CIE in an
-  allocated .eh_frame, with an entry each in .eh_frame_hdr's sorted
-  search table; naked functions (`.none`) get none. Both sections are
-  sized for every entry, at the largest FDE (48 bytes, or 64 for as many
-  entries as layOut counted atoms with code after their `ret`), before the entries are read,
-  so they need no pass before section placement; the debug layout pass
-  sizes each chunk's FDEs, and the same chunked debug tasks as the rest
-  write them; the room FDEs do not use stays zero after each section. Not described:
-  the `ret` of a function whose frame exceeds a page, until CodeGen sets
-  `probes` (it leaves `epilogue` 0 there for now; gdb's epilogue sniffer
-  covers it), functions without `Debug` (runtime
-  helpers), and naked functions other than an outermost one.
-  Verified with gdb (its dwarf2 unwinder, at
-  entry, after the push, in the body, and at the epilogue's `ret`), `readelf
-  --debug-dump=frames-interp` (the same rows as upstream's FDEs), and
-  std.debug's own unwinder
-  (`Dwarf.SelfUnwinder` through PT_GNU_EH_FRAME, both its search-table and
-  sorted-FDE lookups) walking a trapped bs process's stack from a ptrace
-  harness, and on a synthetic stack in a unit test. Cost on bench-link:
-  about 3M more instructions per debug emit (40 bytes per function; 406.4M
-  → 415.5M for three single-thread emits), within wall-clock noise; none
-  for stripped emits (312.1M). The epilogue row adds about 8.5 ns per
-  FDE on one thread (writing 100k FDEs: 0.44 → 1.29 ms, in the link's
-  parallel debug chunks); bench-link's functions take that path since
-  then. Cost (bench-link with a line row every
-  8..40 bytes, 3.4 MiB of fragments, output 27.4 → 35.7 MiB): emit
-  +10–11 ms on one thread and +3.5–4.5 ms on four in the session below
-  (+6.5–8 and +2.3–3.3 ms on a quieter orb); about 2–5 µs of the 55–90 µs
-  link of each run test. Keeping `Debug` out of the 96-byte Atom (it was
-  inline, making Atoms 160 bytes) removed the 1.5–2 ms that debug info had
-  cost stripped links. Wall-clock differences this small drown in orb
-  noise, so the comparison uses instructions counted by callgrind for three
-  single-thread emits (random targets) next to interleaved best-of-15
-  timings from one session (medians of 4 rounds, ms):
+- Entries whose atom lost to a duplicate are skipped. std.debug requires a
+  .debug_str, so it holds the producer string.
+- Debug info is a separate slice beside the 96-byte Atoms, not part of them, so
+  that stripped links do not pay for it: inline, it made every link 5% slower.
 
-  | | before DWARF (e17b8b7) | `Debug` inline (7d78d66) | `Debug` slice |
-  |---|---|---|---|
-  | stripped, instructions | 316.0M | 320.7M | 312.6M |
-  | with debug, instructions | | 424.0M | 406.4M |
-  | stripped, random, 1 / 4 threads | 38.5 / 17.3 | 41.0 / 18.9 | 38.9 / 18.3 |
-  | stripped, mixed, 1 / 4 threads | 37.4 / 17.3 | 39.5 / 18.3 | 37.7 / 17.6 |
-  | debug, random, 1 / 4 threads | | 49.9 / 22.8 | 50.3 / 22.6 |
-  | debug, mixed, 1 / 4 threads | | 48.2 / 21.6 | 47.5 / 21.1 |
+#### Call frame information in the output
 
-  (The e17b8b7 bench predates the debug variant; the new code runs that
-  bench at 312.3M instructions and 38.1 / 17.7, 36.8 / 17.7 ms. Part of
-  the gain is applying each relocation with one dispatch on its kind
-  instead of two, which the aarch64 kinds had made slower.)
-- Mach-O output is a PIE: __PAGEZERO, __TEXT (header, __text, __stubs,
-  __const), __DATA_CONST (__got, and __const for `.rodata` atoms holding
-  absolute addresses), __DATA (__data, __thread_vars, __thread_data,
+std.debug unwinds x86_64-linux stacks with DWARF CFI (frame-pointer walking
+counts as unsafe there and is used only for panics), looking first for
+PT_GNU_EH_FRAME. So each `Debug` entry whose atom's `unwind` is
+`.frame_pointer` or `.outermost` gets an FDE in an allocated .eh_frame, with an
+entry in .eh_frame_hdr's sorted search table. Naked functions (`.none`) and
+functions without `Debug` (runtime helpers) get none.
+
+- `.outermost` (std.start's `_start`, `.cfi_undefined rip`) keeps the CIE's CFA
+  of rsp+8 and marks rip undefined, which ends std.debug's unwind.
+- `.frame_pointer` on x86_64 describes `push rbp; mov rbp, rsp` (CFA rsp+8,
+  then rsp+16 with rbp at CFA-16, then rbp+16), then each pushed callee-saved
+  register at CFA - 24 - 8k from the end of its push, so every instruction of
+  the prologue unwinds right, and a `DW_CFA_def_cfa rsp, 8` row at the one
+  epilogue's `ret`, which other returns jump to. At the `ret` the saved
+  registers' rules stay: their slots below rsp keep the values the pops
+  restored, in the red zone that signal delivery skips.
+- Code may follow the `ret` (`Unwind.epilogue` is its distance from the end):
+  first the frameless stubs of synthetic panic frames, for which the FDE adds
+  `DW_CFA_restore` of rbp and each saved register, since their slots are no
+  longer just below rsp; then the out-of-line stack probes (`Unwind.probes`
+  bytes), which run in the body's frame, so a `DW_CFA_remember_state` before the
+  `def_cfa` and a `DW_CFA_restore_state` at the probes bring the body's rules
+  back.
+- aarch64-linux has a CIE of its own (return address x30, CFA sp). Its FDEs
+  describe the frame record, then the saved pairs, and the stubs as "Synthetic
+  panic frames" says.
+- Both sections are sized for every entry at the largest FDE its kind may take,
+  before the entries are read, so they need no pass before section placement.
+  The room that FDEs do not use stays zero after each section.
+
+#### Mach-O executables
+
+- The output is a PIE: __PAGEZERO, __TEXT (header, __text, __stubs,
+  __const, __unwind_info), __DATA_CONST (__got, and __const for `.rodata` atoms
+  holding absolute addresses), __DATA (__data, __thread_vars, __thread_data,
   __thread_bss, __bss, ld64's order), __LINKEDIT, all on 16 KiB pages.
-  LC_MAIN carries `Options.stack_size` (16 MiB unless `-stack` says
+  Atom names are platform-neutral; the linker adds Darwin's leading underscore
+  to the names in the symbol table and chained fixups, and not to
+  DW_AT_linkage_name, as LLVM does.
+- LC_MAIN carries `Options.stack_size` (16 MiB unless `-stack` says
   otherwise), as upstream writes it: the kernel gives the main thread
   that stack instead of RLIMIT_STACK's 8 MiB, as PT_GNU_STACK does
   through std's start code on Linux. The entry may be an alias, as in
   ELF: C's `main` inside its object's `__text` atom (`bs.entry`, which
   `Emit.finish` makes when `main` is not at offset 0, as in a
-  `-fsanitize-c=trap` or ReleaseSafe object) starts at the target's
-  address plus the addend, keyed or numbered (2026-11-05; before, such
-  a C-only aarch64-macos link failed with UndefinedSymbol).
-  Thread-locals follow ld64: `.tdata` and `.tbss` atoms make up the
+  `-fsanitize-c=trap` or ReleaseSafe object).
+- Thread-locals follow ld64: `.tdata` and `.tbss` atoms make up the
   template dyld copies per thread (__thread_data, then the zero-fill
   __thread_bss, its start aligned for both), and each gets a 24-byte
   descriptor in __thread_vars whose thunk is a chained bind to
-  libSystem's `__tlv_bootstrap` (an import the linker adds, with no GOT
-  slot or stub) and whose offset is the atom's in the template;
-  MH_HAS_TLV_DESCRIPTORS is set. A thread-local's symbol is its
-  descriptor, so placement gives the atom the descriptor's place and the
-  copy pass places its bytes in the template again in the same order.
-  Code reaches it with the tlvp kinds (`Encoder.threadLocalAddr`: `adrp
-  x0; add x0, x0; ldr x16, [x0]; blr x16`, x0 = the address). Imports (`Options.imports`, all from libSystem) each get a GOT
-  slot and a stub; branch26 to an import goes to the stub, the GOT forms
-  load the slot, and absolute addresses of imports in data are binds.
-  A pointer to an absolute symbol's value is written as is, with no
-  fixup, as ld64 writes it (upstream's linker rebases it, so its value
-  moves with the slide); layout counted a fixup for it, and the serial
-  pass drops that slot before linking the chains.
-  Rebases and binds are chained fixups (`DYLD_CHAINED_PTR_64_OFFSET`, as
+  libSystem's `__tlv_bootstrap` and whose offset is the atom's in the template.
+  A thread-local's symbol is its descriptor, so placement gives the atom the
+  descriptor's place and the copy pass places its bytes in the template again
+  in the same order. Code reaches it with the tlvp kinds
+  (`Encoder.threadLocalAddr`: `adrp x0; add x0, x0; ldr x16, [x0]; blr x16`,
+  x0 = the address).
+- Imports (`Options.imports`) each get a GOT slot and a stub; branch26 to an
+  import goes to the stub, the GOT forms load the slot, and absolute addresses
+  of imports in data are binds. A pointer to an absolute symbol's value is
+  written as is, with no fixup, as ld64 writes it. Upstream's linker rebases
+  it, so its value moves with the slide.
+- Rebases and binds are chained fixups (`DYLD_CHAINED_PTR_64_OFFSET`, as
   ld64 emits for arm64 since macOS 12), linked into per-page chains in one
   serial pass; there are no dyld opcodes. The file ends in an ld64-style
   "linker-signed" ad-hoc signature: one CodeDirectory with a SHA-256 hash
   per 4 KiB page, hashed in parallel; the UUID comes from the same hashes,
-  so the file is read once for both. `link` builds and signs the output in
-  memory and pwrites it into a new file (never the old inode: the kernel
-  caches the signature of a file it has run). Building in a shared mapping
-  of the file took twice as long: first-touch faults on file pages cost
-  about 5 ms more than anonymous memory, and the mapping then needs
-  msync(MS_INVALIDATE) before exec (another 4 ms), or macOS kills every
-  run despite a valid signature (golang/go#42684). F_PREALLOCATE and
-  parallel pwrite gained nothing; close absorbs it. `MachO.linkInput`/`emitInput` read
-  atoms through the same input as ELF's (its debug declarations unused),
-  with the same `check`/`InvalidInput` contract, and `MachO.Symbols` has
-  `targets_tail`. Cost to the slice path on the orb (callgrind, three
-  single-thread emits, excluding the 3594M instructions of software
-  SHA-256 that are the same in both): 463.1M → 464.5M (+0.31%), from code
-  layout; wall clock within noise.
-- Mach-O debug info (`Options.debug`) goes where macOS's tools look. The
-  DWARF is ELF's (from the same `Dwarf.zig` passes) in a dSYM bundle,
-  `<exe>.dSYM/Contents/Resources/DWARF/<exe>`: an MH_DSYM file with the
+  so the file is read once for both.
+- **Debug info** goes where macOS's tools look: a dSYM bundle,
+  `<exe>.dSYM/Contents/Resources/DWARF/<exe>`, an MH_DSYM file with the
   executable's UUID, its segment and section commands without contents
   (as dsymutil and upstream Zig write them), and a __DWARF segment, which
-  also holds a .debug_aranges set per unit with its ranges: lldb trusts a dSYM's
-  aranges to be complete (dsymutil always writes them) and maps no address
-  to a unit without them. lldb shows no Function, inlined frames, or
-  breakpoint file:line for DW_LANG_Zig units (it has no Zig type system),
-  so dSYM units are DW_LANG_C99, as upstream's macOS Debug default (the
-  LLVM backend) writes them; ELF units stay DW_LANG_Zig, as upstream's
-  Linux default (the self-hosted backend) writes them, and gdb reads.
-  std.debug (MachOFile looks for exactly this path and checks the UUID)
-  and lldb read it; neither reads DWARF inside the executable. The dSYM is a new file each
-  link, written with pwrite from per-thread buffers: a debugger may have
-  the old one mapped. Unwinding uses `__TEXT,__unwind_info`, which
-  std.debug's Mach-O unwinder requires (it reads __eh_frame only for
-  entries whose compact encoding defers to DWARF), as do libunwind and
-  lldb. `.frame_pointer` is UNWIND_ARM64_MODE_FRAME (`stp x29, x30, [sp,
-  #-16]!; mov x29, sp`), as LLVM encodes such functions; `.none` and
-  `.outermost` get no encoding (dyld calls `main`, so no bs frame is
-  outermost). Entries are regular second-level pages, each chunk of
-  2048 debug entries filling as many 4 KiB pages (511 entries each) as
-  it needs, every one indexed, since objdump and lldb read pages as
-  4 KiB as ld64 writes them: an entry where a function starts unless it
+  also holds a .debug_aranges set per unit: lldb trusts a dSYM's
+  aranges to be complete and maps no address to a unit without them. lldb shows
+  no function, inlined frames, or breakpoint file:line for DW_LANG_Zig units (it
+  has no Zig type system), so dSYM units are DW_LANG_C99, as upstream's macOS
+  Debug default (the LLVM backend) writes them; ELF units stay DW_LANG_Zig, as
+  upstream's self-hosted backend writes them, and gdb reads. std.debug and lldb
+  read the dSYM; neither reads DWARF inside the executable. The dSYM is a new
+  file each link, since a debugger may have the old one mapped.
+- **Unwinding** uses `__TEXT,__unwind_info`, which std.debug's Mach-O unwinder
+  requires, as do libunwind and lldb. `.frame_pointer` is
+  UNWIND_ARM64_MODE_FRAME with the saved pairs; `.none` and `.outermost` get no
+  encoding (dyld calls `main`, so no bs frame is outermost). Entries are regular
+  second-level pages of 4 KiB (511 entries each), since objdump and lldb read
+  pages as ld64 writes them: an entry where a function starts unless it
   continues the previous encoding, and an encoding-0 entry where a run of
-  functions ends, a run continuing while the next function is the next
-  kept code in __text (padding takes the encoding before it, as with
-  ld64). The entries depend only on where atoms went within their chunks,
-  so a pass right after layout counts them exactly before sections are
-  placed, and the copy step writes them; a serial step writes the index.
-  Without debug info there is no __unwind_info and the output is unchanged.
-  Verified on an M4 Max (macOS 26): std.debug's MachOFile symbolizes from
-  the dSYM; lldb resolves `breakpoint set --file demo.zig --line 37` and
-  `image lookup` to the compile unit and line entry (no Function, as
-  above); `dwarfdump --verify` is clean and the UUIDs match; objdump reads
-  the unwind info, with clang's encoding for frame-pointer functions; and
-  libunwind's `_Unwind_Backtrace` walks the same 4 frames through a
-  hand-built main -> a -> b -> c as through the same program built by
-  clang, and none without __unwind_info. Cost (bench-link -- macho, same
-  session, alternating with main): stripped emit unchanged (22.0–23.3 ms
-  on 1 thread); with debug info and the dSYM, +3.2 ms on 1 thread and
-  +0.6 ms on 16; linking to a file 6.8–7.1 ms against 5.7–5.9, so writing
-  the dSYM costs about 1.1 ms. Under callgrind on the orb, stripped emits
-  cost 0.05% more instructions outside SHA-256 (464.5M → 464.8M), from
-  code layout. A leaf function that keeps lr in its register and needs no
-  frame should get a frameless `Atom.Unwind` kind, encoded
-  UNWIND_ARM64_MODE_FRAMELESS (0x02000000 with no stack), as clang does,
-  so that unwinders step through a fault in a leaf. It comes with the
-  aarch64 CodeGen, which knows which functions those are; until then
-  such functions get `.none`.
-- Every Mach-O link, with or without debug info, has LC_FUNCTION_STARTS
-  in __LINKEDIT after the exports trie (as ld64 places it): ULEB128 deltas
-  between the file offsets of successive functions (atoms with code in
-  __text), from 0, then a 0 and padding to 8 bytes. ld64 writes it unless
-  told not to (`-no_function_starts`), and `strip` keeps it. lldb takes a
-  user binary without function starts or __eh_frame for stripped and turns
-  off unwinding by emulating instructions, so a fault in a prologue unwinds
-  through the caller's frame pointer and skips a frame. The deltas
-  between a chunk's functions depend only on where atoms went within the
-  chunk, so layout sizes them, a serial step places the chunks', and the
-  copy step writes them. The load commands are followed by 32 free bytes
-  before __text, as ld64's default -headerpad leaves, so tools such as
-  `install_name_tool -add_rpath` can add a command. Cost under callgrind on
-  the orb (three single-thread stripped key-path emits of bench-link --
-  macho): 464.8M → 477.5M instructions outside SHA-256 (+2.7%, about 50
-  per function), and 3593.8M → 3612.6M in SHA-256 for the 0.14 MiB more
-  that is signed.
-- Measured Mach-O link throughput (2026-11-02, Apple M4 Max, 12+4 cores,
-  `zig build bench-link -- macho`, best of 15): the same 100k atoms with
-  aarch64 relocations (970k: a constant reference is an adrp/add pair) and
-  64 imports; output 26.9 MiB. Emit takes 22.5 ms on one thread (7.3x the
-  1-thread floor of 3.1 ms; stripped ELF on the same machine: 11.0 ms) and
-  3.1 ms on 16 (ELF: 2.0 ms); linking to a file takes 5.8 ms on 16
-  (2026-11-03; 12.4 ms with the shared mapping; ELF, with DWARF:
-  13.3 ms). SHA-256 of the 27 MiB output alone takes 8.8 ms on one thread,
-  most of the gap to stripped ELF; the rest is the extra relocations.
-- Relocatable objects (`bs build-obj`, x86_64-linux and aarch64-linux;
-  `src/link/ElfObject.zig`, built 2026-11-03) come from the same Atoms.
-  The object is the executable image `Elf.emit` lays out (with no entry,
-  and imports resolved to 0), kept at the same file offsets, plus a new
-  tail: a RELA section per section with relocations, and the object's
-  symbol table. The executable link path is unchanged; an object costs the
-  image plus one serial pass over the atoms and debug info. ET_REL, no
-  program headers, section addresses 0; .eh_frame_hdr is dropped (the
-  final link writes its own), and an empty .note.GNU-stack is added.
-  .debug_str is SHF_MERGE|SHF_STRINGS as compilers write it (upstream's
-  linker mis-sizes the output's .debug_str otherwise).
-  - Symbols: a section symbol per section; a LOCAL symbol per atom, valued
-    at its section offset; a GLOBAL symbol per export (`Emit` collects
-    `Zcu.exports`; one per name; bs has no export linkage yet, so all are
-    strong), which replaces the atom's local symbol when the names match;
-    an undefined GLOBAL or WEAK symbol per import. In an object, an
-    `extern` that the compilation does not export is imported
-    (`Emit.useImport`) instead of resolved against compiler_rt or
-    rejected, as upstream leaves it to the final link; compiler_rt helpers
-    CodeGen calls are still compiled in, as local symbols. As upstream,
-    a root with `pub fn main` gets std.start's `_start` in an object too.
-  - Relocations against the target atom's symbol: R_X86_64_64, PC32,
-    TPOFF32 (local-exec, so the final link must be an executable), and
-    8/16/32/64 for `value*` relocations naming a symbol; targets with a
-    link-time value (error codes) stay resolved. Debug info: addresses in
-    .debug_info and .debug_line become R_X86_64_64 against .text, the units'
-    offsets into .debug_abbrev, .debug_str, .debug_line, and
-    .debug_rnglists R_X86_64_32 against those sections, found by walking
-    the sections as `Dwarf` wrote them (`Dwarf.relocatableFields`); each
-    FDE's pc_begin becomes R_X86_64_PC32 against .text.
-  - aarch64-linux (2026-11-05): the same object with EM_AARCH64 and
-    R_AARCH64_ABS64 (ABS32 and ABS16 for `value*`), CALL26 or JUMP26 by
-    the branch's link bit, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC or the
-    LDST{8,16,32,64,128}_ABS_LO12_NC matching the instruction's access
-    size, ADR_GOT_PAGE and LD64_GOT_LO12_NC (the image relaxed the `ldr`
-    to an `add`, so the object puts the atom's `ldr` back), and
-    TLSLE_ADD_TPREL_HI12/LO12_NC; debug info uses ABS64/ABS32 and FDEs
-    PREL32. `ElfMerge` merges aarch64 objects too (`.eh_frame` stays
-    PROGBITS there). Checked: upstream's aarch64-linux link (LLD) of
-    test/obj's object and of its static library runs and prints a
-    panic's trace through the object's debug info, under qemu.
-  - Without `-fPIC`/`-fPIE`, code is not position-independent (absolute
-    addresses in .rodata): link with upstream `zig build-exe` (static,
-    non-PIE), `ld`, or `cc -no-pie`; a PIE link works with text
-    relocations and warnings. With them, see "Position-independent code
-    and shared libraries" below.
-  - Checked (2026-11-03): an object exporting functions and data,
-    importing a function, and using a thread-local links with upstream
-    `zig build-exe` (self-hosted linker and `-fllvm -flld`), `cc -no-pie`,
-    and `ld` (with its own `_start`), alongside an upstream-built object,
-    and runs correctly; gdb breaks on its functions by qualified name,
-    shows inlined frames and source lines, and unwinds through its FDEs;
-    a panic in its code prints upstream-style stack traces through both
-    objects' frames. `zig build test` checks the upstream link and the
-    panic trace (test/obj).
-  - Cost (ReleaseFast bs, orb, cache off, a copy of the program whose
-    code an export reaches): hello, link stage 6.5–8.3 ms for the object
-    against 3.1–4.3 ms for the executable, in a 230 ms build; libvaxis
-    text_input, 8.7–10.1 ms against 4.6–6.0 ms, in a 560 ms build.
-  - build-obj and build-lib use the on-disk cache as build-exe does
-    ("Roots and output kinds" below). An object's exports and imports are
-    sorted by name, so that the object is a function of its atoms, as the
-    link order is.
-- `bs run` builds the executable into `<cache>/bs/o/<hash>/<name>`, the
-  hash of the working directory, std's directory, and the command line
-  before `--`, so a rerun relinks in place through the cache, then
-  replaces itself with the program (execve, as upstream does) with the
-  arguments after `--` and `ZIG_EXE` set: exit status and signals are the
-  program's own.
+  functions ends. The entries depend only on where atoms went within their
+  chunks, so a pass right after layout counts them exactly before sections are
+  placed. Without debug info there is no __unwind_info.
+- Every link has LC_FUNCTION_STARTS, as ld64 writes it. lldb takes a user binary
+  without function starts or __eh_frame for stripped and turns off unwinding by
+  emulating instructions, so a fault in a prologue would skip a frame. The load
+  commands are followed by 32 free bytes, as ld64's default -headerpad leaves,
+  so tools such as `install_name_tool -add_rpath` can add a command.
+
+#### Relocatable objects
+
+`bs build-obj` and the objects of `build-lib` come from the same Atoms.
+
+- **ELF** (`ElfObject.zig`): the object is the executable image `Elf.emit` lays
+  out (with no entry, and imports resolved to 0), kept at the same file offsets,
+  plus a new tail: a RELA section per section with relocations, and the object's
+  symbol table. So the executable link path does not change, and an object costs
+  the image plus one serial pass. .eh_frame_hdr is dropped (the final link
+  writes its own), and an empty .note.GNU-stack is added. .debug_str is
+  SHF_MERGE|SHF_STRINGS as compilers write it (upstream's linker mis-sizes the
+  output's .debug_str otherwise).
+- **Mach-O** (`MachOObject.zig`): one unnamed segment of the sections that have
+  atoms, with a `__compact_unwind` entry per function. It has no debug info, so
+  frames from such an object have symbols but no lines.
+- Symbols: a local symbol per atom; a global symbol per export (weak for weak
+  ones), which replaces the atom's local symbol when the names match; an
+  undefined global or weak symbol per import. Exports and imports are
+  sorted by name, so that the object is a function of its atoms.
+- In an object, an `extern` that the compilation does not export is imported
+  (`Emit.useImport`) instead of resolved against compiler_rt or rejected, as
+  upstream leaves it to the final link; compiler_rt helpers that CodeGen calls
+  are still compiled in, as local symbols. As upstream, a root with `pub fn
+  main` gets std.start's `_start` in an object too.
+- Targets with a link-time value (error codes) stay resolved. Debug info's
+  addresses and offsets become relocations, found by walking the sections as
+  `Dwarf` wrote them (`Dwarf.relocatableFields`).
+- Without `-fPIC` or `-fPIE`, code is not position-independent (absolute
+  addresses in .rodata), so the final link must be a non-PIE executable. See
+  "Position-independent code and shared libraries".
+- build-obj and build-lib use the on-disk cache as build-exe does ("Roots and
+  output kinds" below).
+
+`bs run` builds the executable into `<cache>/bs/o/<hash>/<name>`, the
+hash of the working directory, std's directory, and the command line
+before `--`, so a rerun relinks in place through the cache, then
+replaces itself with the program (execve, as upstream does) with the
+arguments after `--` and `ZIG_EXE` set: exit status and signals are the
+program's own.
 
 ### Position-independent code and shared libraries (milestone 8; designed and built 2026-11-03)
 
