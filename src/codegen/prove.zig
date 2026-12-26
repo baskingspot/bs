@@ -91,10 +91,7 @@ pub const Scratch = struct {
     canon: std.ArrayList(Term) = .empty,
     /// The first instruction per value computed (`Key`), among those
     /// that run on every path to the point walked (`Walker.number`).
-    numbers: std.AutoHashMapUnmanaged(Key, Term) = .empty,
-    /// What `numbers` added, in order, for `Walker.dropNumbers` and the
-    /// snapshots of blocks' exits (`Exit.nsnap`).
-    nlog: std.ArrayList(NumberSnap) = .empty,
+    numbers: Numbers = .{},
     /// What `numbers` added in a block held at its first `br`
     /// (`Exit.nsnap`).
     nsnaps: std.ArrayList(NumberSnap) = .empty,
@@ -154,8 +151,8 @@ pub const Scratch = struct {
         s.loop_stack.deinit(gpa);
         s.load_lens.deinit(gpa);
         s.canon.deinit(gpa);
-        s.numbers.deinit(gpa);
-        s.nlog.deinit(gpa);
+        s.numbers.log.deinit(gpa);
+        gpa.free(s.numbers.heads);
         s.nsnaps.deinit(gpa);
         s.cond_exit_facts.deinit(gpa);
         s.snaps.deinit(gpa);
@@ -335,8 +332,8 @@ const Exit = struct {
     snap_writes: Writes = .{},
     /// `Walker.writes` at the block's start.
     writes: Writes = .{},
-    /// `nlog`'s length at the block's start, and for its first `br`, when
-    /// `numbers` added at most 64 values since: those values
+    /// `numbers.log`'s length at the block's start, and for its first `br`,
+    /// when `numbers` added at most 64 values since: those values
     /// (`nsnaps[nsnap.start..][0..nsnap.len]`, with `nsnap.count` 1).
     nfrom: u32 = 0,
     nsnap: Span = .{},
@@ -406,7 +403,59 @@ const max_int_exits = 4;
 /// A walked integer block's last `IntExit` and how many it has.
 const IntBlock = struct { last: u32, n: u32 };
 
-const NumberSnap = struct { key: Key, value: Term };
+/// `next` is the entry before it with its hash in `Numbers`, or `none`.
+const NumberSnap = struct { key: Key, value: Term, next: u32 };
+
+/// A map that forgets its newest entries, which the walk does at the end
+/// of every branch: the entries in the order added, chained by hash. (In
+/// std's map each one removed leaves a tombstone, and in a large function
+/// a lookup came to pass thousands of them.)
+const Numbers = struct {
+    log: std.ArrayList(NumberSnap) = .empty,
+    /// Per hash, its newest entry or `none`. A power of two long, and at
+    /// least as long as `log`.
+    heads: []u32 = &.{},
+
+    fn head(m: *const Numbers, key: Key) *u32 {
+        return &m.heads[@as(usize, @truncate(std.hash_map.getAutoHashFn(Key, void)({}, key))) & (m.heads.len - 1)];
+    }
+
+    fn get(m: *const Numbers, key: Key) ?Term {
+        if (m.log.items.len == 0) return null;
+        var i = m.head(key).*;
+        while (i != none) : (i = m.log.items[i].next) {
+            const e = &m.log.items[i];
+            if (std.meta.eql(e.key, key)) return e.value;
+        }
+        return null;
+    }
+
+    /// Adds `key`, which must not be there.
+    fn add(m: *Numbers, gpa: Allocator, key: Key, value: Term) Allocator.Error!void {
+        if (m.log.items.len == m.heads.len) {
+            const heads = try gpa.alloc(u32, @max(64, 2 * m.heads.len));
+            gpa.free(m.heads);
+            m.heads = heads;
+            @memset(heads, none);
+            for (m.log.items, 0..) |*e, i| {
+                const h = m.head(e.key);
+                e.next = h.*;
+                h.* = @intCast(i);
+            }
+        }
+        const h = m.head(key);
+        try m.log.append(gpa, .{ .key = key, .value = value, .next = h.* });
+        h.* = @intCast(m.log.items.len - 1);
+    }
+
+    /// Forgets all but the first `len` entries.
+    fn drop(m: *Numbers, len: usize) void {
+        while (m.log.items.len > len) {
+            const e = m.log.pop().?;
+            m.head(e.key).* = e.next;
+        }
+    }
+};
 
 const VarState = struct {
     v: u32,
@@ -561,8 +610,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fu
     scratch.exact.unsetAll();
     try scratch.canon.resize(gpa, n);
     @memset(scratch.canon.items, .none);
-    scratch.numbers.clearRetainingCapacity();
-    scratch.nlog.clearRetainingCapacity();
+    scratch.numbers.drop(0);
     scratch.nsnaps.clearRetainingCapacity();
     scratch.cond_exit_facts.clearRetainingCapacity();
     scratch.snaps.clearRetainingCapacity();
@@ -947,7 +995,7 @@ const Walker = struct {
                     .is_bool = data.ty_pl.ty == .bool_type,
                     .is_int = data.ty_pl.ty != .bool_type and w.intInfo(inst.toRef()) != null,
                     .from = @intCast(from),
-                    .nfrom = @intCast(s.nlog.items.len),
+                    .nfrom = @intCast(s.numbers.log.items.len),
                     .vfrom = @intCast(s.vlog.items.len),
                     .stamp = w.stamp,
                     .clock = w.clock,
@@ -1032,7 +1080,7 @@ const Walker = struct {
                 const depth = s.facts.items.len;
                 const from = s.stored.items.len;
                 const outer = w.stamp;
-                const nlen = s.nlog.items.len;
+                const nlen = s.numbers.log.items.len;
                 const ls = try w.loopInfo(inst, insts);
                 // A write later in the loop reaches its start.
                 w.newMem();
@@ -1119,7 +1167,7 @@ const Walker = struct {
                 const writes = w.writes;
                 const clock = w.clock;
                 const log = s.vlog.items.len;
-                const nlen = s.nlog.items.len;
+                const nlen = s.numbers.log.items.len;
                 // Not in the failing side, which reads the wrapped value.
                 if (op) |o| s.exact.setValue(o, !then_cold);
                 try w.assume(cond, true);
@@ -1151,7 +1199,7 @@ const Walker = struct {
                 const writes = w.writes;
                 const clock = w.clock;
                 const log = s.vlog.items.len;
-                const nlen = s.nlog.items.len;
+                const nlen = s.numbers.log.items.len;
                 const op = data.pl_op.operand;
                 // A switch on an undefined value decides nothing.
                 const info = if (w.isUndef(op)) null else w.intInfo(op);
@@ -1323,22 +1371,19 @@ const Walker = struct {
     /// names on every path here, else `own`, which is then that first one.
     fn numberOf(w: *Walker, key: Key, own: Term) Allocator.Error!Term {
         const s = w.s;
-        const gop = try s.numbers.getOrPut(w.gpa, key);
-        if (gop.found_existing) return gop.value_ptr.*;
-        gop.value_ptr.* = own;
-        try s.nlog.append(w.gpa, .{ .key = key, .value = own });
+        if (s.numbers.get(key)) |t| return t;
+        try s.numbers.add(w.gpa, key, own);
         return own;
     }
 
-    /// Forgets the values `numbers` added since `nlog` had length `len`:
+    /// Forgets the values `numbers` added since its log had length `len`:
     /// where the walk goes next, their instructions may not have run.
     /// Knowledge about an instruction that holds only where it ran (an
     /// overflow operation's `exact`, its checked overflow bit) is then
     /// read only where it did: a later instruction is numbered as the
     /// first one only where the first one ran.
     fn dropNumbers(w: *Walker, len: usize) void {
-        const s = w.s;
-        while (s.nlog.items.len > len) _ = s.numbers.remove(s.nlog.pop().?.key);
+        w.s.numbers.drop(len);
     }
 
     /// `a op b` (wrapping, in type `ty`) as a simpler term: `(a +% b) -% a`
@@ -1456,9 +1501,9 @@ const Walker = struct {
                 e.snap_mem = w.mem;
                 e.snap_writes = w.writes;
             }
-            if (e.facts.count == 0 and s.nlog.items.len - e.nfrom <= 64) {
+            if (e.facts.count == 0 and s.numbers.log.items.len - e.nfrom <= 64) {
                 e.nsnap = .{ .count = 1, .start = @intCast(s.nsnaps.items.len) };
-                try s.nsnaps.appendSlice(w.gpa, s.nlog.items[e.nfrom..]);
+                try s.nsnaps.appendSlice(w.gpa, s.numbers.log.items[e.nfrom..]);
                 e.nsnap.len = @intCast(s.nsnaps.items.len - e.nsnap.start);
             }
             // A `bool` block: what held here, and what its value being
@@ -1884,9 +1929,9 @@ const Walker = struct {
         if (!v.isConst()) {
             x.facts = .{ .count = 1, .start = @intCast(s.exit_facts.items.len), .len = @intCast(inside.len) };
             try s.exit_facts.appendSlice(w.gpa, inside);
-            if (s.nlog.items.len - e.nfrom <= 64) {
-                x.nums = .{ .count = 1, .start = @intCast(s.nsnaps.items.len), .len = @intCast(s.nlog.items.len - e.nfrom) };
-                try s.nsnaps.appendSlice(w.gpa, s.nlog.items[e.nfrom..]);
+            if (s.numbers.log.items.len - e.nfrom <= 64) {
+                x.nums = .{ .count = 1, .start = @intCast(s.nsnaps.items.len), .len = @intCast(s.numbers.log.items.len - e.nfrom) };
+                try s.nsnaps.appendSlice(w.gpa, s.numbers.log.items[e.nfrom..]);
             }
         }
         e.last_int = @intCast(s.int_exits.items.len);
@@ -2181,7 +2226,7 @@ const Walker = struct {
             const t = w.varTerm(v);
             // A slice whose length alone was stored has that length, which
             // `instruction` gives a load's own term.
-            if (!t.eql(.{ .tag = .variable, .a = v, .b = t.b }) or !s.numbers.contains(w.lenKey(key.a))) return w.numberOf(key, t);
+            if (!t.eql(.{ .tag = .variable, .a = v, .b = t.b }) or s.numbers.get(w.lenKey(key.a)) == null) return w.numberOf(key, t);
         };
         return w.numberOf(key, own);
     }
@@ -2952,7 +2997,7 @@ const Walker = struct {
         defer s.saved_exits.shrinkRetainingCapacity(saved);
         try s.saved_exits.appendSlice(gpa, s.exits.items);
         const log = s.vlog.items.len;
-        const nlen = s.nlog.items.len;
+        const nlen = s.numbers.log.items.len;
         const writes = w.writes;
         // A candidate with no offset is a fact, which every rule reads.
         for (s.cands.items[first..]) |g| switch (g.kind) {
@@ -4275,4 +4320,36 @@ test "implies" {
     try testing.expect(implies(lt, .{ .op = .ne, .signed = false, .bits = 64, .a = y, .b = x }));
     try testing.expect(!implies(lt, .{ .op = .lt, .signed = false, .bits = 64, .a = y, .b = x }));
     try testing.expect(implies(negate(lt), .{ .op = .le, .signed = false, .bits = 64, .a = y, .b = x }));
+}
+
+test "Numbers forgets as a map that is rebuilt" {
+    const gpa = testing.allocator;
+    var numbers: Numbers = .{};
+    defer {
+        numbers.log.deinit(gpa);
+        gpa.free(numbers.heads);
+    }
+    // What is there, by `x`, and in the order it was added.
+    var model: [300]?u32 = @splat(null);
+    var order: [300]u32 = undefined;
+    var len: usize = 0;
+    var rng: std.Random.DefaultPrng = .init(0);
+    const rand = rng.random();
+    for (0..3000) |step| {
+        const x = rand.uintLessThan(u32, model.len);
+        const key: Key = .{ .tag = .load, .ty = .none, .x = x, .a = .none, .b = .none };
+        try testing.expectEqual(model[x], if (numbers.get(key)) |t| t.a else null);
+        if (model[x] == null) {
+            try numbers.add(gpa, key, .{ .tag = .inst, .a = @intCast(step) });
+            model[x] = @intCast(step);
+            order[len] = x;
+            len += 1;
+        }
+        if (step % 500 == 499) {
+            const keep = rand.uintAtMost(usize, len);
+            numbers.drop(keep);
+            for (order[keep..len]) |y| model[y] = null;
+            len = keep;
+        }
+    }
 }
