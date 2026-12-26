@@ -18,7 +18,17 @@ comptime {
     _ = a;
 }
 
-pub fn main() void {}
+fn ping(n: u8) !void {
+    if (n > 0) try pong(n - 1);
+}
+
+fn pong(n: u8) !void {
+    if (n > 0) try ping(n - 1);
+}
+
+pub fn main() !void {
+    try ping(3);
+}
 
 // error
 // dep_loop.zig:1:26: error[dependency-loop]: type 'dep_loop.Self' depends on itself for field declared here
@@ -36,4 +46,9 @@ pub fn main() void {}
 //   note dep_loop.zig:7:18: type of declaration 'dep_loop.b' uses value of declaration 'dep_loop.a' here
 //   note: eliminate any one of these dependencies to break the loop
 //   ref: comptime dep_loop.zig:18:9
-// 3 errors
+// error[dependency-loop]: dependency loop with length 2
+//   note dep_loop.zig:22:16: function 'dep_loop.ping' uses inferred error set of function 'dep_loop.pong' here
+//   note dep_loop.zig:26:16: function 'dep_loop.pong' uses inferred error set of function 'dep_loop.ping' here
+//   note: eliminate any one of these dependencies to break the loop
+//   ref: main dep_loop.zig:30:13 (+3 std frames)
+// 4 errors

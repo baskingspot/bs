@@ -49,6 +49,7 @@ Changes a user of bs notices, newest first, in the
 - Killing `bs build` stops the build: its build runner, which went on compiling and running steps, gets the signal too.
 - A `--zig-lib-dir`, `--zig-lib=` or `ZIG_LIB_DIR` that names no zig lib directory is an error that says so and where the path came from. It was `std/std.zig:1:1: unable to load "std.zig"`.
 - A C or C++ source that does not exist is one error, `unable to load 'x.c': FileNotFound`, without the `no input files` that followed.
+- Functions with inferred error sets that call each other in a cycle get the `dependency loop` error with each call, as in zig, instead of `unable to resolve inferred error set` at one of them. A comparison with an enum literal and a tuple index that are wrong are reported at that operand.
 
 ## [0.2.2] - 2026-12-25
 

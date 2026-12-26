@@ -2711,13 +2711,14 @@ pub const DepReason = enum {
 };
 
 /// A unit of a dependency loop, with upstream's `nav_ty` and `nav_val`
-/// apart: a declaration's type phase is its `nav_ty`. `other` units
-/// (functions, `comptime` blocks) are never part of one.
+/// apart: a declaration's type phase is its `nav_ty`, and a function for its
+/// inferred error set. `other` units (`comptime` blocks) are never part of one.
 pub const DepUnit = union(enum) {
     nav_val: InternPool.NavIndex,
     nav_ty: InternPool.NavIndex,
     type_layout: Index,
     struct_defaults: Index,
+    func_ies: Index,
     other,
 
     /// The same unit, or with `loose`, the same declaration's type or
@@ -2746,6 +2747,7 @@ fn depOwner(sema: *const Sema) DepUnit {
         .nav_val => |n| if (sema.nav_ty_phase) .{ .nav_ty = n } else .{ .nav_val = n },
         .type_layout => |t| .{ .type_layout = t },
         .struct_defaults => |t| .{ .struct_defaults = t },
+        .func => |f| .{ .func_ies = f },
         else => .other,
     };
 }
@@ -2808,6 +2810,7 @@ fn failDepLoop(sema: *Sema, block: *Block, src: Src) CompileError {
         .nav_val, .nav_ty => |n| .{ .nav_val = n },
         .type_layout => |t| .{ .type_layout = t },
         .struct_defaults => |t| .{ .struct_defaults = t },
+        .func_ies => |f| .{ .func = f },
         .other => unreachable,
     };
     if (frames.len == 1) {
@@ -2848,6 +2851,11 @@ fn writeDepEdge(sema: *Sema, w: *Io.Writer, f: DepFrame, alone: bool) Io.Writer.
         },
         .type_layout => |t| try w.print(" depends on type '{f}' {s}", .{ FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }, f.reason.msg() }),
         .struct_defaults => |t| try w.print(" uses default field values of '{f}' here", .{FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }}),
+        .func_ies => |func| {
+            try w.writeAll(" uses inferred error set of function '");
+            try IrPrint.writeNavName(sema.ip, sema.ip.keyPayload(.func, func).owner_nav, w, .read);
+            try w.writeAll("' here");
+        },
         .other => unreachable,
     }
 }
@@ -2861,6 +2869,11 @@ fn writeDepUnit(sema: *Sema, w: *Io.Writer, u: DepUnit) Io.Writer.Error!void {
         },
         .type_layout => |t| try w.print("type '{f}'", .{FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }}),
         .struct_defaults => |t| try w.print("default field value of '{f}'", .{FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }}),
+        .func_ies => |func| {
+            try w.writeAll("function '");
+            try IrPrint.writeNavName(sema.ip, sema.ip.keyPayload(.func, func).owner_nav, w, .read);
+            try w.writeAll("'");
+        },
         .other => unreachable,
     }
 }
@@ -8911,10 +8924,9 @@ fn errorSetNames(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!?
             if (func == sema.func) return null;
             try sema.declareDep(.{ .func_ies = func }, if (sema.bc) |bc| bc.call_ies.contains(func) else false);
             try sema.bcRequire(sema.zcu.funcs.get(func) == .done);
-            return sema.zcu.ensureFuncIes(func) catch |err| switch (err) {
-                error.DependencyLoop => return sema.fail(block, src, "unable to resolve inferred error set", .{}),
-                else => |e| return e,
-            };
+            try sema.pushDep(src, .{ .func_ies = func });
+            defer sema.popDep();
+            return sema.zcu.ensureFuncIes(func) catch |err| return sema.depLoop(block, src, err);
         },
         else => null,
     };
@@ -17060,7 +17072,10 @@ fn elemPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, uncasted_index: Ref, 
             const i = ip.intValue(u64, iv).?;
             const len = t.types.len;
             if (len == 0) return sema.fail(block, src, "indexing into empty tuple is not allowed", .{});
-            if (i >= len) return sema.fail(block, src.operandSrc(1), "index '{d}' out of bounds of tuple '{f}'", .{ i, sema.fmtType(child) });
+            if (i >= len) return if (sema.resolveValue(ptr) != null)
+                sema.fail(block, src.operandSrc(1), "index {d} outside tuple of length {d}", .{ i, len })
+            else
+                sema.fail(block, src.operandSrc(1), "index '{d}' out of bounds of tuple '{f}'", .{ i, sema.fmtType(child) });
             var buf: [20]u8 = undefined;
             return sema.fieldPtr(block, src, ptr, std.mem.print(&buf, "{d}", .{i}) catch unreachable);
         },
@@ -17838,7 +17853,7 @@ fn analyzeIsNonNull(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileE
     }
     // `?noreturn` and `?error{}` hold only null, as upstream.
     const child = Type.childType(sema.ip, ty);
-    if (try sema.noPossibleValue(block, src, child) or (Type.class(sema.ip, child) == .error_set and try sema.errSetIsEmpty(block, child))) return .fromInterned(.bool_false);
+    if (try sema.noPossibleValue(block, src, child) or (Type.class(sema.ip, child) == .error_set and try sema.errSetIsEmpty(block, src, child))) return .fromInterned(.bool_false);
     if (sema.resolveValue(operand)) |v| {
         if (sema.isUndef(v)) return .fromInterned(.undef_bool);
         if (try sema.runtimeWeakExtern(block, v)) |rt| return sema.addUnOp(block, .is_non_null, rt);
@@ -17885,7 +17900,7 @@ noinline fn failExpectedOptional(sema: *Sema, block: *Block, src: Src, ty: Index
 /// Whether an optional of `child` is always null, as upstream's
 /// `resolveIsNullFromType`: `child` has no values (`noreturn`, `error{}`).
 fn payloadHasNoValue(sema: *Sema, block: *Block, src: Src, child: Index) CompileError!bool {
-    if (Type.class(sema.ip, child) == .error_set) return sema.errSetIsEmpty(block, child);
+    if (Type.class(sema.ip, child) == .error_set) return sema.errSetIsEmpty(block, src, child);
     return sema.noPossibleValue(block, src, child);
 }
 
@@ -17978,7 +17993,7 @@ fn analyzeIsNonErr(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileEr
     // A payload with no possible value (`!noreturn`) is never there.
     const payload = sema.ip.keyPayload(.error_union_type, ty).payload_type;
     if (try sema.noPossibleValue(block, src, payload)) return .fromInterned(.bool_false);
-    if (try sema.errSetIsEmpty(block, sema.ip.keyPayload(.error_union_type, ty).error_set_type)) return .fromInterned(.bool_true);
+    if (try sema.errSetIsEmpty(block, src, sema.ip.keyPayload(.error_union_type, ty).error_set_type)) return .fromInterned(.bool_true);
     if (sema.resolveValue(operand)) |v| {
         if (sema.isUndef(v)) return .fromInterned(.undef_bool);
         return .fromInterned(boolValue(sema.ip.keyPayload(.error_union, v).val == .payload));
@@ -17989,7 +18004,7 @@ fn analyzeIsNonErr(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileEr
 
 /// Whether error set `ty` is known to hold no errors, as upstream's
 /// resolveErrSetIsEmpty: an inferred set still being inferred is not.
-fn errSetIsEmpty(sema: *Sema, block: *Block, ty: Index) CompileError!bool {
+fn errSetIsEmpty(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!bool {
     const names = switch (sema.ip.indexToKey(ty)) {
         .error_set_type => |names| names,
         .inferred_error_set_type => |func| blk: {
@@ -17998,6 +18013,8 @@ fn errSetIsEmpty(sema: *Sema, block: *Block, ty: Index) CompileError!bool {
                 sema.ip.keyPayload(.error_union_type, inl.ret_ty).error_set_type == ty) return false;
             try sema.declareDep(.{ .func_ies = func }, if (sema.bc) |bc| bc.call_ies.contains(func) else false);
             try sema.bcRequire(sema.zcu.funcs.get(func) == .done);
+            try sema.pushDep(src, .{ .func_ies = func });
+            defer sema.popDep();
             break :blk (sema.zcu.ensureFuncIes(func) catch |err| switch (err) {
                 error.DependencyLoop => return false,
                 else => |e| return e,
