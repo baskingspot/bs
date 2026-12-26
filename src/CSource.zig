@@ -376,6 +376,12 @@ pub const Batch = struct {
             .stderr_limit = .unlimited,
         });
         if (!res.term.success()) {
+            // Clang says two things of a missing source, the second one
+            // that it has no input files.
+            Io.Dir.cwd().access(io, j.abs_source, .{}) catch |err| {
+                j.state = .{ .err = try arena.print("unable to load '{s}': {t}", .{ j.source, err }) };
+                return;
+            };
             j.state = .{ .failed = if (res.stderr.len != 0) try arena.dupe(u8, res.stderr) else try arena.print("clang failed ({f})", .{res.term}) };
             return;
         }
@@ -1690,8 +1696,11 @@ test "a compile that fails reports what the last good one read" {
     for ([_][]const u8{ "a.c", "a.h", "new.o" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "new.d", .data = try arena.print("a.o: {s} {s}\n", .{ source, header }) });
 
-    // `false` compiles nothing: without a record, then with one.
-    for ([_][]const u8{ source, try arena.print("{s}\x00{s}", .{ source, header }) }) |want| {
+    // `false` compiles nothing: without a record, then with one, then
+    // without the source.
+    const both = try arena.print("{s}\x00{s}", .{ source, header });
+    for ([_][]const u8{ source, both, both }, 0..) |want, i| {
+        if (i == 2) try tmp.dir.deleteFile(io, "a.c");
         const jobs = try testing.allocator.alloc(Batch.Job, 1);
         jobs[0] = .{ .arena = .init(testing.allocator), .source = "a.c", .abs_source = source, .argv = &.{"zig"}, .dep_at = 1, .record_path = record, .out_path = out };
         const b = try testing.allocator.create(Batch);
@@ -1700,6 +1709,7 @@ test "a compile that fails reports what the last good one read" {
         const result = try b.wait();
         try testing.expectEqual(1, result.errors.len);
         try testing.expectEqualStrings(want, result.inputs);
+        if (i == 2) return testing.expectEqualStrings("unable to load 'a.c': FileNotFound", result.errors[0].msg);
 
         var known: CInclude.Known = .init(arena);
         _ = try ToolRecord.commit(testing.allocator, arena, io, &known, .{ .record_path = record, .out_path = out, .tmp_out = new_out, .dep_path = new_dep, .argv = &.{}, .source = source, .old_output = null, .start_ns = 0 });
