@@ -1500,17 +1500,21 @@ test "an edit with an error beside an export whose name an unchanged file export
                 "export fn called() void {}\n",
                 "comptime {\n    @export(&one, .{ .name = \"declared\" });\n}\n",
                 "comptime {\n    @export(&one, .{ .name = \"called\" });\n}\n",
-            }) |added| {
+            }) |added| for ([_][]const u8{
+                "pub fn one() callconv(.c) void {\n    _ = @as(u8, 256);\n}\n",
+                // An error that needs no analysis.
+                "pub fn one() callconv(.c) void {}\nfn unused() void {\n    undeclared;\n}\n",
+            }) |mistake| {
                 try p.write("edited.zig", "pub fn one() callconv(.c) void {}\n");
                 try testing.expectEqual(null, try p.build("m.zig", .{}));
-                try p.write("edited.zig", try p.arena.print("pub fn one() callconv(.c) void {{\n    _ = @as(u8, 256);\n}}\n{s}", .{added}));
+                try p.write("edited.zig", try std.mem.concat(p.arena, u8, &.{ mistake, added }));
                 const errors = try p.build("m.zig", .{}) orelse return error.Compiled;
                 try expectContains(errors, "exported symbol collision");
                 p.quiet = true;
                 try testing.expectError(error.CompileErrors, p.full("m.zig", .{}));
                 p.quiet = false;
                 try testing.expectEqualStrings(p.errors, errors);
-            }
+            };
         }
     }.check);
 }

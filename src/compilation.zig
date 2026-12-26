@@ -1363,7 +1363,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     for (lint_state.covered_files.items) |i| zcu.lint_covered.set(i);
     try zcu.analyzeAll(&emit);
     try zcu.checkExportCollisions();
-    if (inc_opt) |i| try i.checkErrors(&emit, zcu.failed());
+    if (inc_opt) |i| try i.checkErrors(&emit, zcu.failed() or astgen_errors.len != 0);
     if (bench_runs != 0) try emit.benchCodegen(bench_runs);
     stages.markSplit("sema", "codegen", emit.codegen_ns);
     sema_node.end();
