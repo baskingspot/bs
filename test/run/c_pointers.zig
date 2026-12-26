@@ -55,6 +55,11 @@ fn main() callconv(.c) noreturn {
     rt.printInt(@intFromBool(@TypeOf(zs) == []allowzero i32));
 
     comptime {
+        // No address of memory equals one from an integer (pipewire's
+        // check of its table against RTLD_NEXT).
+        const next: ?*const anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+        const mem: *const anyopaque = @ptrCast(&S{ .a = 1, .b = 2 });
+        if (mem == next or next == mem or !(mem != next)) unreachable;
         var x: packed struct { a: u1, b: u1 } = undefined;
         if (&x.b - &x.a != 0) unreachable;
         var s: S = undefined;

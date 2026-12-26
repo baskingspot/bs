@@ -13205,19 +13205,17 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
             if (ka == .ptr and kb == .ptr) {
                 const a_int = ka.ptr.base == .int;
                 const b_int = kb.ptr.base == .int;
-                // Addresses from integers compare by value; an address of
-                // memory is never 0.
-                const known: ?bool = if (a == b)
+                // Addresses from integers compare by value. As upstream, no
+                // address of memory equals one.
+                const known = if (a == b)
                     true
                 else if (a_int and b_int)
                     ka.ptr.byte_offset == kb.ptr.byte_offset
-                else if ((a_int and ka.ptr.byte_offset == 0) or (b_int and kb.ptr.byte_offset == 0))
-                    false
                 else if (!a_int and !b_int)
                     try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr)
                 else
-                    null;
-                if (known) |eq| return .fromInterned(boolValue(eq == (op == .eq)));
+                    false;
+                return .fromInterned(boolValue(known == (op == .eq)));
             }
         };
         try sema.requireRuntime(block, src);
