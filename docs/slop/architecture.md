@@ -3007,14 +3007,17 @@ RELA records replace those fields. Whether an atom needs dynamic
 relocations follows from its relocations, so neither `Atom.Section` nor
 the atom has a field for it.
 
-**Data with absolute addresses.** In a pic or pie image, a .rodata atom
-with an `x86_64_abs64` goes to
-`.data.rel.ro` instead; extern slots are such atoms. A loader must write
-those words, and `lld` refuses dynamic relocations in a read-only
-segment (`ld` writes DT_TEXTREL, which hardened loaders refuse). Elf's
-layout decides it per atom, only for pic and pie images. In a shared
-object `.data.rel.ro` is under PT_GNU_RELRO, so it is read-only once
-relocated.
+**Data with absolute addresses.** A .rodata atom with an absolute
+64-bit address goes to `.data.rel.ro` instead; extern slots are such
+atoms. In a pic or pie image a loader must write those words, and `lld`
+refuses dynamic relocations in a read-only segment (`ld` writes
+DT_TEXTREL, which hardened loaders refuse). Elf's layout decides it per
+atom. It stays writable, without a PT_GNU_RELRO, as upstream's own linker
+leaves it, because std writes to one such constant:
+`http.Server.Request.readerExpectNone` returns `Io.Reader.ending`, a
+`@constCast` of `ending_instance`, for a request without a body, and
+`discardRemaining` stores to its `seek`. Upstream's LLVM Debug build
+faults there, and so did bs.
 
 **Objects** (`ElfObject`): `x86_64_pc32` to an import becomes
 R_X86_64_PLT32 (the call to `__tls_get_addr`; other imports are reached
@@ -3045,8 +3048,7 @@ names, before layout, and Elf fills in the exports' values after it.
 - Layout. R: ELF header, program headers, .dynsym, .dynstr, .hash,
   .gnu.hash, .rela.dyn, .rodata, .eh_frame, .eh_frame_hdr. RX: .plt,
   .text. RW: .tdata, .tbss (no room), .data.rel.ro, .dynamic,
-  .got, the end of PT_GNU_RELRO (page-aligned, so the loader protects all
-  of it), .data, .bss. The
+  .got, .data, .bss. The
   dynamic sections' headers come after the other allocated sections',
   so `shndxOf` is unchanged.
 - `.dynsym`: the imports, undefined, GLOBAL or WEAK, in input order; then
@@ -3425,7 +3427,7 @@ search strategies (`-search_*`, `-static`, `-dynamic`).
 **Init and fini arrays.** `.preinit_array*`, `.init_array*` and
 `.fini_array*` sections (by type) are ordered by priority (`.init_array.<n>`
 by `n`, then the plain ones, stable, as ld's SORT_BY_INIT_PRIORITY) and laid
-out after .data.rel.ro inside RELRO. The linker defines their bounds
+out after .data.rel.ro. The linker defines their bounds
 (`Elf.bound_sections`); Emit resolves `__init_array_start` and the
 others to them only with inputs, so std.start's weak references stay
 null and other outputs stay byte-identical. Dynamic executables get
@@ -6349,8 +6351,8 @@ thread-locals and absolute addresses, which changes nothing a program means.
 A native system's resolved values go into the compilation's key
 (`--bs-native=`), since the arguments do not spell them.
 
-**The link** is an ET_EXEC at bs's usual base, with PT_INTERP, PT_DYNAMIC and
-PT_GNU_RELRO; immediate binding; and the tables `ElfDynamic` writes for shared
+**The link** is an ET_EXEC at bs's usual base, with PT_INTERP and
+PT_DYNAMIC; immediate binding; and the tables `ElfDynamic` writes for shared
 objects ("Position-independent code and shared libraries"). Upstream's 16 MiB
 base changes nothing a program means. Zig code reaches every extern through
 an 8-byte slot (`Emit.lowerExternSlots`), so an import of Zig code needs one

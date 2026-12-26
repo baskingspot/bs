@@ -130,7 +130,7 @@ own_mem: OwnMem,
 /// How code reaches thread-locals: `.pic` is position-independent code
 /// that may end up in a shared object (`-fPIC`), which uses the
 /// local-dynamic model; `.pie` and `.none` use local-exec. `.pic` and
-/// `.pie` images put .rodata with absolute addresses in .data.rel.ro.
+/// `.pie` images need .rodata with absolute addresses in .data.rel.ro.
 pic: enum { none, pic, pie },
 /// Whether the output is a shared object (`bs build-lib -dynamic`), with
 /// `obj` set too: it needs no entry, its exports are its dynamic symbols,

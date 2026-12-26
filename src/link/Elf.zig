@@ -14,9 +14,8 @@
 //!       executable's std.posix.dl_iterate_phdr finds the load bias from it.
 //!   RX  .text
 //!   RW  .tdata and .tbss (thread-local, present if used), .data.rel.ro
-//!       (in a position-independent image, `Options.pic`, the .rodata
-//!       atoms that hold absolute addresses), .data, then .bss (memory
-//!       only)
+//!       (the .rodata atoms that hold absolute addresses), .data, then
+//!       .bss (memory only)
 //!       .debug_abbrev, .debug_info, .debug_line, .debug_str (not loaded;
 //!       present if `Options.debug` is not empty)
 //!       .symtab, .strtab, .shstrtab, section headers (not loaded)
@@ -115,9 +114,8 @@ pub const Options = struct {
     /// The machine: x86_64, or aarch64 for static executables (relocation
     /// kinds, TLS variant 1, 64 KiB segment alignment, CFI registers).
     arch: Atom.Unwind.Arch = .x86_64,
-    /// The image is position-independent code: .rodata atoms holding
-    /// absolute addresses go to .data.rel.ro, which a loader may write, and
-    /// local-dynamic TLS relocations are allowed. Executables are not.
+    /// The image is position-independent code: local-dynamic TLS
+    /// relocations are allowed. Executables are not.
     pic: bool = false,
     /// A shared object (ET_DYN, `bs build-lib -dynamic`): its exports,
     /// imports, and soname, from which `ElfDynamic` builds the dynamic
@@ -675,8 +673,10 @@ fn shndxOf(front: u16, has_tls: bool, has_relro: bool, has_arrays: bool) [n_sect
     return .{ f + 2, f + 1, d + a, d + a + 1, f + 3, f + 4, d + a + 3, d + a + 2, d, d + 1, d + 2, 0, f + 3 + 2 * t };
 }
 /// Output sections: one per `Atom.Section`, with the same index, then
-/// .data.rel.ro, where a position-independent image puts the .rodata atoms
-/// that hold absolute addresses (`Options.pic`).
+/// .data.rel.ro, for the .rodata atoms that hold absolute addresses. A
+/// loader must write them in a position-independent image. They stay
+/// writable, as upstream's own linker leaves them: std's readers write to the
+/// constant `Io.Reader.ending_instance`.
 const n_sections = std.enums.values(Atom.Section).len + 1;
 const data_rel_ro = n_sections - 1;
 /// `offset` rounded up so that `base` plus it has `alignment`.
@@ -1101,9 +1101,9 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const input_eh = input_sizes[@backingInt(InputKind.eh_frame)];
     const has_cfi = n_debug > 0 or input_eh > 0;
     // Which program headers are written, of all the linker writes, in
-    // order: PHDR; the R, RX, and RW LOADs; DYNAMIC; TLS; GNU_RELRO;
+    // order: PHDR; the R, RX, and RW LOADs; DYNAMIC; TLS;
     // GNU_EH_FRAME; GNU_STACK; INTERP comes second.
-    const ph_present = [_]bool{ true, exe_dyn, true, has_rx, has_rw, has_dyn, has_tls, has_dyn, has_cfi, true };
+    const ph_present = [_]bool{ true, exe_dyn, true, has_rx, has_rw, has_dyn, has_tls, has_cfi, true };
     var phnum: u16 = 0;
     for (ph_present) |p| phnum += @intFromBool(p);
     const headers_end: u64 = @sizeOf(elf.Elf64.Ehdr) + phnum * @sizeOf(elf.Elf64.Phdr);
@@ -1170,22 +1170,19 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     // .tbss takes no room in the image: what follows overlaps it, as with
     // lld, since each thread's block copies only .tdata (PT_TLS filesz).
     starts[data_rel_ro] = forward(aligns[data_rel_ro], base, tdata_end);
-    // The init and fini arrays are read-only once loaded, like .data.rel.ro.
     starts[preinit] = forward(aligns[preinit], base, starts[data_rel_ro] + sizes[data_rel_ro]);
     starts[init] = forward(aligns[init], base, starts[preinit] + sizes[preinit]);
     starts[fini] = forward(aligns[fini], base, starts[init] + sizes[init]);
-    const relro_end = starts[fini] + sizes[fini];
-    // A shared object's .dynamic and .got end PT_GNU_RELRO, which ends
-    // on a page boundary so that the loader protects all of it.
+    const arrays_end = starts[fini] + sizes[fini];
     var dynamic_off: u64 = 0;
     var got_off: u64 = 0;
     var got_size: u64 = 0;
-    var data_floor = relro_end;
+    var data_floor = arrays_end;
     if (dyn) |*t| {
-        dynamic_off = std.mem.alignForward(u64, relro_end, 8);
+        dynamic_off = std.mem.alignForward(u64, arrays_end, 8);
         got_off = dynamic_off + ElfDynamic.dynamicCount(t, dyn_opts.?.*, n_arrays) * @sizeOf(elf.Elf64_Dyn);
         got_size = if (exe_dyn) 0 else 16 * @as(u64, @intFromBool(tls_pair)) + 8 * n_imports;
-        data_floor = std.mem.alignForward(u64, got_off + got_size, page_size);
+        data_floor = got_off + got_size;
     }
     starts[data] = forward(aligns[data], base, data_floor);
     const file_end = starts[data] + sizes[data];
@@ -1395,7 +1392,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     try l.fill(text_end, tls_start - text_end);
     try l.fill(tdata_end, starts[data_rel_ro] - tdata_end);
     for ([_]usize{ data_rel_ro, preinit, init }, [_]usize{ preinit, init, fini }) |a, b| try l.fill(starts[a] + sizes[a], starts[b] - (starts[a] + sizes[a]));
-    try l.fill(relro_end, starts[data] - relro_end);
+    try l.fill(arrays_end, starts[data] - arrays_end);
     try l.fill(debug_end, symtab_off - debug_end);
     try l.fill(symtab_off, @sizeOf(elf.Elf64.Sym));
     try l.fill(strtab_off, 1);
@@ -1611,7 +1608,6 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         // (Absent ones may wrap.)
         .{ .DYNAMIC, .{ .R = true, .W = true }, dynamic_off, base + dynamic_off, got_off -% dynamic_off, got_off -% dynamic_off, 8 },
         .{ .TLS, .{ .R = true }, tls_start, base + tls_start, sizes[tdata], tls_end - tls_start, tls_align.toByteUnits() },
-        .{ .GNU_RELRO, .{ .R = true }, rw_start, base + rw_start, got_off + got_size -% rw_start, got_off + got_size -% rw_start, 1 },
         .{ .GNU_EH_FRAME, .{ .R = true }, hdr_off, base + hdr_off, hdr_size, hdr_size, 4 },
         .{ .GNU_STACK, .{ .R = true, .W = true }, 0, 0, 0, std.mem.alignForward(u64, options.stack_size, page_size), 1 },
     };
@@ -2204,7 +2200,7 @@ fn LinkOf(comptime Input: type) type {
                     l.fail(chunk, i, error.InvalidRelocation, .{ .atom = a.name });
                     continue;
                 }
-                const s = if (a.section == .rodata and ((pic and hasAbs(a)) or (dynamic and l.hasImportAbs(a)))) data_rel_ro else @backingInt(a.section);
+                const s = if (a.section == .rodata and (hasAbs(a) or (dynamic and l.hasImportAbs(a)))) data_rel_ro else @backingInt(a.section);
                 const off = a.alignment.forward(c.sizes[s]);
                 p.* = .{
                     .offset = std.math.cast(u38, off) orelse {
@@ -3003,8 +2999,7 @@ fn listedAtom(a: *const Atom) bool {
     return a.name.len > 0 and a.name[0] != '.';
 }
 
-/// Whether `a` holds an absolute address, which a position-independent
-/// image's loader must write.
+/// Whether `a` holds an absolute address (`data_rel_ro`).
 fn hasAbs(a: *const Atom) bool {
     for (a.relocs) |r| switch (r.info.kind) {
         .x86_64_abs64, .x86_64_abs64_sym, .x86_64_tpoff64, .x86_64_tpoff64_sym, .aarch64_abs64, .aarch64_abs64_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym, .aarch64_tprel64, .aarch64_tprel64_sym => return true,
@@ -3554,18 +3549,18 @@ test "zeroed variables aligned past 4 MiB" {
     const image = try emit(gpa, testing.io, &atoms, .{ .entry = start });
     defer gpa.free(image);
     try testing.expect(image.len < 1 << 20);
-    // The table is the only read-only data.
+    // The table is the only constant that holds addresses.
     const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
     const shdrs = std.mem.bytesAsSlice(elf.Elf64_Shdr, image[@intCast(eh.e_shoff)..][0 .. @as(usize, eh.e_shnum) * @sizeOf(elf.Elf64_Shdr)]);
     const names = image[@intCast(shdrs[eh.e_shstrndx].sh_offset)..];
-    for (shdrs) |sh| if (std.mem.eql(u8, std.mem.sliceTo(names[sh.sh_name..], 0), ".rodata")) {
+    for (shdrs) |sh| if (std.mem.eql(u8, std.mem.sliceTo(names[sh.sh_name..], 0), ".data.rel.ro")) {
         const a = std.mem.readInt(u64, image[@intCast(sh.sh_offset)..][0..8], .little);
         const b = std.mem.readInt(u64, image[@intCast(sh.sh_offset + 8)..][0..8], .little);
         try testing.expectEqual(0, a % (1 << 24));
         try testing.expectEqual(1 << 24, b - a);
         return;
     };
-    return error.NoRodata;
+    return error.NoTable;
 }
 
 test "an alias links as a reference to its target, with numbered symbols too" {

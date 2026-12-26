@@ -24,6 +24,7 @@ Changes a user of bs notices, newest first, in the
 - Inline assembly in a native build may use every instruction bs's assembler knows that the host's CPU has, such as `sha256rnds2` after a check of CPUID. bs refused those past x86-64-v2, and `builtin.cpu` still leaves them out.
 - A library with objects for another CPU is reported as that, as in `libfoo.a(foo.o): not a valid x86_64 ELF relocatable object`. bs reported only that each symbol the program uses from it is undefined.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
+- On Linux, `discardRemaining` on the reader of an HTTP request without a body no longer crashes. std stores to a constant there, `std.Io.Reader.ending_instance`; constants that hold addresses are now writable, as in zig's own Debug builds.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 
