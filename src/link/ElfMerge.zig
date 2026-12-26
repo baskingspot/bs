@@ -127,11 +127,16 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             const name = o.sectionName(si);
             const is_eh = std.mem.eql(u8, name, ".eh_frame");
             var bytes = o.sectionBytes(si);
+            // Sections of one name follow each other, uncompressed.
+            const compressed = sh.sh_flags & elf.SHF_COMPRESSED != 0;
+            if (compressed) bytes = try ElfInput.decompress(arena, bytes) orelse
+                return unsupported("{s}: section '{s}' is not compressed as its header says", arena, diag, .{ o.path, name });
             if (is_eh) {
                 const m = try ehFrame(arena, o, @intCast(si), diag);
                 bytes = m.bytes;
                 em.*[si] = m;
             }
+            const flags = sh.sh_flags & ~@as(u64, elf.SHF_GROUP | elf.SHF_COMPRESSED);
             const group = group_of[oi][si];
             const key = if (group == no_group) name else try arena.print("{s}\x00{d}", .{ name, group });
             const gop = try out_index.getOrPut(arena, key);
@@ -140,7 +145,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 try outs.append(arena, .{
                     .name = name,
                     .type = if (is_eh and arch == .x86_64) elf.SHT_X86_64_UNWIND else sh.sh_type,
-                    .flags = sh.sh_flags & ~@as(u64, elf.SHF_GROUP),
+                    .flags = flags,
                     .entsize = sh.sh_entsize,
                     .group = group,
                 });
@@ -151,14 +156,14 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 if (out.type == elf.SHT_NOBITS and sh.sh_type == elf.SHT_PROGBITS) out.type = elf.SHT_PROGBITS else if (!(out.type == elf.SHT_PROGBITS and sh.sh_type == elf.SHT_NOBITS))
                     return unsupported("{s}: section '{s}' has type {d}, another input's {d}", arena, diag, .{ o.path, name, sh.sh_type, out.type });
             }
-            const flags = sh.sh_flags & ~@as(u64, elf.SHF_GROUP);
             // Merged entries of another size are only concatenated.
             if (out.flags & elf.SHF_MERGE != 0 and (flags & elf.SHF_MERGE == 0 or out.entsize != sh.sh_entsize or (out.flags ^ flags) & elf.SHF_STRINGS != 0)) {
                 out.flags &= ~@as(u64, elf.SHF_MERGE | elf.SHF_STRINGS);
                 out.entsize = 0;
             }
             out.flags |= flags & ~@as(u64, elf.SHF_MERGE | elf.SHF_STRINGS);
-            const alignment = @max(sh.sh_addralign, 1);
+            // The header's own alignment, not the contents'.
+            const alignment = if (compressed) 1 else @max(sh.sh_addralign, 1);
             out.alignment = @max(out.alignment, alignment);
             // .eh_frame records follow each other without padding, which
             // linkers would read as a terminator; they are 4-byte aligned.
@@ -695,6 +700,32 @@ test "which definition of a name an object keeps" {
             try testing.expectEqual(@as(u8, if (strong == 1) elf.STB_GLOBAL else elf.STB_WEAK), sym.st_bind());
         } else try testing.expectEqual(elf.SHN_UNDEF, sym.st_shndx);
     }
+}
+
+test "compressed sections of one name are joined uncompressed" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "abcabcabcabcabcabc-end";
+    const header: elf.Elf64_Chdr = .{ .ch_type = .ZLIB, .ch_size = text.len, .ch_addralign = 1 };
+    const contents = try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&header), "\x78\xda\x4b\x4c\x4a\x4e\x44\x45\xba\xa9\x79\x29\x00\x60\x33\x08\x49" });
+    const atom: Atom = .{ .key = .fromName("a"), .name = "a", .section = .data, .alignment = .@"8", .bytes = contents, .targets = &.{}, .relocs = &.{}, .zero_fill = 0, .unwind = .none };
+    const bytes = try ElfObject.emit(arena, testing.io, &.{atom}, .{ .entry = null }, .{});
+    // `-gz` compresses sections that are not loaded.
+    const o = try ElfInput.parseObjectFor(arena, "", bytes, .x86_64);
+    for (o.shdrs, 0..) |*sh, i| if (std.mem.startsWith(u8, o.sectionName(i), ".data")) {
+        @constCast(sh).sh_flags = elf.SHF_COMPRESSED;
+    };
+    var diag: []const u8 = "";
+    const merged = try merge(testing.allocator, arena, &.{ .{ .path = "a", .bytes = bytes }, .{ .path = "b", .bytes = bytes } }, .x86_64, &diag);
+    defer testing.allocator.free(merged);
+    const m = try ElfInput.parseObjectFor(arena, "", merged, .x86_64);
+    for (m.shdrs, 0..) |sh, i| if (std.mem.startsWith(u8, m.sectionName(i), ".data")) {
+        try testing.expectEqual(0, sh.sh_flags);
+        return testing.expectEqualStrings(text ++ text, m.sectionBytes(i));
+    };
+    return error.NoSection;
 }
 
 fn findSymbol(arena: Allocator, bytes: []const u8, name: []const u8) !*align(1) const elf.Elf64_Sym {

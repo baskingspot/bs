@@ -57,6 +57,7 @@ Changes a user of bs notices, newest first, in the
 - bs builds again when a response file (`bs build-exe @args`) has changed. It kept the program built with the old arguments. `bs run @args` with the program's arguments in the file no longer panics.
 - On aarch64, a C struct of floats with a member of no bytes, such as `struct { float a; struct {} b; }` or `struct { int a[0]; float b; }`, goes in the registers where C has it.
 - `build-obj` and `build-lib` of C objects keep a common symbol (`int x;` with `-fcommon`) over a weak definition of the same name, as a link does.
+- `build-obj` of C objects with compressed debug info (`-gz`) gives an object that links and whose line numbers are right.
 - Variables with a large alignment have it. In a static program, bs misplaced one aligned past 2 MiB, and in a shared library one aligned past 4 KiB, depending on where the loader put the library. Several zeroed variables aligned past 4 MiB no longer stop the build with `AlignmentTooLarge`.
 
 ## [0.2.2] - 2026-12-25

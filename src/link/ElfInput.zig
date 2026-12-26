@@ -869,7 +869,7 @@ pub fn dynamicExports(in: *ElfInput, skip: anytype) ![]ElfDynamic.Export {
 
 /// The contents of SHF_COMPRESSED section `bytes` (`-gz`), or null if they
 /// are not what its header says.
-fn decompress(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const u8 {
+pub fn decompress(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const u8 {
     if (bytes.len < @sizeOf(elf.Elf64_Chdr)) return null;
     const header = std.mem.bytesToValue(elf.Elf64_Chdr, bytes[0..@sizeOf(elf.Elf64_Chdr)]);
     // The densest there is: zstd's block of 128 KiB of one byte takes four.
