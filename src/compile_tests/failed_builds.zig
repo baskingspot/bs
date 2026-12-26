@@ -30,14 +30,14 @@ fn expectRuns(p: *Project, options: Project.Options, value: u8) !void {
 /// Builds in a child process that is killed at operation `at`. Returns
 /// whether the build was done before.
 fn killed(p: *Project, options: Project.Options, at: u32) !bool {
-    const status = try buildWith(p, options, .init(.kill, at));
+    const status = try buildWith(p, "m.zig", options, .init(.kill, at));
     if (status == 0) return true;
     try testing.expectEqual(Faults.killed << 8, status);
     return false;
 }
 
 /// Builds in a child process with `faults`. Returns its exit status.
-fn buildWith(p: *Project, options: Project.Options, with_faults: Faults) !i32 {
+pub fn buildWith(p: *Project, program: []const u8, options: Project.Options, with_faults: Faults) !i32 {
     const child: i32 = @intCast(linux.fork());
     if (child == 0) {
         // One that hangs dies of it.
@@ -46,7 +46,7 @@ fn buildWith(p: *Project, options: Project.Options, with_faults: Faults) !i32 {
         p.threaded = .init(std.heap.smp_allocator, .{ .stack_size = Project.stack_size });
         var faults = with_faults;
         p.io = faults.install(p.threaded.io());
-        const errors = p.build("m.zig", options) catch linux.exit_group(1);
+        const errors = p.build(program, options) catch linux.exit_group(1);
         linux.exit_group(@intFromBool(errors != null));
     }
     var status: i32 = undefined;
@@ -122,7 +122,7 @@ test "an object put back after a build that was killed or could not record it is
                     const at: u32 = @intCast(i);
                     errdefer print("{t} at operation {d}\n", .{ kind, at });
                     try expectRuns(p, first, value);
-                    if (try buildWith(p, second, .init(kind, at)) == 0 and kind == .kill) operations = at;
+                    if (try buildWith(p, "m.zig", second, .init(kind, at)) == 0 and kind == .kill) operations = at;
                     try expectRuns(p, first, value);
                     if (at >= operations) break;
                 }
@@ -152,11 +152,11 @@ test "a build keeps the output only if no other wrote it since" {
             if (other == 0) {
                 var byte: [1]u8 = undefined;
                 _ = linux.read(linked[0], &byte, 1);
-                const status = buildWith(p, b, .init(.kill, std.math.maxInt(u32))) catch 1;
+                const status = buildWith(p, "m.zig", b, .init(.kill, std.math.maxInt(u32))) catch 1;
                 _ = linux.write(go[1], &byte, 1);
                 linux.exit_group(@intFromBool(status != 0));
             }
-            try testing.expectEqual(0, try buildWith(p, a, faults));
+            try testing.expectEqual(0, try buildWith(p, "m.zig", a, faults));
             var status: i32 = undefined;
             while (linux.errno(linux.wait4(other, &status, 0, null)) == .INTR) {}
             try testing.expectEqual(0, status);
@@ -310,7 +310,7 @@ test "an edit build that runs out of memory ends, and the next build is right" {
                 try source(p, 2);
                 memory = .init(at);
                 p.gpa = memory.allocator();
-                const status = try buildWith(p, options, .init(.fail, std.math.maxInt(u32)));
+                const status = try buildWith(p, "m.zig", options, .init(.fail, std.math.maxInt(u32)));
                 try testing.expect(status != @backingInt(linux.SIG.ALRM));
                 p.gpa = std.heap.smp_allocator;
                 try expectRuns(p, options, 2);

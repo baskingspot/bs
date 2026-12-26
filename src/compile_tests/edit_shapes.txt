@@ -70,6 +70,7 @@ pub fn main() u8 {
     @import("link.zig").links();
     @import("types.zig").types();
     @import("kinds.zig").kinds();
+    @import("ways.zig").ways();
     return 0;
 }
 |
@@ -96,6 +97,7 @@ pub fn main() u8 {
     layouts();
     @import("types.zig").types();
     @import("kinds.zig").kinds();
+    @import("ways.zig").ways();
     return 1;
 }
 |
@@ -165,7 +167,6 @@ fn errors() void {
 fn errors() void {
     p("try", b.outer(id(1)) catch |e| switch (e) {
         error.One => 1,
-        error.Two => 2,
         else => 3,
     });
 }
@@ -2420,6 +2421,302 @@ fn walk(x: u32) u32 {
         break :blk 3 * n + 1;
     } else i += v.a;
     return i;
+}
+=== ways.zig
+@@
+const p = @import("rt.zig").p;
+const id = @import("rt.zig").id;
+const v = @import("vals.zig");
+@@
+pub fn ways() void {
+    p("literal", literal(id(2)));
+    p("field", field());
+    p("states", states(id(9)));
+    p("ranges", ranges(id(3)));
+    p("caught", caught(id(4)));
+    p("overflow", overflow(id(200)));
+    p("lanes", lanes(id(5)));
+    p("map", map(id(1)));
+    p("columns", columns(id(3)));
+    p("cut", cut(id(1)));
+}
+|
+pub fn ways() void {
+    p("caught", caught(id(0)));
+    p("map", map(id(2)));
+    p("literal", literal(id(0)) + field());
+    p("columns", columns(id(1)));
+    p("cut", cut(id(0)));
+}
+@@
+const Mode = struct {
+    level: u32,
+    kind: Kind = .low,
+    pub const default: Mode = .{ .level = v.a };
+    pub fn init(x: u32) Mode {
+        return .{ .level = x, .kind = .high };
+    }
+};
+|
+const Mode = struct {
+    level: u32 = 1,
+    kind: Kind = .high,
+    pub const default: Mode = .init(v.a + 1);
+    pub inline fn init(x: u32) Mode {
+        return .{ .level = x * 2 };
+    }
+};
+|
+const Mode = union(Kind) {
+    low: u32,
+    high: v.Small,
+    pub const default: Mode = .{ .low = v.a };
+    pub fn init(x: u32) Mode {
+        return @unionInit(Mode, @tagName(.high), @truncate(x));
+    }
+};
+@@
+const Kind = enum { low, high };
+|
+const Kind = enum(v.Small) { high = 3, low = v.a };
+|
+const Kind = enum { low, mid, high };
+@@
+noinline fn worth(m: Mode) u32 {
+    if (@typeInfo(Mode) == .@"union") return switch (m) {
+        inline else => |x, tag| x + @as(u32, @backingInt(tag)),
+    };
+    return m.level + @backingInt(m.kind);
+}
+@@
+fn literal(x: u32) u32 {
+    return worth(if (x == 0) .default else .init(x));
+}
+|
+fn literal(x: u32) u32 {
+    const m: Mode = .default;
+    return worth(m) + x;
+}
+@@
+const which = "a";
+|
+const which = "al";
+@@
+fn field() u32 {
+    return @field(v, which);
+}
+|
+fn field() u32 {
+    var n: u32 = 0;
+    inline for (@typeInfo(v).@"struct".decl_names) |name| n += name.len;
+    return n + @as(u32, @intFromBool(@hasDecl(@This(), "Missing")));
+}
+@@
+fn states(x: u32) u32 {
+    var n = x;
+    return state: switch (@as(enum { start, odd, end }, .start)) {
+        .start => if (n % 2 == 1) continue :state .odd else continue :state .end,
+        .odd => {
+            n += v.a;
+            continue :state .end;
+        },
+        .end => n,
+    };
+}
+|
+fn states(x: u32) u32 {
+    return again: switch (x) {
+        0...v.a => |n| n,
+        else => |n| continue :again n / 2,
+    };
+}
+@@
+noinline fn ranges(x: u32) u32 {
+    return switch (x) {
+        inline 0...3 => |n| comptime power(n),
+        else => power(x),
+    };
+}
+@@
+fn power(x: u32) u32 {
+    return if (@inComptime()) x * x + v.a else x;
+}
+|
+fn power(x: u32) u32 {
+    comptime var n: u32 = 1;
+    inline for (0..v.a) |_| n += n;
+    return n + x;
+}
+@@
+fn fails(comptime T: type, x: u32) !T {
+    if (x == 0) return error.Zero;
+    if (x > 1 << 20) return error.Large;
+    return @truncate(x);
+}
+|
+fn fails(comptime T: type, x: u32) !T {
+    if (x == 4) return error.Four;
+    return if (x > @as(T, @truncate(x))) error.Large else @intCast(x);
+}
+|
+fn fails(comptime T: type, x: u32) error{ Zero, Large, Unused }!T {
+    return if (x == 0) error.Zero else @intCast(x % 16);
+}
+@@
+fn relay(x: u32) !u32 {
+    return try fails(v.Small, x) + 1;
+}
+|
+inline fn relay(x: u32) !u32 {
+    errdefer last = "relay";
+    return try fails(u16, x);
+}
+@@
+fn caught(x: u32) u32 {
+    return relay(x) catch |err| switch (err) {
+        error.Zero => 70,
+        error.Large => 80,
+    };
+}
+|
+fn caught(x: u32) u32 {
+    return relay(x) catch |err| switch (err) {
+        error.Large => 80,
+        else => |e| @intCast(@errorName(e).len),
+    };
+}
+|
+fn caught(x: u32) u32 {
+    return if (relay(x)) |y| y else |_| @intCast(last.len);
+}
+@@
+var last: []const u8 = "none";
+@@
+fn overflow(x: u32) u32 {
+    const y: v.Small = @truncate(x);
+    const sum, const over = @addWithOverflow(y, v.a);
+    return @as(u32, sum) + over + (y +% v.a) + (y -| v.a);
+}
+|
+fn overflow(x: u32) u32 {
+    return @popCount(x) + @clz(@as(v.Small, @truncate(x))) + @min(x, v.a) + @abs(@as(i32, -v.a));
+}
+@@
+fn lanes(x: u32) u32 {
+    const a: @Vector(4, u32) = .{ x, v.a, 7, 9 };
+    const b = @shuffle(u32, a, undefined, [_]i32{ 3, 2, 1, 0 });
+    return @reduce(.Add, @select(u32, a > b, a, b));
+}
+|
+fn lanes(x: u32) u32 {
+    const a: @Vector(v.a, u16) = @splat(@intCast(x));
+    return @reduce(.Add, a);
+}
+@@
+const names = [_]struct { []const u8, u32 }{ .{ "one", 1 }, .{ "two", v.a } };
+|
+const names = [_]struct { []const u8, Kind }{ .{ "one", .low }, .{ "two", .high } };
+@@
+fn map(x: u32) u32 {
+    const got = comptime found: {
+        for (names) |n| if (n[0].len == 3 and n[0][0] == 't') break :found n[1];
+        @compileError("no name");
+    };
+    return x + if (@TypeOf(got) == u32) got else @backingInt(got);
+}
+|
+fn map(x: u32) u32 {
+    var has: Array(Kind, bool) = .{ .values = @splat(x == 1) };
+    has.values[@typeInfo(Kind).@"enum".field_names.len - 1] = true;
+    return has.count(true);
+}
+@@
+/// A value for each tag of `E`.
+fn Array(comptime E: type, comptime T: type) type {
+    return struct {
+        const len = @typeInfo(E).@"enum".field_names.len;
+        values: [len]T,
+        fn count(a: *const @This(), want: T) u32 {
+            var n: u32 = 0;
+            for (a.values) |x| n += @intFromBool(x == want);
+            return n * len;
+        }
+    };
+}
+|
+fn Array(comptime E: type, comptime T: type) type {
+    return struct {
+        k: E = @fromBackingInt(v.a),
+        values: [v.a + @typeInfo(E).@"enum".field_names.len]T,
+        inline fn count(a: *const @This(), comptime want: T) u32 {
+            return if (a.values[0] == want) a.values.len else 0;
+        }
+    };
+}
+@@
+const Row = struct { a: v.Small = v.a, b: u32 };
+|
+const Row = struct { b: u32, k: Kind = .low, a: u16 = 5 };
+@@
+fn columns(x: u32) u32 {
+    var rows: Columns(Row, 4) = undefined;
+    for (0..4) |i| rows.set(i, .{ .b = @as(u32, @intCast(i)) + x });
+    return rows.sum("a") + rows.sum("b");
+}
+|
+fn columns(x: u32) u32 {
+    var rows: [v.a]Row = @splat(.{ .b = x });
+    rows[1].b += 1;
+    var most = &rows[0];
+    for (&rows) |*row| if (row.b > most.b) {
+        most = row;
+    };
+    return most.b + @as(u32, @sizeOf(@TypeOf(rows)));
+}
+@@
+fn Columns(comptime T: type, comptime n: u32) type {
+    const info = @typeInfo(T).@"struct";
+    var types: [info.field_names.len]type = undefined;
+    for (&types, info.field_types) |*t, F| t.* = [n]F;
+    const lists = types;
+    return struct {
+        fields: @Struct(.auto, null, info.field_names, &lists, &@splat(.{})),
+        fn set(c: *@This(), at: usize, row: T) void {
+            inline for (info.field_names) |name| @field(c.fields, name)[at] = @field(row, name);
+        }
+        fn sum(c: *const @This(), comptime name: []const u8) u32 {
+            var total: u32 = 0;
+            for (&@field(c.fields, name)) |x| total += x;
+            return total;
+        }
+    };
+}
+@@
+const text = "abc" ++ @as([2]u8, @splat('d'));
+|
+const text = @typeName(Row) ++ "!";
+|
+const text: [v.a + 1:0]u8 = @splat('x');
+@@
+fn cut(x: u32) u32 {
+    const s = text[x..];
+    return @as(u32, s[0]) + @as(u32, @intCast(s.len));
+}
+|
+fn cut(x: u32) u32 {
+    return @as(u32, @intCast(text[0..v.a].len)) + x;
+}
+|
+fn cut(x: u32) u32 {
+    return @as(u32, text.len) + x;
+}
+@@
+comptime {
+    if (@sizeOf(Row) > 64) @compileError("too large");
+}
+|
+comptime {
+    if (@sizeOf(Row) != 8 and v.a != 4) @compileError("size of " ++ @typeName(Row));
 }
 === vals.zig
 @@

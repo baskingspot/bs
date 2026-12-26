@@ -3,7 +3,8 @@
 //! program: files of slots, each with alternative texts of its
 //! declarations. An edit takes another alternative, changes a number, moves
 //! a slot, deletes or renames a file, changes the options, loses a part of
-//! the cache, or goes back to an earlier state. Many states do not compile,
+//! the cache, has a build that is killed or meets a full disk first, or goes
+//! back to an earlier state. Many states do not compile,
 //! and then the errors must be the same.
 //!
 //! edit_model.zig says what a build may analyze again; here only what it
@@ -17,6 +18,8 @@ const linux = std.os.linux;
 const testing = std.testing;
 
 const symbols = @import("edit_model.zig").symbols;
+const buildWith = @import("failed_builds.zig").buildWith;
+const Faults = @import("Faults.zig");
 const Project = @import("Project.zig");
 
 const Slot = struct { file: u8, alternatives: []const []const u8 };
@@ -70,9 +73,9 @@ const Shapes = struct {
     }
 };
 
-const max_slots = 192;
+const max_slots = 224;
 const max_number = 3;
-const max_files = 16;
+const max_files = 17;
 
 /// Command lines.
 const variants = [_]Project.Options{
@@ -105,6 +108,9 @@ const State = struct {
     schedule: u8 = 0,
     /// What of the cache went before the build.
     evicted: u8 = 0,
+    /// A build before this one, and which change to the disk ends or fails
+    /// it.
+    interrupted: ?struct { kind: Faults.Kind, at: u8 } = null,
 };
 
 const locals = [_][]const u8{ "local", "other", "third" };
@@ -182,7 +188,7 @@ const Generator = struct {
 
     fn edit(g: *Generator, s: *State, earlier: []const State) void {
         const i = g.r.uintLessThan(usize, g.shapes.slots.len);
-        switch (g.r.uintLessThan(u8, 28)) {
+        switch (g.r.uintLessThan(u8, 30)) {
             0...11 => s.alternative[i] = g.r.uintLessThan(u8, @intCast(g.shapes.slots[i].alternatives.len)),
             12, 13, 14 => s.number[i] = g.r.uintAtMost(u8, max_number),
             15 => s.blank[i] = g.r.uintLessThan(u8, 3),
@@ -195,6 +201,7 @@ const Generator = struct {
             20 => s.renamed = if (s.renamed == null) 1 + g.r.uintLessThan(u8, @intCast(g.shapes.files.len - 1)) else null,
             21 => s.schedule = g.r.uintLessThan(u8, schedules.len),
             22 => s.evicted = 1 + g.r.uintLessThan(u8, evictions.len - 1),
+            23, 24 => s.interrupted = .{ .kind = if (g.r.boolean()) .kill else .fail, .at = g.r.uintLessThan(u8, 40) },
             19 => if (g.r.boolean()) {
                 s.eager = !s.eager;
             } else {
@@ -248,6 +255,7 @@ fn step(p: *Project, shapes: *const Shapes, dropped: *const Dropped, s: *const S
     options.eager = s.eager;
     options.local = locals[s.local];
     options.schedule = schedules[s.schedule];
+    if (s.interrupted) |i| _ = try buildWith(p, "main.zig", options, .init(i.kind, i.at));
     const got = try build(p, options);
     if (!compare) return got == .image;
     options.output = "clean";
@@ -407,7 +415,7 @@ const Reducer = struct {
             };
             if (!same(all, r.states[0..r.n]) and r.fails(all)) @memcpy(r.states[0..r.n], all);
         };
-        for (0..8) |part| {
+        for (0..9) |part| {
             @memcpy(all, r.states[0..r.n]);
             for (all) |*s| switch (part) {
                 0 => s.swapped = @splat(0),
@@ -417,6 +425,7 @@ const Reducer = struct {
                 4 => s.renamed = null,
                 5 => s.schedule = 0,
                 6 => s.evicted = 0,
+                7 => s.interrupted = null,
                 else => s.eager = false,
             };
             if (!same(all, r.states[0..r.n]) and r.fails(all)) @memcpy(r.states[0..r.n], all);
@@ -465,14 +474,17 @@ fn sequence(arena: Allocator, shapes: *const Shapes, seed: u64, n_builds: usize,
             n = i + 1;
             s.* = if (i == 0) .{} else states[i - 1];
             s.evicted = 0;
+            s.interrupted = null;
             if (i == 0) g.probes(s);
             if (i != 0) {
                 // A state that does not compile does not stay for long.
                 if (!std.meta.eql(s.*, good) and g.r.uintLessThan(u8, 3) != 0) s.* = good;
                 s.evicted = 0;
+                s.interrupted = null;
                 // One edit alone first, which the seed says, and later one
                 // that others can hide.
                 if (i == 1) g.nth(s, seed) else for (0..1 + g.r.uintLessThan(usize, 4) / 2) |_| g.edit(s, states[0..i]);
+                while (std.meta.eql(s.*, states[i - 1])) g.edit(s, states[0..i]);
             }
             const ok = step(&session.p, shapes, &none, s, session.files[0..shapes.files.len], true) catch |err| break :failure .{ .err = err, .n = i };
             if (!ok) continue;
@@ -491,7 +503,7 @@ fn sequence(arena: Allocator, shapes: *const Shapes, seed: u64, n_builds: usize,
     print("reduced:\n", .{});
     _ = try check(shapes, r.states[0..r.n], &r.dropped);
     for (r.states[0..r.n], 0..) |*s, i| {
-        print("// ==== seed {d}, build {d}: variant {d}{s}, in {s}, schedule {?s}, without {any}\n", .{ seed, i + 1, s.variant, if (s.eager) ", eager" else "", locals[s.local], schedules[s.schedule], evictions[s.evicted] });
+        print("// ==== seed {d}, build {d}: variant {d}{s}, in {s}, schedule {?s}, without {any}, interrupted {any}\n", .{ seed, i + 1, s.variant, if (s.eager) ", eager" else "", locals[s.local], schedules[s.schedule], evictions[s.evicted], s.interrupted });
         if (s.renamed) |f| print("// {s} is new_{s}\n", .{ shapes.files[f], shapes.files[f] });
         for (shapes.files, 0..) |name, file| {
             var texts: [2][]const u8 = .{ "", "" };

@@ -268,8 +268,41 @@ const start = struct {
         );
     }
 
-    fn posixCallMainAndExit(_: [*]usize) callconv(.c) noreturn {
+    fn posixCallMainAndExit(stack: [*]usize) callconv(.c) noreturn {
+        if (arch == .x86_64) initThreadLocals(stack);
         exit(callMainWithArgs());
+    }
+
+    const Phdr = extern struct { type: u32, flags: u32, offset: u64, vaddr: u64, paddr: u64, filesz: u64, memsz: u64, alignment: u64 };
+
+    /// The program's thread-locals, which end where `%fs` points.
+    var thread_locals: [4096]u8 align(64) = @splat(0);
+
+    /// `stack` has the argument count, the arguments, the environment and
+    /// the auxiliary vector, each but the first ended by a 0.
+    fn initThreadLocals(stack: [*]usize) void {
+        var at = stack[0] + 2;
+        while (stack[at] != 0) at += 1;
+        at += 1;
+        var phdrs: []const Phdr = &.{};
+        while (stack[at] != 0) : (at += 2) switch (stack[at]) {
+            3 => phdrs.ptr = @ptrFromInt(stack[at + 1]),
+            5 => phdrs.len = stack[at + 1],
+            else => {},
+        };
+        const end = &thread_locals[thread_locals.len - 64];
+        for (phdrs) |ph| if (ph.type == 7) {
+            const size = (ph.memsz + ph.alignment - 1) & ~(ph.alignment - 1);
+            const to: [*]u8 = @ptrFromInt(@intFromPtr(end) - size);
+            for (@as([*]const u8, @ptrFromInt(ph.vaddr))[0..ph.filesz], 0..) |b, i| to[i] = b;
+        };
+        @as(*usize, @ptrCast(@alignCast(end))).* = @intFromPtr(end);
+        _ = asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (158),
+              [arg1] "{rdi}" (0x1002),
+              [arg2] "{rsi}" (@intFromPtr(end)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
     }
 
     inline fn callMainWithArgs() u8 {
