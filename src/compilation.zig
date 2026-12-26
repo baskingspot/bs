@@ -982,8 +982,8 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         // and headers.
         if (inputs) |list| if (i.prev) |*m| for (0..m.inputCount()) |n| {
             if (Incremental.isLinkInput(m.inputKey(@intCast(n)))) continue;
-            _, const path = m.input(@intCast(n));
-            try appendInput(arena, list, path);
+            const in, const path = m.input(@intCast(n));
+            if (!in.unread()) try appendInput(arena, list, path);
         };
         // The records' inputs, without reading the objects.
         if (c_batch) |b| {

@@ -5783,6 +5783,12 @@ records only what changed, and links from the manifest.
   back). Inputs touched without a change are rehashed until the next
   build that records them. The own pack grows with each record until the
   log folds, which compacts it when dead records dominate.
+- A changed input that the build did not read, such as a file that the
+  edit no longer imports, is recorded as `unread` (`Manifest.Input`): it
+  can change again, or go, without a build, and a build that reads it
+  again takes it for changed. Until 2026-12-26 the log kept its old
+  contents, so once the file was deleted every build, with nothing
+  edited, was an edit build that linked the program again.
 
 **Debug info of green functions.** `src_hash` ignores a declaration's
 line, so lines added above a green function move its `base_line`

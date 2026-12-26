@@ -3406,12 +3406,15 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     }
     // ZON files imported but not analyzed, which must exist all the same:
     // as embedded files, which they are once analyzed, with no nodes.
+    var zon_inputs: std.ArrayList(u32) = .empty;
+    defer zon_inputs.deinit(gpa);
     for (fe.zon_imports.items) |z| {
         if (zonEmbedded(zcu, z)) continue;
         try inputPath(gpa, &path_buf, fe, z.module, z.sub_path);
         try embedKey(gpa, &key_buf, fe, z.module, z.sub_path);
         const known = embedInput(m, rp, path_buf.items, key_buf.items);
         if (known) |in| {
+            try zon_inputs.append(gpa, in);
             if (!changed_input.isSet(in)) continue;
         } else n_inputs += 1;
         const bytes = Io.Dir.cwd().readFileAlloc(io, path_buf.items, gpa, .unlimited) catch return inc.lazyFallback("{s} is gone", .{path_buf.items});
@@ -3474,6 +3477,20 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     var reached = try inc.reachedNow(rp, nodes, final, write, node_refs.items, ref_starts, n_new);
     defer reached.deinit(gpa);
     try inc.checkGone(rp, final, write, &reached);
+    // A changed input this build did not read, such as a file no longer
+    // imported, would have every later build take it for changed again.
+    // Its nodes are left undecided, as those of a file without old ZIR are.
+    {
+        var unread: std.bit_set.Dynamic = try changed_input.clone(gpa);
+        defer unread.deinit(gpa);
+        for ([_][]const u32{ file_inputs, embed_inputs }) |list| for (list) |in| if (in < m.inputCount()) unread.unset(in);
+        for (zon_inputs.items) |in| unread.unset(in);
+        // A compiler_rt file loads only when analysis needs one of its
+        // functions, but the program may have others.
+        for (rp.changed_nodes.items) |i| if (reached.isSet(i)) unread.unset(m.source(i).input);
+        var it = unread.iterator(.{});
+        while (it.next()) |in| if (!isLinkInput(m.inputKey(@intCast(in)))) try d.setUnread(@intCast(in));
+    }
     // The exports and tests are as the last full record has them, so what
     // made one must do so still: a namespace with a root that is not a
     // `comptime` block, and a unit with an `@export` (its `analyze`

@@ -336,6 +336,8 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         const i: u32 = @intCast(i_usize);
         if (seen.isSet(i)) continue;
         const in, const path = m.input(i);
+        // Its nodes wait for a build that needs them (`stale`).
+        if (in.unread()) continue;
         if (Io.Dir.cwd().statFile(io, path, .{})) |stat| {
             if (in.matches(stat)) continue;
         } else |_| {}

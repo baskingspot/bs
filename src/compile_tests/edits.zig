@@ -198,6 +198,40 @@ test "edits around a deleted embedded file" {
     }.check);
 }
 
+// The file is an input of the last build that read it.
+test "after an edit that stops reading a file, its changes make nothing" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const options: Project.Options = .{ .verify = false, .donors = false };
+            const files = [_][]const u8{ "f.zig", "s.txt" };
+            const texts = [_][2][]const u8{ .{ "pub noinline fn f() u8 { return 1; }\n", "pub noinline fn f() u8 { return 2; }\n" }, .{ "a", "bc" } };
+            const reads = [_][]const u8{ "@import(\"f.zig\").f()", "@embedFile(\"s.txt\").len" };
+            for (files, texts, reads) |file, text, read| {
+                const program = try p.arena.print("pub fn main() u8 {{ return {s}; }}\n", .{read});
+                try p.write("m.zig", program);
+                try p.write(file, text[0]);
+                try p.expectExit("m.zig", options, 1);
+                try p.write("m.zig", "pub fn main() u8 { return 7; }\n");
+                try p.delete(file);
+                try p.expectExit("m.zig", options, 7);
+                for ([_][]const u8{ text[1], text[0], "" }) |t| {
+                    if (t.len != 0) try p.write(file, t) else try p.delete(file);
+                    try p.expectExit("m.zig", options, 7);
+                    try p.expectLog("no input changed");
+                }
+                for (text, 1..) |t, value| {
+                    try p.write("m.zig", program);
+                    try p.write(file, t);
+                    try p.expectExit("m.zig", options, @intCast(value));
+                    try p.expectLazy(true);
+                    try p.write("m.zig", "pub fn main() u8 { return 7; }\n");
+                    try p.expectExit("m.zig", options, 7);
+                }
+            }
+        }
+    }.check);
+}
+
 // The import of a deleted ZON file fails though nothing analyzes it, so
 // the cache must have the file as an input (`Frontend.zon_imports`).
 test "edits to a ZON file that nothing analyzes" {

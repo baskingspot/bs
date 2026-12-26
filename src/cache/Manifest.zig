@@ -522,6 +522,16 @@ pub const Input = extern struct {
     key: StrRef,
 
     pub const racy_ctime = std.math.minInt(i64);
+    /// The ctime of an input that no build has read since it changed
+    /// (`Delta.setUnread`).
+    const unread_ctime = racy_ctime + 1;
+
+    /// Whether nothing the last build reached is in this input, so that it
+    /// can change, or go, without the build being out of date. It has no
+    /// content hash: a build that reads it again takes it for changed.
+    pub fn unread(in: Input) bool {
+        return in.ctime == unread_ctime;
+    }
 
     pub fn matches(in: Input, stat: Io.File.Stat) bool {
         return in.ctime != racy_ctime and in.inode == stat.inode and in.size == stat.size and
@@ -1481,14 +1491,13 @@ pub fn errorName(m: *const Manifest, code: u32) []const u8 {
     return m.overlay.error_names.items[code - 1 - m.error_names.len];
 }
 
-/// Stats every input and appends the indices of those that changed, or no
-/// longer exist, to `changed`. Paths are absolute or relative to the
-/// working directory, as recorded. Inputs in directory `skip` (a resolved
-/// path, as the inputs' are), which the caller trusts not to change, are
-/// not statted.
+/// Stats every input the last build read and appends the indices of those
+/// that changed, or no longer exist, to `changed`. Paths are absolute or
+/// relative to the working directory, as recorded.
 pub fn changedInputs(m: *const Manifest, gpa: Allocator, io: Io, changed: *std.ArrayList(u32)) !void {
     for (0..m.inputCount()) |i| {
         const in, const path = m.input(@intCast(i));
+        if (in.unread()) continue;
         const stat = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 try changed.append(gpa, @intCast(i));
@@ -1726,6 +1735,13 @@ pub const Delta = struct {
             break :i d.base.inputCount() + d.added_inputs - 1;
         };
         try d.inputs.append(d.gpa, .{ .input = .init(stat, content_hash, build_start, try d.addString(path), try d.addString(key)), .index = i });
+    }
+
+    /// Records that a build did not read input `index`, which changed
+    /// (`Input.unread`).
+    pub fn setUnread(d: *Delta, index: u32) !void {
+        _, const path = d.base.input(index);
+        try d.inputs.append(d.gpa, .{ .input = .{ .content_hash = 0, .inode = 0, .size = 0, .ctime = Input.unread_ctime, .path = try d.addString(path), .key = try d.addString(d.base.inputKey(index)) }, .index = index });
     }
 
     /// Sets a node's flags, the rest of it unchanged.
