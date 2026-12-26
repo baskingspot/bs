@@ -12,8 +12,8 @@ const cases = @import("cases");
 const core = @import("core");
 const stub = @import("stub_lib");
 
+const Files = @import("compile_tests/Files.zig");
 const pass_programs = @import("compile_tests/pass_programs.zig");
-const Session = @import("Session.zig");
 
 /// Where the stub std is. No such directory exists.
 const lib_dir = "/bs-stub-lib/";
@@ -34,44 +34,62 @@ const Program = struct {
     inputs: []const core.Input = &.{},
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
-    output: std.lang.OutputMode = .Exe,
+    output: core.Builtin.OutputMode = .Exe,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
-    var s: Session = .init(std.heap.smp_allocator);
-    defer s.deinit();
-    s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
-    var read_again: usize = 0;
-    const image = compile(&s, program, &read_again) catch |err| switch (err) {
-        error.AnalysisFailed, error.LinkFailed => {
-            var out: Io.Writer.Allocating = .init(arena);
-            try core.diag.render(&out.writer, s.diagnostics, program.format);
-            return .{ .image = null, .errors = out.written(), .read_again = read_again };
-        },
-        else => return err,
-    };
-    defer s.gpa.free(image);
-    return .{ .image = try arena.dupe(u8, image), .errors = "", .read_again = read_again };
-}
+    const target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
+    const of = core.Target.of(&target).?;
+    const builtin_dir = "/bs-builtin";
+    var sources: std.array_hash_map.String([]const u8) = .empty;
+    try sources.put(arena, builtin_dir ++ "/builtin.zig", try core.Builtin.generate(arena, .{
+        .output_mode = program.output,
+        .is_test = false,
+        .single_threaded = false,
+        .glibc = null,
+        .musl = false,
+        .linux = if (target.os.tag == .linux) target else null,
+        .macos = if (target.os.tag == .macos) target.os.version_range.semver else core.Builtin.macos_default,
+        .cpu = target.cpu,
+        .target = of,
+        .optimize = .debug,
+        .zig_backend = of.backend(false),
+        .error_tracing = true,
+        .valgrind = true,
+        .strip = false,
+    }));
+    for (stub.files) |f| try sources.put(arena, try std.mem.concat(arena, u8, &.{ lib_dir, f.path }), f.bytes);
+    for (program.files) |f| try sources.put(arena, f.path, f.bytes);
+    var files: Files = undefined;
+    try files.init(arena, sources);
+    defer files.deinit();
 
-fn compile(s: *Session, program: Program, read_again: *usize) ![]u8 {
-    var wanted = try s.start(.{
+    const gpa = std.heap.smp_allocator;
+    const result = try core.compile(gpa, arena, files.io(), &.{
         .zig_lib_dir = lib_dir[0 .. lib_dir.len - 1],
-        .root = program.root,
+        .frontend = .{
+            .root_src_path = program.root,
+            .builtin_dir = builtin_dir,
+            .root_deps = program.deps,
+            .modules = program.modules,
+            .c_runtimes = program.inputs.len != 0,
+        },
+        .target = target,
         .output = program.output,
-        .root_deps = program.deps,
-        .modules = program.modules,
         .inputs = program.inputs,
     });
-    while (wanted) |path| {
-        const files, const name = if (std.mem.cutPrefix(u8, path, lib_dir)) |name| .{ &stub.files, name } else .{ program.files, std.mem.cutPrefix(u8, path, "./") orelse path };
-        wanted = for (files) |f| {
-            if (std.mem.eql(u8, f.path, name)) break try s.supply(f.bytes);
-        } else try s.fail(error.FileNotFound);
+    const read_again = files.reopened.load(.monotonic);
+    switch (result) {
+        .image => |image| {
+            defer gpa.free(image);
+            return .{ .image = try arena.dupe(u8, image), .errors = "", .read_again = read_again };
+        },
+        .failed => |diagnostics| {
+            var out: Io.Writer.Allocating = .init(arena);
+            try core.diag.render(&out.writer, diagnostics, program.format);
+            return .{ .image = null, .errors = out.written(), .read_again = read_again };
+        },
     }
-    const r = s.run.?;
-    read_again.* = r.opened.load(.monotonic) - r.files.count();
-    return s.finish();
 }
 
 fn run(arena: Allocator, image: []const u8) !std.process.Child.Term {
