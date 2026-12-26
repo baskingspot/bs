@@ -1,7 +1,7 @@
 // aarch64 inline assembly rejects the operands that upstream's assembler
 // (LLVM) rejects instead of encoding another instruction: sp for zr and zr
 // for sp, registers of the wrong or of mixed widths, immediates out of range,
-// operands too many and parts of operands missing.
+// operands too many and parts of operands missing, and C's `%w[a]` for `%[a:w]`.
 export fn go() callconv(.naked) void {
     asm volatile ("svc #0x10000");
     asm volatile ("dmb ish, #1");
@@ -20,6 +20,10 @@ export fn go() callconv(.naked) void {
     asm volatile ("sxtw w2, w2");
     asm volatile ("uxtb w2, x2");
     asm volatile ("ldr x2, [x3]!");
+    asm volatile ("mov w1, %w[a]"
+        :
+        : [a] "i" (1),
+    );
 }
 
 pub fn main() void {}
@@ -61,4 +65,6 @@ pub fn main() void {}
 //   | asm volatile ("uxtb w2, x2");
 // asm_operands_aarch64.zig:22:19: error[unsupported]: bs codegen (aarch64): inline assembly: '!' writes back an address with an offset: 'ldr x2, [x3]!'
 //   | asm volatile ("ldr x2, [x3]!");
-// 17 errors
+// asm_operands_aarch64.zig:23:19: error[unsupported]: bs codegen (aarch64): bad asm operand '%w[a]'
+//   | asm volatile ("mov w1, %w[a]"
+// 18 errors

@@ -5967,15 +5967,14 @@ fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnma
     }
     if (tok[0] == '{') return cg.asmRegList(tok, names, locals, line);
     if (tok[0] == '%') {
-        // `%[name]`, `%w[name]` or LLVM's `%[name:w]`: the modifier picks
-        // the width, x or w of a general register and q to b of a SIMD
-        // one. A SIMD operand's arrangement or element may follow
-        // (`%[name].16b`, `%[name].s[0]`), read as a register's is.
-        const open = std.mem.findScalar(u8, tok, '[') orelse return cg.fail("bad asm operand '{s}'", .{tok});
+        // `%[name]` or `%[name:w]`: the modifier picks the width, x or w
+        // of a general register and q to b of a SIMD one. A SIMD operand's
+        // arrangement or element may follow (`%[name].16b`,
+        // `%[name].s[0]`), read as a register's is.
         const close = std.mem.findScalar(u8, tok, ']') orelse return cg.fail("bad asm operand '{s}'", .{tok});
-        if (open > 2 or close < open) return cg.fail("bad asm operand '{s}'", .{tok});
-        var name = tok[open + 1 .. close];
-        var modifier = tok[1..open];
+        if (tok[1] != '[') return cg.fail("bad asm operand '{s}'", .{tok});
+        var name = tok[2..close];
+        var modifier: []const u8 = "";
         if (std.mem.findScalar(u8, name, ':')) |colon| {
             modifier = name[colon + 1 ..];
             name = name[0..colon];

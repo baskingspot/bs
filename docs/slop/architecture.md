@@ -1146,7 +1146,7 @@ What the assembler promises:
 - `w` and `x` operands (v0-v31, v0-v15) take the scratch registers no value is
   allocated first (v0-v7, v16-v19, v30, v31), then v20-v29, then v8-v15, whose
   low halves are callee-saved and so are saved whole around the template, as
-  are the callee-saved registers the template names. `%q[x]` and `%[x].4s`
+  are the callee-saved registers the template names. `%[x:q]` and `%[x].4s`
   pick the register's form. A digit constraint ties an input to an output's
   register.
 
