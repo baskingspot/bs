@@ -22,13 +22,12 @@ pub const baseline: Cpu = x86.cpu.x86_64.toCpu(.x86_64);
 /// prfchw, rdpid, rdrnd and rdseed. The host's CPU is clamped to them.
 const isa = [_]x86.Feature{ .@"64bit", .aes, .clflushopt, .cmov, .crc32, .cx16, .cx8, .fxsr, .lzcnt, .mmx, .movbe, .nopl, .pclmul, .popcnt, .prfchw, .rdpid, .rdrnd, .rdseed, .sahf, .sse, .sse2, .sse3, .sse4_1, .sse4_2, .ssse3, .x87 };
 
-/// Whether the host's CPU keeps feature `f` when clamped (`isa`).
-pub fn accepts(f: x86.Feature) bool {
-    return std.mem.findScalar(x86.Feature, &isa, f) != null;
-}
-
 pub const Resolved = struct {
     cpu: Cpu,
+    /// The host's CPU before `clamp`, whose features x86_64 inline
+    /// assembly may use: a program that asks CPUID before it runs a SHA
+    /// instruction needs no `builtin.cpu` that has it.
+    host: ?Cpu = null,
     /// Why the CPU is refused, if it is.
     refused: ?[]const u8 = null,
 };
@@ -46,7 +45,7 @@ pub fn resolve(arena: Allocator, io: std.Io, text: []const u8) Resolved {
         return .{ .cpu = baseline, .refused = arena.print("invalid CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
     const target = std.zig.system.resolveTargetQuery(io, query) catch |err|
         return .{ .cpu = baseline, .refused = arena.print("unable to resolve CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
-    if (query.cpu_model == .native) return .{ .cpu = clamp(target.cpu) };
+    if (query.cpu_model == .native) return .{ .cpu = clamp(target.cpu), .host = target.cpu };
     // Every feature some CPU model has: instruction set extensions and
     // tuning. The others (`retpoline`, `lvi_cfi`, ...) change how code is
     // generated, not which instructions exist, and so does `soft_float`

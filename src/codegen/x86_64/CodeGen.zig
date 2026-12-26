@@ -33,7 +33,6 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const cpu_mod = @import("../../cpu.zig");
 const Emit = @import("../../Emit.zig");
 const Frontend = @import("../../Frontend.zig");
 const InternPool = @import("../../InternPool.zig");
@@ -7723,7 +7722,8 @@ fn asmSimd(cg: *CodeGen, mnemonic: []const u8, ops: []const AsmOperand, line: []
     const f = for (forms) |f| {
         if (std.mem.eql(u8, f.name, mnemonic)) break f;
     } else return false;
-    for (f.features) |feat| if (!cg.emit.zcu.cpu.has(.x86, feat)) return cg.asmFail(.{ .feature = feat }, .none, mnemonic, line);
+    const cpu = cg.asmCpu();
+    for (f.features) |feat| if (!cpu.has(.x86, feat)) return cg.asmFail(.{ .feature = feat }, .none, mnemonic, line);
     const n_regs: usize = if (f.shape == .rm_src2_dst) 3 else 2;
     if (ops.len != n_regs + @intFromBool(f.imm)) return cg.fail("wrong operands for '{s}': '{s}'", .{ mnemonic, line });
     const imm: ?u8 = if (!f.imm) null else switch (ops[0]) {
@@ -7756,6 +7756,12 @@ fn asmSimd(cg: *CodeGen, mnemonic: []const u8, ops: []const AsmOperand, line: []
     return true;
 }
 
+/// The CPU whose instructions inline assembly may use: the host's own
+/// for the native target, not the clamped one of `builtin.cpu`.
+fn asmCpu(cg: *const CodeGen) std.Target.Cpu {
+    return cg.emit.zcu.host_cpu orelse cg.emit.zcu.cpu;
+}
+
 /// The error for an inline assembly instruction that `asm_insn` or
 /// `asm_sse` did not assemble.
 fn asmFail(cg: *CodeGen, why: asm_insn.Fail, prefix: asm_insn.Prefix, mnemonic: []const u8, line: []const u8) Error {
@@ -7767,10 +7773,7 @@ fn asmFail(cg: *CodeGen, why: asm_insn.Fail, prefix: asm_insn.Prefix, mnemonic: 
         .invalid_size => return cg.fail("'{s}' has a fixed operand size; drop the size suffix: '{s}'", .{ mnemonic, line }),
         .operands => return cg.fail("wrong operands for '{s}': '{s}'", .{ mnemonic, line }),
         .prefix => return cg.fail("'{t}' cannot prefix this instruction: '{s}'", .{ prefix, line }),
-        .feature => |f| return if (cpu_mod.accepts(f))
-            cg.fail("'{s}' needs the CPU feature {t} (-mcpu=native on a CPU that has it, or -mcpu=x86_64_v2+{t}): '{s}'", .{ mnemonic, f, f, line })
-        else
-            cg.fail("'{s}' needs the CPU feature {t}, which the native CPU leaves out (bs clamps it to x86-64-v2); pass -mcpu with a model that has it or -mcpu=x86_64_v2+{t}: '{s}'", .{ mnemonic, f, f, line }),
+        .feature => |f| return cg.fail("'{s}' needs the CPU feature {t} (-mcpu=native on a CPU that has it, or -mcpu=x86_64_v2+{t}): '{s}'", .{ mnemonic, f, f, line }),
         .xmm_memory => return cg.fail("'{s}' takes registers only: upstream zig's assembler cannot size a 128-bit memory operand; pass the value in an xmm register (an \"x\" constraint): '{s}'", .{ mnemonic, line }),
     }
 }
@@ -7789,7 +7792,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             .imm => |v| .{ .imm = v },
             .mem, .sym => .other,
         };
-        const why = try asm_sse.assemble(&cg.e, cg.emit.zcu.cpu, prefix, mnemonic, sse_ops[0..ops.len]) orelse return;
+        const why = try asm_sse.assemble(&cg.e, cg.asmCpu(), prefix, mnemonic, sse_ops[0..ops.len]) orelse return;
         if (why != .unknown) return cg.asmFail(why, prefix, mnemonic, line);
     }
     gpr: {
@@ -7800,7 +7803,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             .imm => |v| .{ .imm = v },
             .xmm, .sym => break :gpr,
         };
-        const why = try asm_insn.assemble(&cg.e, cg.emit.zcu.cpu, prefix, mnemonic, gpr_ops[0..ops.len]) orelse return;
+        const why = try asm_insn.assemble(&cg.e, cg.asmCpu(), prefix, mnemonic, gpr_ops[0..ops.len]) orelse return;
         if (why != .unknown) return cg.asmFail(why, prefix, mnemonic, line);
     }
     const unsupported = "bs does not support this inline assembly instruction yet: '{s}'";

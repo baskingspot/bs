@@ -184,6 +184,9 @@ backend: std.lang.CompilerBackend,
 /// `-mcpu`: the CPU code is generated for, whose features say which vector
 /// operations the backend lowers natively (`codegen/vector.zig`).
 cpu: std.Target.Cpu,
+/// The host's CPU, whose features x86_64 inline assembly may use, when
+/// `cpu` is that one clamped (`cpu.Resolved.host`).
+host_cpu: ?std.Target.Cpu = null,
 /// `-lc`: `extern "c"` declarations may be used (`Sema.checkExternLibName`).
 link_libc: bool,
 /// `-lc++`: `extern "c++"` declarations may be used.

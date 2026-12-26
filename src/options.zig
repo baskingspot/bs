@@ -61,6 +61,8 @@ pub const Options = struct {
     /// without it the clamped host CPU for the native target, else the
     /// baseline.
     cpu: std.Target.Cpu = cpu_mod.baseline,
+    /// The host's CPU when `cpu` is that one clamped (`cpu.Resolved.host`).
+    host_cpu: ?std.Target.Cpu = null,
     /// The target `target` names (`checkTarget`).
     bs_target: InternPool.Target = .x86_64_linux,
     zig_lib_dir: ?[]const u8 = null,
@@ -1219,6 +1221,7 @@ pub fn resolveCpu(opts: *Options, arena: Allocator, io: Io, mcpu: ?[]const u8) v
         }
         const r = cpu_mod.resolve(arena, io, mcpu orelse "native");
         opts.cpu = r.cpu;
+        opts.host_cpu = r.host;
         if (r.refused) |msg| setUnsupported(opts, "{s}", arena, .{msg});
     } else if (mcpu) |text| {
         const r = cpu_mod.resolveAarch64(arena, io, text, macos);
