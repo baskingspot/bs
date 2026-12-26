@@ -49,10 +49,10 @@ const Zcu = @import("Zcu.zig");
 /// `-name` (`-root` if the root module does not fuzz).
 /// Error tracing off in the root module (`-fno-error-tracing`,
 /// ReleaseSafe's default) likewise, as `=notrace`; and each module whose
-/// `-O`, `-ferror-tracing` or `-fvalgrind` differs from the root module's,
-/// and so has a builtin of its own that no node key names, as
-/// `=<name>:<mode>` with `t` or `n` for tracing and `v` or `n` for
-/// Valgrind. ('=' is in no module's name.)
+/// `-O`, `-ferror-tracing`, `-fvalgrind` or `-fstrip` differs from the root
+/// module's, and so has a builtin of its own that no node key names, as
+/// `=<name>:<mode>` with `t` or `n` for tracing, `v` or `n` for Valgrind
+/// and `s` or `n` for strip. ('=' is in no module's name.)
 /// Atoms inlined other than by default (`inlining`) get entries of their
 /// own too, as `+inline<budget>` and `s` for the safe variant, and
 /// atoms with every check kept (`BS_PROVE=off`) as `+noprove`, and
@@ -82,7 +82,7 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
     if (backend != opts.bs_target.backend(false)) try s.print(arena, "={t}", .{backend});
     for (opts.modules) |m| {
         if (sharesBuiltin(opts, m)) continue;
-        try s.print(arena, "={s}:{t}{c}{c}", .{ m.name, m.optimize.?, "nt"[@intFromBool(m.error_tracing.?)], "nv"[@intFromBool(m.valgrind.?)] });
+        try s.print(arena, "={s}:{t}{c}{c}{c}", .{ m.name, m.optimize.?, "nt"[@intFromBool(m.error_tracing.?)], "nv"[@intFromBool(m.valgrind.?)], "ns"[@intFromBool(m.strip.?)] });
     }
     if (opts.no_builtin) try s.appendSlice(arena, "=nobuiltin");
     for (opts.modules) |m| if (m.no_builtin.? != opts.no_builtin) try s.print(arena, "={s}:{s}", .{ m.name, if (m.no_builtin.?) "nobuiltin" else "builtin" });
@@ -202,9 +202,9 @@ fn donorOptions(opts: *const options.Options, main_is_std: bool) u64 {
 }
 
 /// Whether module `m` has the root module's builtin: its `-O`,
-/// `-ferror-tracing` and `-fvalgrind` are the root module's.
+/// `-ferror-tracing`, `-fvalgrind` and `-fstrip` are the root module's.
 fn sharesBuiltin(opts: *const options.Options, m: Frontend.ModuleArg) bool {
-    return m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind;
+    return m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind and m.strip.? == opts.strip;
 }
 
 /// Whether checks that facts prove are removed (docs/slop/architecture.md,
@@ -301,13 +301,13 @@ pub const Job = struct {
             .target = opts.bs_target,
         };
         const builtin_dir = try Builtin.writeToCache(arena, init_.io, try Io.Dir.path.join(arena, &.{ cache_dirs.global, "bs" }), builtin_opts);
-        // A module whose `-O`, `-ferror-tracing` or `-fvalgrind` differs
-        // from the root module's gets a builtin of its own, as upstream's.
+        // A module whose `-O`, `-ferror-tracing`, `-fvalgrind` or `-fstrip`
+        // differs from the root module's gets a builtin of its own, as upstream's.
         const modules = try arena.dupe(Frontend.ModuleArg, opts.modules);
         for (modules) |*m| {
             if (sharesBuiltin(&opts, m.*)) continue;
             var o = builtin_opts;
-            o.optimize, o.error_tracing, o.valgrind = .{ m.optimize.?, m.error_tracing.?, m.valgrind.? };
+            o.optimize, o.error_tracing, o.valgrind, o.strip = .{ m.optimize.?, m.error_tracing.?, m.valgrind.?, m.strip.? };
             o.start_code = false;
             m.builtin_dir = try Builtin.writeToCache(arena, init_.io, try Io.Dir.path.join(arena, &.{ cache_dirs.global, "bs" }), o);
         }

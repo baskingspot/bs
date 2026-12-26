@@ -164,11 +164,12 @@ pub const ModuleArg = struct {
     /// Its `-ffuzz` or `-fno-fuzz`, if any; after `options.parseOptions`, the
     /// flag it inherits otherwise.
     fuzz: ?bool = null,
-    /// Its `-O`, `-ferror-tracing` and `-fvalgrind` (or their negations),
-    /// as `fuzz`.
+    /// Its `-O`, `-ferror-tracing`, `-fvalgrind` and `-fstrip` (or their
+    /// negations), as `fuzz`.
     optimize: ?std.lang.Optimize = null,
     error_tracing: ?bool = null,
     valgrind: ?bool = null,
+    strip: ?bool = null,
     /// Its `-fno-builtin` (or `-fbuiltin`); after `options.parseOptions`, the
     /// root module's otherwise.
     no_builtin: ?bool = null,

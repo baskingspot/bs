@@ -15,6 +15,7 @@ Changes a user of bs notices, newest first, in the
 - On x86_64, a value that one branch passes to a call and another returns or tests after a call of its own keeps its value, as in `if (c) { g(b); return a; } else return f(a, b);`. The function could return what `g` left in the register. Joining the subtrees of a treap lost some of them.
 - `F(F(u8))` compiles when `F` returns a type that does not use its parameter, so that it is `F(u8)`. bs overflowed its stack on the type's name in half of such programs.
 - On x86_64, a constant array converted to a vector in an inlined call, as in `fn f(a: [4]f32) @Vector(4, f32) { return a; }`, no longer crashes the program with a general protection exception. bs took the array to be aligned to 16 bytes.
+- `-fstrip` (`.strip = true` in a build script) also turns off error return traces and Valgrind requests, as with zig: `builtin.have_error_return_tracing` and `builtin.valgrind_support` are false unless `-ferror-tracing` or `-fvalgrind` asks for them. bs left both on. `builtin.strip_debug_info` follows each module's own `-fstrip`, where bs reported the root module's.
 
 ## [0.2.3] - 2026-12-26
 
