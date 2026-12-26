@@ -3094,6 +3094,39 @@ pub fn contentAtom(emit: *Emit, alignment: u64, bytes: []const u8, targets: []co
     return key;
 }
 
+/// The names of an enum whose tags count up from `first` in field order,
+/// for `@tagName`: `len + 1` u32 offsets into the atom, then the names, each
+/// with its 0. Name `i` is from offset `i` to the 0 before offset `i + 1`.
+pub const TagNames = struct { key: SymbolKey, first: u64, len: u32 };
+
+/// The `TagNames` of enum type `ty`, whose tags fit in 64 bits, or null when
+/// they do not count up. One atom without references, however many units
+/// name tags of the enum.
+pub fn tagNames(emit: *Emit, ty: Index) !?TagNames {
+    const ip = &emit.zcu.ip;
+    const info = ip.structInfo(ty);
+    const n = info.field_names.len;
+    if (n == 0) return null;
+    const first = CodeGen.intBits(ip, info.field_defaults[0]);
+    var size: usize = 4 * (n + 1);
+    for (info.field_names, info.field_defaults, 0..) |name, v, i| {
+        if (CodeGen.intBits(ip, v) != first +% i) return null;
+        size += ip.stringSlice(name).len + 1;
+    }
+    const bytes = try emit.gpa.alloc(u8, size);
+    defer emit.gpa.free(bytes);
+    var at: u32 = @intCast(4 * (n + 1));
+    for (info.field_names, 0..) |name, i| {
+        std.mem.writeInt(u32, bytes[4 * i ..][0..4], at, .little);
+        const s = ip.stringSlice(name);
+        @memcpy(bytes[at..][0..s.len], s);
+        bytes[at + s.len] = 0;
+        at += @intCast(s.len + 1);
+    }
+    std.mem.writeInt(u32, bytes[4 * n ..][0..4], at, .little);
+    return .{ .key = try emit.contentAtom(4, bytes, &.{}, &.{}), .first = first, .len = @intCast(n) };
+}
+
 fn unitSymbol(emit: *Emit, unit: Zcu.AnalUnit) !SymbolKey {
     emit.key_buf.clearRetainingCapacity();
     emit.zcu.unitKey(unit, &emit.key_buf.writer) catch return error.OutOfMemory;

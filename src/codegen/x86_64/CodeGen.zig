@@ -6044,12 +6044,33 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.setResult(inst, ty, .rax);
         },
         .tag_name => {
-            // A compare chain over the tags; each name is a content atom.
             const dst = try cg.resultMem(inst, data.ty_op.ty) orelse return;
             const enum_ty = cg.typeOf(data.ty_op.operand);
-            const info = ip.structInfo(enum_ty);
             const wide = cg.isWideInt(enum_ty);
             if (!wide) try cg.load(.rax, data.ty_op.operand);
+            if (!wide) if (try cg.emit.tagNames(enum_ty)) |t| {
+                if (t.first != 0) {
+                    try cg.e.mov(.qword, .{ .reg = .rcx }, .{ .imm = @bitCast(t.first) });
+                    try cg.e.alu(.sub, .qword, .{ .reg = .rax }, .{ .reg = .rcx });
+                }
+                const named = try cg.e.newLabel();
+                try cg.e.alu(.cmp, .qword, .{ .reg = .rax }, .{ .imm = t.len });
+                try cg.e.jcc(.b, .{ .label = named });
+                try cg.e.ud2();
+                cg.e.bind(named);
+                try cg.e.lea(.qword, .rdx, Mem.sym(t.key, 0));
+                const offset: Mem = .{ .base = .{ .reg = .rdx }, .index = .{ .reg = .rax, .scale = .@"4" } };
+                try cg.e.mov(.dword, .{ .reg = .rcx }, .{ .mem = offsetMem(offset, 4) });
+                try cg.e.mov(.dword, .{ .reg = .rax }, .{ .mem = offset });
+                try cg.e.alu(.sub, .qword, .{ .reg = .rcx }, .{ .reg = .rax });
+                try cg.e.alu(.sub, .qword, .{ .reg = .rcx }, .{ .imm = 1 });
+                try cg.e.alu(.add, .qword, .{ .reg = .rax }, .{ .reg = .rdx });
+                try cg.e.mov(.qword, .{ .mem = dst }, .{ .reg = .rax });
+                try cg.e.mov(.qword, .{ .mem = offsetMem(dst, 8) }, .{ .reg = .rcx });
+                return;
+            };
+            // A compare chain over the tags; each name is a content atom.
+            const info = ip.structInfo(enum_ty);
             const done = try cg.e.newLabel();
             for (info.field_names, info.field_defaults) |name, v| {
                 const next = try cg.e.newLabel();

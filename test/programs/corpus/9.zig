@@ -7252,3 +7252,24 @@ pub const case_6400 = .{ struct {
         return lanes(.{ 1e8, 1, -1e8, 1 }, .{ 2, -3 }, c, .{ 32767, 0, 0, 0, 0, 5, 0, 32768 });
     }
 }.run, 42 };
+
+pub const case_6401 = .{ struct {
+    // Tags that count up from a negative or a large number, that a value
+    // may leave, and that do not count up.
+    const Low = enum(i8) { a = -2, bb, ccc, dddd };
+    const High = enum(u64) { a = 0xffff_ffff_ffff_fffd, bb, ccc };
+    const Open = enum(u8) { a = 7, bb, _ };
+    const Mixed = enum(u16) { a = 9, bb = 8, ccc = 10 };
+    fn len(e: anytype) usize {
+        const name: [:0]const u8 = @tagName(e);
+        return if (name[name.len] == 0 and name[0] == 'a' + @as(u8, @intCast(name.len - 1))) name.len else 100;
+    }
+    pub fn run() usize {
+        var sum: usize = 0;
+        for ([_]Low{ .a, .bb, .ccc, .dddd }) |e| sum = sum * 10 + len(e);
+        for ([_]High{ .ccc, .bb, .a }) |e| sum = sum * 10 + len(e);
+        for ([_]Open{ .bb, .a }) |e| sum = sum * 10 + len(e);
+        for ([_]Mixed{ .a, .bb, .ccc }) |e| sum = sum * 10 + len(e);
+        return sum;
+    }
+}.run, 123432121123 };

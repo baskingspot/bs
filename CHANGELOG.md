@@ -7,6 +7,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Changed
 
+- `@tagName` of an enum whose tags count up is a table lookup. It compared the tag with each of the enum's, wherever it was used. Naming one of 117 tags takes 2 ns instead of 24, and a program with 4,000 uses on an enum of 4,000 tags compiles in a quarter of the time and a tenth of the memory.
 - `@reduce(.Add)` and `@reduce(.Mul)` of up to 16 floats are 1.5 to 2.2 times as fast in Debug programs, and reading an element of a local array by index takes a quarter less time.
 - A build with thousands of errors in one file reports them 2 to 5 times as fast, and undeclared names in a tenth of the memory.
 - An edit that moves lines builds in time proportional to the number of files, also when one function inlines calls from thousands of them: 0.1 s instead of 0.8 for 6,000 files.

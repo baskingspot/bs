@@ -3614,12 +3614,33 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.setResult(inst, ty, .x9);
         },
         .tag_name => {
-            // A compare chain over the tags; each name is a content atom.
             const dst = try cg.resultMem(inst, data.ty_op.ty) orelse return;
             const enum_ty = cg.typeOf(data.ty_op.operand);
             const wide = cg.isWideInt(enum_ty);
-            const info = ip.structInfo(enum_ty);
             if (!wide) try cg.load(.x9, data.ty_op.operand);
+            if (!wide) if (try cg.emit.tagNames(enum_ty)) |t| {
+                if (t.first != 0) {
+                    try cg.e.movImm(.x, .x10, t.first);
+                    try cg.e.addSub(.sub, .x, .x9, .x9, .r(.x10));
+                }
+                const named = try cg.e.newLabel();
+                try cg.e.movImm(.x, .x10, t.len);
+                try cg.e.cmp(.x, .x9, .r(.x10));
+                try cg.e.bcond(.lo, named);
+                try cg.e.brk(1);
+                cg.e.bind(named);
+                try cg.e.loadAddr(.x12, t.key, 0);
+                try cg.e.addSub(.add, .x, .x10, .x12, .{ .reg = .{ .reg = .x9, .shift = .lsl, .amount = 2 } });
+                try cg.e.ldr(.word, .x9, .at(.x10, 0));
+                try cg.e.ldr(.word, .x10, .at(.x10, 4));
+                try cg.e.addSub(.sub, .x, .x10, .x10, .r(.x9));
+                try cg.e.addSub(.sub, .x, .x10, .x10, .{ .imm = 1 });
+                try cg.e.addSub(.add, .x, .x9, .x9, .r(.x12));
+                try cg.storeReg(dst, .x9, 8);
+                return cg.storeReg(dst.plus(8), .x10, 8);
+            };
+            // A compare chain over the tags; each name is a content atom.
+            const info = ip.structInfo(enum_ty);
             const done = try cg.e.newLabel();
             for (info.field_names, info.field_defaults) |name, v| {
                 const next = try cg.e.newLabel();
