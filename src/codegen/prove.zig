@@ -1147,7 +1147,9 @@ const Walker = struct {
                 // of the then side are forgotten before the else side.
                 if (check) w.stats.checks += 1;
                 const then_cold = isCold(ir, then_body);
-                const op = if (check) w.checkedOp(cond, then_cold, fresh) else null;
+                // A failing side that can break out leads to code after this,
+                // where the value may have wrapped.
+                const op = if (check and isPanic(ir, if (then_cold) then_body else else_body)) w.checkedOp(cond, then_cold, fresh) else null;
                 if (check) if (w.decide(cond)) |c| if (!isCold(ir, if (c) then_body else else_body)) {
                     // The check passes (never decided toward its failure).
                     w.stats.proven += 1;
