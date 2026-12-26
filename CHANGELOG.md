@@ -12,6 +12,7 @@ Changes a user of bs notices, newest first, in the
 - A generic function is called through a constant pointer of another function type, as in `const f: *const fn (anytype) anyerror!void = g; try f(1);` for a `g` that returns `error{A}!void`. bs said that the function must be comptime-known.
 - `-z max-page-size=<size>` (`link_z_max_page_size` in a build script) works for any power of two from 4 KiB to 2 MiB, also `16384` as Android needs. bs took only 4096.
 - A build script can run `zig libc` and `zig targets` through `b.graph.zig_exe`. bs called them unknown commands.
+- On x86_64, a value that one branch passes to a call and another returns or tests after a call of its own keeps its value, as in `if (c) { g(b); return a; } else return f(a, b);`. The function could return what `g` left in the register. Joining the subtrees of a treap lost some of them.
 
 ## [0.2.3] - 2026-12-26
 

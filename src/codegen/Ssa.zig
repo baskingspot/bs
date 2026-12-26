@@ -778,34 +778,24 @@ pub fn liveness(f: *Ssa, gpa: Allocator, ir: *const Ir, ctx: anytype) Allocator.
         const from = doom[@backingInt(block)].from;
         w.dead_start = if (from != no_tie) 2 * from + 1 else null;
         arms.enter(k);
-        const term_pos = 2 * (b.start + b.len) + 1;
-        const term_data = datas[@backingInt(b.term.inst)];
-        const cond: ?Inst.Index = if (b.term.tag == .branch) branchCond(ir, b.term).toIndex() else null;
-        // The condition a `not` negates may be fused into the branch with
-        // it (`plan`).
-        const negated: ?Inst.Index = if (cond) |c| if (tags[@backingInt(c)] == .not) datas[@backingInt(c)].ty_op.operand.toIndex() else null else null;
         for (b.start..b.start + b.len) |i| {
             const inst = insts[i];
-            const p: u32 = @intCast(2 * i + 2);
+            const p = valuePos(i);
             w.def[@backingInt(inst)] = p;
             w.end[@backingInt(inst)] = p;
             born[@backingInt(inst)] = if (tags[@backingInt(inst)] == .block) no_tie else p;
-            w.pos = if ((cond != null and cond.? == inst) or (negated != null and negated.? == inst)) term_pos else p;
-            forEachOperand(ir, inst, &w);
         }
-        w.pos = term_pos;
-        switch (b.term.tag) {
-            .jump, .branch => if (tags[@backingInt(b.term.inst)] == .br) {
-                w.use(term_data.br.operand);
-                // The `br` writes the block's result.
-                const blk = @backingInt(term_data.br.block_inst);
+        f.blockUses(ir, block, &w);
+        if (tags[@backingInt(b.term.inst)] == .br) switch (b.term.tag) {
+            // The `br` writes the block's result.
+            .jump, .branch => {
+                const blk = @backingInt(datas[@backingInt(b.term.inst)].br.block_inst);
+                const term_pos = 2 * (b.start + b.len) + 1;
                 w.end[blk] = @max(w.end[blk], term_pos);
                 born[blk] = @min(born[blk], term_pos);
-            } else if (b.term.tag == .branch) w.use(term_data.pl_op.operand),
-            .switch_br => w.use(term_data.pl_op.operand),
-            .ret => w.use(term_data.un_op),
-            .fallthrough, .noreturn, .unreach => {},
-        }
+            },
+            else => {},
+        };
     }
     for (f.values.items(.inst)) |inst| {
         const i = @backingInt(inst);
@@ -2518,6 +2508,32 @@ const LiveWalk = struct {
         w.end[inst] = @max(w.end[inst], end);
     }
 };
+
+/// Calls `ctx.use(ref)` for each operand that the values of `block` and
+/// its terminator read, with `ctx.pos` the position that reads it.
+pub fn blockUses(f: *const Ssa, ir: *const Ir, block: Block.Index, ctx: anytype) void {
+    const datas = ir.instructions.items(.data);
+    const tags = ir.instructions.items(.tag);
+    const b = f.blocks.items[@backingInt(block)];
+    const term_pos = 2 * (b.start + b.len) + 1;
+    const term_data = datas[@backingInt(b.term.inst)];
+    const cond: ?Inst.Index = if (b.term.tag == .branch) branchCond(ir, b.term).toIndex() else null;
+    // The condition a `not` negates may be fused into the branch with
+    // it (`plan`).
+    const negated: ?Inst.Index = if (cond) |c| if (tags[@backingInt(c)] == .not) datas[@backingInt(c)].ty_op.operand.toIndex() else null else null;
+    for (f.values.items(.inst)[b.start..][0..b.len], b.start..) |inst, i| {
+        ctx.pos = if ((cond != null and cond.? == inst) or (negated != null and negated.? == inst)) term_pos else valuePos(i);
+        forEachOperand(ir, inst, ctx);
+    }
+    ctx.pos = term_pos;
+    switch (b.term.tag) {
+        .jump => if (tags[@backingInt(b.term.inst)] == .br) ctx.use(term_data.br.operand),
+        .branch => ctx.use(branchCond(ir, b.term)),
+        .switch_br => ctx.use(term_data.pl_op.operand),
+        .ret => ctx.use(term_data.un_op),
+        .fallthrough, .noreturn, .unreach => {},
+    }
+}
 
 /// Calls `ctx.use(ref)` for each operand of the value `inst` (not for a
 /// terminator's operands, nor for the bodies a `block` or `loop` holds).

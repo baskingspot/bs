@@ -3140,14 +3140,14 @@ fn exemptArgs(cg: *CodeGen) Error!void {
         arms: *const Ssa.DeadArms,
         start: u32,
         pos: u32,
-        own: u32,
         const Self = @This();
-        pub fn use(c: Self, ref: Ref) void {
+        pub fn use(c: *Self, ref: Ref) void {
             const v = @backingInt(ref.toIndex() orelse return);
             const l = c.cg.ssa.live.slice();
             if (l.items(.reg2)[v] != 0) return;
-            const own = if (l.items(.end)[v] == c.pos) c.own else 0;
-            if (c.arms.crossed(c.cg.ssa.clobbers.items, @max(c.start, l.items(.def)[v]), c.pos, own)) l.items(.reg2)[v] = 1;
+            const counts = c.cg.ssa.clobbers.items;
+            const own = if (l.items(.end)[v] == c.pos) counts[c.pos][1] - counts[c.pos - 1][1] else 0;
+            if (c.arms.crossed(counts, @max(c.start, l.items(.def)[v]), c.pos, own)) l.items(.reg2)[v] = 1;
         }
     };
     // `reg2` is free until `Ssa.plan`: 0 marks a candidate, 1 one that
@@ -3158,14 +3158,11 @@ fn exemptArgs(cg: *CodeGen) Error!void {
     var arms: Ssa.DeadArms = try .init(cg.gpa, f);
     defer arms.deinit(cg.gpa);
     for (f.layout.items, 0..) |block, k| {
-        const b = f.blocks.items[@backingInt(block)];
         arms.enter(k);
         const from = f.doom.items[@backingInt(block)].from;
         if (from == Ssa.no_tie) continue;
-        for (f.blockInsts(block), b.start..) |inst, idx| {
-            const q = Ssa.valuePos(idx);
-            Ssa.forEachOperand(ir, inst, Uses{ .cg = cg, .arms = &arms, .start = 2 * from + 1, .pos = q, .own = cl[q][1] - cl[q - 1][1] });
-        }
+        var uses: Uses = .{ .cg = cg, .arms = &arms, .start = 2 * from + 1, .pos = 0 };
+        f.blockUses(ir, block, &uses);
     }
     var n: usize = 0;
     for (cg.arg_hints.items) |h| {
