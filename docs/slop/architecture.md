@@ -725,7 +725,7 @@ raises the quota as `@setEvalBranchQuota` does. Exceeding it aborts, and
 the walker re-runs the call and reports it.
 
 **Memoization.** The evaluator sits behind the memo: memoizable calls are
-memoized as before, whichever tier ran them. The lowering itself runs the
+memoized, whichever tier ran them. The lowering itself runs the
 memoizable comptime calls in the body (it refuses non-memoizable ones),
 including ones on branches the walker has not taken, under the laziness
 rule (they cannot resolve a declaration, number an error, or report an
@@ -1569,7 +1569,7 @@ backend does, not scalarized. The split has three parts:
   before emitting an operation on whole vectors (`vectorNative`: runtime
   code only, not comptime blocks or bodies for the comptime evaluator, at
   least one runtime operand, no undefined elements, which the scalar
-  path folds). Everything it answers false for is scalarized as before:
+  path folds). Everything it answers false for is scalarized:
   each element is extracted (`array_elem_val`, or folded when
   comptime-known), the scalar operation is analyzed with its usual
   safety checks, and the results are reassembled with `aggregate_init`.
@@ -1782,7 +1782,7 @@ build, the passes, and the debug info treat them as Sema's inline calls
   not all inlined is not inlinable itself, so only leaves and functions
   that become leaves inline, but for calls of `std.lang.returnError` (an
   error return trace's push): the address it records is in the inlined
-  copy, which maps to the callee's line and name as before (see "What
+  copy, which maps to the callee's line and name (see "What
   users see"), so `std.math.add`, `sub` and ArrayList's `addOrOom`
   inline; every decision reads the callee's own IR, the same in every
   build and schedule.
@@ -4010,8 +4010,8 @@ executable, which has no `__unwind_info`.
   0 over the rest, merging runs of 0. A DWARF-mode encoding gets its
   FDE's offset in `__eh_frame` in the low 24 bits in the write pass;
   the count pass uses the bare mode, which takes the same branches, so
-  both passes count the same entries. Without records the pages are
-  as before.
+  both passes count the same entries.
+
 **Debug info.** The link drops the objects' `__DWARF`, so C frames unwind
 and show their symbols without lines. If they get lines, bs rewrites their
 DWARF into the dSYM (decided, not built).
@@ -4047,6 +4047,11 @@ test/link_input/macho_*.c for aarch64-macos and `zig ar
 MachOInput.zig's tests embed the results, so they run on Linux too. The
 test module adds those imports; bs itself does not depend on them.
 
+**One path for both formats.** Emit's `inputs` is a union of an `ElfInput`
+and a `MachOInput`, picked by the target, so `pullInputs`, the resolver
+and `externTarget` serve both. On aarch64-macos every name nothing
+defines is a libSystem import, as ld64 binds it.
+
 **C sources** on
 aarch64-macos compile through upstream's Clang with upstream's flags
 (`CSource.Options.macos`: the `aarch64-macos` triple and bs's CPU,
@@ -4068,33 +4073,6 @@ atom. translate-c takes aarch64-macos too (the same query, headers and
   `build-lib` does: a `__.SYMDEF` index (every external symbol that is
   defined or COMMON, private externals too) and `#1/<n>` member names padded
   so that every member's contents start 8-aligned, which ld64 requires.
-
-**Wired in (2026-11-05).** Emit's `inputs` is a union of an `ElfInput`
-and a `MachOInput`, picked by the target, so `pullInputs`, the
-resolver and `externTarget` serve both; on aarch64-macos every name
-nothing defines is a libSystem import, as ld64 binds it. C sources on
-aarch64-macos compile through upstream's Clang with upstream's flags
-(`CSource.Options.macos`: the `aarch64-macos` triple and bs's CPU,
-`-mmacos-version-min`, `-fPIE -fPIC`, libSystem's headers from
-`any-darwin-any`, libc always on; for the native target the SDK's, as
-decision 1's *as built* says). A C `main` with no Zig entry is the
-executable's entry, through an alias when it sits inside its section's
-atom. translate-c takes aarch64-macos too (the same query, headers and
-`link_libc`); its output matches upstream's byte for byte.
-
-The other direction, bs's own relocatable output, is new:
-- `src/link/MachOObject.zig` writes MH_OBJECT for `build-obj` and
-  static libraries from the same Atoms as an executable (its header
-  comment has the sections, symbols and relocations). Objects carry no
-  DWARF yet, so Zig frames in a library linked from them have symbols
-  but no lines.
-- `Archive.writeDarwin` writes the static library as upstream's
-  `build-lib` does: a `__.SYMDEF` index (every external symbol that is
-  defined or COMMON, private externals too) and `#1/<n>` member names padded
-  so that every member's contents start 8-aligned, which ld64 requires.
-- ld64 (through clang), upstream zig and bs itself link both and run
-  the result on the Mac; libvaxis's `bs build test` runs all 48 steps
-  and the same 232 of 237 tests as upstream.
 - `build-lib -dynamic` links an MH_DYLIB through MachO.zig
   (`Options.dylib`): the executable's layout without __PAGEZERO, LC_MAIN
   and LC_LOAD_DYLINKER, an LC_ID_DYLIB from `-install_name` (else the
@@ -4287,7 +4265,7 @@ The other direction, bs's own relocatable output, is new:
   - *Only the link knows.* Analysis, CodeGen, the manifest and the packs go
     on with bs's code, and `Atom.Swaps` replaces atoms by index as the link
     reads them (`Elf.AtomSlice`, `Pack.LinkAtoms`). So what resolves to
-    compiler_rt (exports, objects, libc) is decided as before. A swapped
+    compiler_rt (exports, objects, libc) does not change. A swapped
     atom keeps its key and name, and has nothing to relocate.
   - *A function's code is one blob* with what it reaches: its constants and
     the compiler_rt functions it calls, their references resolved. LLVM
@@ -5059,7 +5037,7 @@ of an object or library needs besides the atoms is in the manifest:
   symbol's, a NUL and the flags as a digit, so a change in flags alone is
   a changed reference. A lazy build falls back when the imports of the
   live nodes change, flags included (`checkLinkInputs`, as for externs),
-  or exports change (as before), so the manifest's lists stay right
+  or exports change, so the manifest's lists stay right
   without a log record for them.
 - `ElfObject.linkInput` takes the numbered input `Elf.linkInput` takes;
   an import's number gets the value 0. With no entry, `Elf` ignores
@@ -5215,7 +5193,7 @@ records only what changed, and links from the manifest.
   recorded edges. The walk starts at the roots and at the cone's nodes
   that an assumed node names (`entries`), as if that node had been
   walked; a red declaration that an assumed node refers to has its data
-  lowered again as before (`data_refs`). On zls with a body edit in
+  lowered again (`data_refs`). On zls with a body edit in
   Server.zig, 465 of 72,210 nodes are walked. Recording finds what is
   reached now (`Incremental.reachedNow`): what the walk visited, plus
   what the nodes it left to analysis and the written nodes reach over
@@ -5374,7 +5352,7 @@ records only what changed, and links from the manifest.
   of a generic declaration that kept those passes as one
   (test/run/edit_coerced_generic.zig).
 - `BS_CACHE_VERIFY` compares a full build with the edit build's manifest
-  as before, and also requires the full build's nodes to be neither
+ , and also requires the full build's nodes to be neither
   `stale` nor, with atoms, `unlinked` there. Nodes only in the edit
   build's manifest count only if they are linked.
 - `bs test` skips `populateTestFunctions` in a lazy build,
@@ -6580,9 +6558,10 @@ of their headers, and a Zig edit. `--verbose-cc` prints the command lines, which
 equal upstream's for the same CPU.
 
 ### Libraries, objects and programs of C
+
 - **Relocatable links** (`build-obj` with object inputs or C sources;
   `link/ElfMerge.zig`), as upstream's `flushObject`:
-  the Zig object (written by `ElfObject` as before), then the object
+  the Zig object (written by `ElfObject`), then the object
   inputs, then the C objects, merged as `ld -r` merges them. Inputs stay
   ELF, not Atoms: sections with the same name (and COMDAT group) are
   concatenated in input order at their alignment, symbols and RELA
@@ -6747,6 +6726,7 @@ equal upstream's for the same CPU.
   which are faster than bs's compiler_rt (memset 25 GB/s against 2.5,
   2026-11-05). On Linux without `-lc` it stays `[unsupported]`, since C has no
   `_start` of its own.
+
 ### C++ and the runtime libraries
 
 - **Arguments**: C++ adds
@@ -6865,6 +6845,7 @@ musl statically, as upstream does.
   or without `-lc`), and with `-lc` musl's headers from the lib
   directory and `-fno-PIC`, without `__GLIBC_MINOR__`. Output matches
   upstream's for stdio, pthread, errno and socket on both targets.
+
 ## Hand-off to upstream zig
 
 `Options.handOff` decides, and upstream zig compiles these:
