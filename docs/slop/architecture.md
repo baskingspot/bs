@@ -7370,17 +7370,19 @@ default, and the opt-in `-fanalyze-unreferenced` was not adopted.
   into the mistakes agents make and checks the location, the facts and the
   fixes.
 
-## ziglint's rules as compile errors (designed and owner-approved 2026-11-07; opt-in through `.bs.zon` since 2026-11-09, through `.bs.zon` alone since 2026-11-14)
+## ziglint's rules as compile errors
+
+**Lint is off.** Only `zig build -Dlint` builds a bs that enforces it (owner,
+2026-12-23), and it comes back later. This section says how it works then.
 
 bs reports ziglint 0.8.1's rules as compile errors in the own files of
 a project that asks for them, never in std or dependencies: a project
 turns lint on, and configures it, with the `lint` section of a
 `.bs.zon` (owner, 2026-11-14). A `.ziglint.zon` is ziglint's and turns
-nothing on: from 2026-11-09 until then it did when the `.bs.zon` had no
-`lint` section, which linted projects such as fastmem that keep one for
-ziglint, and lint was on by default for a day before that. The
+nothing on: reading it linted projects such as fastmem that keep one for
+ziglint alone. The
 design, its rule-by-rule placement and the owner's decisions are in
-docs/slop/ziglint-in-bs.md. What is built:
+docs/slop/ziglint-in-bs.md.
 
 - **Config** (`src/lint/Config.zig`). Discovery walks up from the root
   module's root source file (`bs test`: the module under test's;
@@ -7412,7 +7414,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   hybrid rules' type questions (Z006, Z012, Z015, Z023, Z032, Z033). What
   another file would answer (a member of an imported `.zig` file) takes
   ziglint's syntactic fallback; on the projects bs was compared with
-  ziglint on, until 2026-11-08, that left no difference. It runs every rule,
+  ziglint on, that left no difference. It runs every rule,
   whatever the config, and applies `// ziglint-ignore:` comments, so its
   findings depend only on the file's contents and base name. A covered
   file the build lowers is linted in the lowering worker, from the same
@@ -7480,11 +7482,9 @@ docs/slop/ziglint-in-bs.md. What is built:
   signature (`Incremental.lint_sig`, the donor's `lintsig` file). So
   worktrees of one project share donors, and a build that covers no file
   takes any.
-- Cost on bs's own build (`bs build-exe` of src/main.zig, ReleaseFast
-  bs, 2026-11-07): the pass costs about 2.2 times the parse of a file
-  (104 ms over bs's 79 `src` files on one thread), spread over the
-  lowering workers: the cold frontend went from 231 to 265 ms (median of
-  3) of a 4.1 s build. An edit build's lint step is 0.1 ms; without a
+- **Cost**: the pass takes about 2.2 times the parse of a file, spread over
+  the lowering workers. The cold frontend of bs's own build went from 231 to
+  265 ms of 4.1 s (2026-11-07). An edit build's lint step is 0.1 ms; without a
   config nothing runs but discovery's few `access` calls.
 
 ## Deliberate differences from upstream
@@ -7554,6 +7554,8 @@ computes the right one instead of copying the bug:
   an out-of-bounds write; the corpus marks the step as expected to
   fail (tools/corpus/manifest.json).
 
+### Where upstream supports more
+
 Where upstream supports more than bs generates code for, bs narrows
 the choice instead of failing:
 
@@ -7601,8 +7603,8 @@ the choice instead of failing:
   upstream's `resolveTargetQuery` does). The host's CPU is clamped by
   removing SVE and SME (`cpu.clampAarch64`), so that a build on an SVE
   host is the build bs measured before SVE CPUs were accepted. An explicit model or feature list (upstream's syntax) is
-  accepted as upstream resolves it, SVE and SME included (until
-  2026-11-14 one with them was refused). bs's code stays NEON, as its
+  accepted as upstream resolves it, SVE and SME included.
+  bs's code stays NEON, as its
   x86_64 code stays SSE under AVX models; what an SVE CPU changes is
   upstream's: `builtin.cpu`, std's 256-bit `suggestVectorLength` (bs
   lowers those vectors as it lowers any wider than a register), the
@@ -7625,6 +7627,13 @@ the choice instead of failing:
   (`Sema.atomicElemType`), and lowered with `lock cmpxchg16b`
   (`codegen/x86_64/atomic128.zig`).
 
-## Known regressions and limitations
+## Known defects
 
-None at present.
+- On glibc older than 2.34, C and C++ constructors do not run in a bs
+  executable ("Linking glibc").
+- The donor key leaves out `-lc`, `-lc++` and `-lunwind`, so a first build
+  that replays a donor can accept `extern "c++"` without `-lc++`, or report an
+  undefined symbol instead of the missing option ("Edit builds: replaying
+  cached results").
+- An error in an edit build has no `ref:` frame for a caller loaded from the
+  cache ("The diagnostic record").
