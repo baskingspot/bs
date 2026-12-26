@@ -519,8 +519,10 @@ pub fn ownMemDefined(zcu: *const Zcu, object: bool) OwnMem {
 
 /// A first guess at `ownMemDefined` before analysis, from the ZIR of the
 /// files outside the zig lib directory: an `export` declaration of the
-/// name, or the name as a string literal (`@export(f, .{ .name =
-/// "memcpy" })`). A wrong guess costs a second build, not correctness.
+/// name, or the name as a string literal in a file that uses `@export` or
+/// declares the name (`symbol(&memcpy, "memcpy")`). In others, such as a
+/// compiler's, the string names a function to call. A wrong guess costs a
+/// second build, not correctness.
 pub fn predictOwnMem(fe: *const Frontend, object: bool) OwnMem {
     if (object) return .all;
     var m: OwnMem = .{};
@@ -529,14 +531,20 @@ pub fn predictOwnMem(fe: *const Frontend, object: bool) OwnMem {
         const zir = &fe.file(@fromBackingInt(@intCast(i))).zir;
         // Such a build fails before it generates anything.
         if (zir.hasCompileErrors()) continue;
+        var strings: OwnMem = .{};
+        var names: OwnMem = .{};
         for (zir.instructions.items(.tag), zir.instructions.items(.data), 0..) |tag, data, inst| switch (tag) {
-            .str => m.add(data.str.get(zir.*)),
+            .str => strings.add(data.str.get(zir.*)),
+            .@"export" => names = .all,
             .declaration => {
                 const d = zir.getDeclaration(@fromBackingInt(@intCast(inst)));
-                if (d.linkage == .@"export") m.add(zir.nullTerminatedString(d.name));
+                const name = zir.nullTerminatedString(d.name);
+                names.add(name);
+                if (d.linkage == .@"export") m.add(name);
             },
             else => {},
         };
+        m = @bitCast(@as(u2, @bitCast(m)) | (@as(u2, @bitCast(strings)) & @as(u2, @bitCast(names))));
     }
     return m;
 }

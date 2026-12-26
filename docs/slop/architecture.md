@@ -4239,9 +4239,11 @@ atom. translate-c takes aarch64-macos too (the same query, headers and
     set is fixed per compilation, and the store keys and donors mix it in
     (`Incremental.setOwnMem`) and the manifest records it (`own_mem`,
     (`own_mem`): a manifest of another set does not replay. The guess is
-    the last build's manifest, else `Emit.predictOwnMem`: an `export`
-    declaration of the name, or the name as a string literal, in a file
-    outside the zig lib directory. After analysis `Emit.ownMemDefined`
+    the last build's manifest, else `Emit.predictOwnMem`: in a file
+    outside the zig lib directory, an `export` declaration of the name, or
+    the name as a string literal where the file also uses `@export` or
+    declares the name. (Any literal counted before, so compilers, which call
+    the function by its name, built twice.) After analysis `Emit.ownMemDefined`
     takes the set from `Zcu.exports` (any linkage); when it differs, the
     compilation builds again with it (`error.OwnMemRerun`, once). A lazy
     edit build does not run the exports it keeps, so a program with a
