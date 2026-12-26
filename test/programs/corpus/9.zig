@@ -7366,3 +7366,26 @@ pub const case_5801 = .{ struct {
         return comptime open(@fromBackingInt(9)) + @as(u8, 10) * open(.b);
     }
 }.start, 23 };
+
+// lnako: functions that return each other's errors, one of them `anyerror`.
+pub const case_6403 = .{ struct {
+    fn check(n: u8) anyerror!void {
+        if (n == 0) return error.Zero;
+    }
+    fn first(n: u8) !u8 {
+        if (n == 200) return error.Large;
+        const v = try wrap(n - 1);
+        return v;
+    }
+    fn wrap(n: u8) !u8 {
+        return second(n);
+    }
+    fn second(n: u8) !u8 {
+        try check(n);
+        return first(n);
+    }
+    pub fn start() u8 {
+        _ = first(3) catch |e| return if (e == error.Zero) 42 else 1;
+        return 2;
+    }
+}.start, 42 };

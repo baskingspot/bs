@@ -179,6 +179,7 @@ pub const Family = enum {
     optional_default,
     inferred,
     unread,
+    mutual,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -343,6 +344,7 @@ pub const Family = enum {
             .optional_default => OptionalDefault,
             .inferred => Inferred,
             .unread => Unread,
+            .mutual => Mutual,
         };
     }
 
@@ -7923,6 +7925,50 @@ const Accessed = packed struct(u8) {
         // A null break still reaches the code after the switch.
         if (r.arms == .captures) count += 1 + 2;
         try w.print("    return if (steps == {d}) 42 else 7;\n}}\n", .{count});
+        return single(a, &source, 42);
+    }
+};
+
+// lnako's interpreter functions call each other, and one of them returns
+// `anyerror`: its inferred error set is that, and needs no other function's.
+const Mutual = packed struct(u5) {
+    /// The function that `main` calls has the `anyerror`.
+    outer: bool,
+    wrapped: bool,
+    pointer: bool,
+    caught: bool,
+    /// The call of the other function comes before the `anyerror`.
+    early: bool,
+
+    fn render(r: Mutual, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("fn check(n: u8) anyerror!void {\n    if (n == 0) return error.Zero;\n    if (n == 9) return error.Nine;\n}\n");
+        if (r.pointer) try w.writeAll("var hook: *const fn (u8) anyerror!void = &check;\n");
+        const check = if (r.pointer) "hook(n)" else "check(n)";
+        const handler = if (r.caught) " catch |e| return e" else "";
+        const attempt = if (r.caught) "" else "try ";
+        const next = if (r.wrapped) "wrap" else "second";
+        if (r.wrapped) try w.writeAll("fn wrap(n: u8) !u8 {\n    return second(n);\n}\n");
+        // The one with `anyerror` returns the other's result as it is; the
+        // other one looks for an error, which needs the first one's set.
+        const names = if (r.outer) [_][]const u8{ "first", next, "second", "first" } else [_][]const u8{ "second", "first", "first", next };
+        const step = if (r.outer) [_][]const u8{ " - 1", "" } else [_][]const u8{ "", " - 1" };
+        try w.print("fn {s}(n: u8) !u8 {{\n", .{names[0]});
+        if (r.early) try w.print("    if (n != 0 and n != 9) return {s}(n{s});\n", .{ names[1], step[0] });
+        try w.print("    {s}{s}{s};\n", .{ attempt, check, handler });
+        try w.print("    return {s};\n}}\n", .{if (r.early) "1" else try a.print("{s}(n{s})", .{ names[1], step[0] })});
+        try w.print("fn {s}(n: u8) !u8 {{\n    if (n == 200) return error.Large;\n", .{names[2]});
+        if (!r.outer) try w.writeAll("    if (n == 0) return error.Zero;\n");
+        try w.print("    const v = {s}{s}(n{s}){s};\n    return v;\n}}\n", .{ attempt, names[3], step[1], handler });
+        try w.writeAll(
+            \\pub fn main() u8 {
+            \\    if (first(3)) |_| return 1 else |e| if (e != error.Zero) return 2;
+            \\    if (first(12)) |_| return 3 else |e| if (e != error.Nine) return 4;
+            \\    return 42;
+            \\}
+            \\
+        );
         return single(a, &source, 42);
     }
 };

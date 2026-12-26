@@ -58,7 +58,7 @@ An installed bs builds all of it when there is one (owner, 2026-12-24): after an
 
 These run on their own:
 
-- `zig build test-generated` (`just generated`) checks 15,232 generated programs, first with upstream, then with bs, each as one test executable. It takes about 55 s.
+- `zig build test-generated` (`just generated`) checks 15,264 generated programs, first with upstream, then with bs, each as one test executable. It takes about 55 s.
 - `zig build test-macos` runs `test/run`'s programs, C, Objective-C and the cache on a Mac.
 - `tools/conformance/whole.py zig-out/bin/bs` compares upstream's `test/behavior.zig`, or std's tests with `--std`, test by test.
 - `tools/conformance/run.py --bs zig-out/bin/bs` runs the other conformance measures, compile errors among them.

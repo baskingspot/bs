@@ -154,6 +154,11 @@ comptime_field_ptrs: std.AutoHashMapUnmanaged(Index, void),
 /// The errors `func` returns so far, for its inferred error set; published
 /// to `Zcu.inferred_errors` when its analysis ends. Arena-allocated.
 ies_names: std.ArrayList(InternPool.String),
+/// Other functions whose inferred error sets `func`'s includes, with where
+/// it took each in. As upstream, they are resolved when the body's analysis
+/// ends, and not at all if `func`'s set is `anyerror`: functions that call
+/// each other are no dependency loop then. Arena-allocated.
+ies_funcs: std.array_hash_map.Auto(Index, struct { src: Src, file: u32 }),
 /// `runtimeDummy`'s instruction for each type, in the arena.
 runtime_dummies: std.AutoHashMapUnmanaged(Index, Ref),
 /// Whether `func`'s inferred error set took in `anyerror`.
@@ -1148,6 +1153,7 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .init_field = .{},
         .comptime_field_ptrs = .empty,
         .ies_names = .empty,
+        .ies_funcs = .empty,
         .runtime_dummies = .empty,
         .ies_anyerror = false,
         .bool_vector_inits = .empty,
@@ -2192,6 +2198,7 @@ pub fn analyzeFuncBody(zcu: *Zcu, func_index: Index) CompileError!Ir {
         error.ComptimeBreak, error.ComptimeReturn => unreachable,
         else => |e| return e,
     };
+    try sema.resolveInferredErrors(&block);
     // Even without tracing (compiler_rt), `.auto` callees may push, unless
     // no module traces (upstream's `any_error_tracing`).
     if (sema.has_error_trace and fn_ty.cc != .auto and fn_ty.cc != .naked and has_std and zcu.fe.any_error_tracing) try sema.setupErrorReturnTrace(&block, last_arg_index);
@@ -4949,7 +4956,7 @@ fn analyzeRet(sema: *Sema, b: *Block, operand_in: Ref, src: Src, operand_src: Sr
         return err;
     }
     if (b.is_comptime) return sema.fail(b, src, "function called at runtime cannot return value at comptime", .{});
-    try sema.recordInferredErrors(b, src, operand);
+    try sema.recordInferredErrors(src, operand);
     const n_errors = sema.zcu.errors.items.len;
     const coerced = sema.coerceCtx(b, sema.fn_ret_ty, operand, operand_src, .{ .ret = sema.func }) catch |err| {
         // Such as a `try` in a comptime loop of a function that returns
@@ -8978,7 +8985,7 @@ fn currentRetTy(sema: *Sema, block: *Block) Index {
     return sema.fn_ret_ty;
 }
 
-fn recordInferredErrors(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError!void {
+fn recordInferredErrors(sema: *Sema, src: Src, operand: Ref) CompileError!void {
     if (sema.func == .none) return;
     const ret = sema.ip.indexToKey(sema.fn_ret_ty);
     if (ret != .error_union_type) return;
@@ -8989,7 +8996,7 @@ fn recordInferredErrors(sema: *Sema, block: *Block, src: Src, operand: Ref) Comp
         .error_union_type => |e| e.error_set_type,
         else => return,
     };
-    try sema.addInferredErrors(block, src, set);
+    try sema.addInferredErrors(src, set);
 }
 
 /// Whether `ty` is the inferred error set of the function being analyzed.
@@ -9009,11 +9016,30 @@ fn failOwnIes(sema: *Sema, block: *Block, src: Src) CompileError {
 
 /// Adds the errors of `set` to the current function's inferred error set;
 /// `anyerror` makes it `anyerror`.
-fn addInferredErrors(sema: *Sema, block: *Block, src: Src, set: Index) CompileError!void {
-    const names = (try sema.errorSetNames(block, src, set)) orelse {
-        if (!sema.isOwnIes(set)) sema.ies_anyerror = true;
-        return;
-    };
+fn addInferredErrors(sema: *Sema, src: Src, set: Index) CompileError!void {
+    switch (sema.ip.indexToKey(set)) {
+        .error_set_type => |names| try sema.addInferredNames(names),
+        .inferred_error_set_type => |func| if (func != sema.func) {
+            const gop = try sema.ies_funcs.getOrPut(sema.arena, func);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .src = src, .file = sema.file };
+        },
+        else => sema.ies_anyerror = true,
+    }
+}
+
+/// Adds the errors of `ies_funcs` at the end of the function's body.
+fn resolveInferredErrors(sema: *Sema, block: *Block) CompileError!void {
+    const file = sema.file;
+    defer sema.file = file;
+    for (sema.ies_funcs.keys(), sema.ies_funcs.values()) |func, at| {
+        if (sema.ies_anyerror) return;
+        sema.file = at.file;
+        const set = try sema.intern(.{ .inferred_error_set_type = func });
+        if (try sema.errorSetNames(block, at.src, set)) |names| try sema.addInferredNames(names) else sema.ies_anyerror = true;
+    }
+}
+
+fn addInferredNames(sema: *Sema, names: []const InternPool.String) !void {
     outer: for (names) |n| {
         for (sema.ies_names.items) |existing| if (existing == n) continue :outer;
         try sema.ies_names.append(sema.arena, n);
@@ -10161,7 +10187,7 @@ fn tupleField(sema: *Sema, block: *Block, tuple: Ref, index: u32) CompileError!R
 fn errorSetCoercible(sema: *Sema, block: *Block, src: Src, src_ty: Index, dest_ty: Index) CompileError!bool {
     if (dest_ty == .anyerror_type) return true;
     if (sema.isOwnIes(dest_ty)) {
-        try sema.addInferredErrors(block, src, src_ty);
+        try sema.addInferredErrors(src, src_ty);
         return true;
     }
     // Another function's inferred set without names is `anyerror`.
@@ -18096,10 +18122,7 @@ fn errSetIsEmpty(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!b
             try sema.bcRequire(sema.zcu.funcs.get(func) == .done);
             try sema.pushDep(src, .{ .func_ies = func });
             defer sema.popDep();
-            break :blk (sema.zcu.ensureFuncIes(func) catch |err| switch (err) {
-                error.DependencyLoop => return false,
-                else => |e| return e,
-            }) orelse return false;
+            break :blk (sema.zcu.ensureFuncIes(func) catch |err| return sema.depLoop(block, src, err)) orelse return false;
         },
         else => return false,
     };
@@ -22356,7 +22379,7 @@ fn declaredFunc(sema: *Sema, block: *Block, src: Src, func: Index) CompileError!
 /// runs them as comptime calls, which upstream's are.
 fn tailRet(sema: *Sema, block: *Block, src: Src, callee_ty: Index, call: Ref) CompileError!Ref {
     if (block.inlining != null) try sema.checkTailResult(block, src, call);
-    try sema.recordInferredErrors(block, src, call);
+    try sema.recordInferredErrors(src, call);
     const result = try sema.coerceCtx(block, sema.fn_ret_ty, call, src, .{ .ret = sema.func });
     const owner_ty = try sema.typeOfWithIes(.fromInterned(sema.func));
     if (callee_ty != owner_ty)
