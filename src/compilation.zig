@@ -165,6 +165,7 @@ fn donorOptions(opts: *const options.Options, main_is_std: bool) u64 {
             .test_no_exec,
             .error_format,
             .stack_size,
+            .max_page_size,
             .header_pad,
             .macos_sdk,
             .exe_dynamic,
@@ -425,6 +426,7 @@ pub const Job = struct {
         i.check = env.get("BS_CACHE_CHECK") != null;
         i.donors = !std.mem.eql(u8, env.get("BS_CACHE_DONOR") orelse "", "off");
         i.stack_size = job.opts.stack_size;
+        i.max_page_size = job.opts.max_page_size;
         i.header_pad = job.opts.header_pad;
         i.strip = job.opts.strip;
         i.entry_name = job.opts.entry;
@@ -1227,6 +1229,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     emit.install_name = opts.install_name;
     if (opts.version) |v| emit.dylib_version = @as(u32, @intCast(@min(v.major, 0xffff))) << 16 | @as(u32, @intCast(@min(v.minor, 0xff))) << 8 | @as(u32, @intCast(@min(v.patch, 0xff)));
     emit.stack_size = opts.stack_size;
+    emit.max_page_size = opts.max_page_size;
     emit.header_pad = opts.header_pad;
     emit.macos_min = opts.macos_version.min;
     emit.macos_sdk = opts.macos_sdk;

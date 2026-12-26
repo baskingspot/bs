@@ -116,6 +116,8 @@ check_failed: std.atomic.Value(bool),
 /// `--stack`, for a relink; part of the command line that keys the
 /// compilation.
 stack_size: u64,
+/// `-z max-page-size`, as `stack_size`.
+max_page_size: ?u64,
 /// `-headerpad` and `-headerpad_max_install_names`, as `stack_size`.
 header_pad: MachO.HeaderPad,
 /// `-fstrip`: relinks link no debug info.
@@ -276,6 +278,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .check = false,
         .check_failed = .init(false),
         .stack_size = 16 * 1024 * 1024,
+        .max_page_size = null,
         .header_pad = .default,
         .strip = false,
         .output = .exe,
@@ -911,6 +914,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         .diag = &diag,
         .comp_dir = cwd,
         .stack_size = inc.stack_size,
+        .max_page_size = inc.max_page_size,
         .strip = inc.strip,
     };
     const symbols: ElfObject.Symbols = .{ .exports = exports.items, .imports = imports.items };
@@ -1479,6 +1483,7 @@ fn linkWithObjects(
         .diag = &diag,
         .comp_dir = cwd,
         .stack_size = inc.stack_size,
+        .max_page_size = inc.max_page_size,
         .strip = inc.strip,
         .local_symbols = try std.mem.concat(arena, Elf.LocalSymbol, &.{ converted.symbols, try Emit.aliasSymbols(arena, exports, rt) }),
         .input_sections = converted.sections,
