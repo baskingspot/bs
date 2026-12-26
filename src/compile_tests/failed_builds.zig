@@ -167,6 +167,28 @@ test "a build keeps the output only if no other wrote it since" {
     }.check);
 }
 
+test "an output that cannot be written is an error, of a first build and of an edit" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const options: Project.Options = .{ .verify = false };
+            for ([_]u8{ 1, 2 }) |value| {
+                try write(p, "m.zig", value);
+                try p.delete("out");
+                var faults: Faults = .init(.fail, 0);
+                faults.only = .{ .op = "dirCreateFile", .path = "out" };
+                p.io = faults.install(p.threaded.io());
+                try p.expectErrors("m.zig", options, try p.arena.print("error[link-failed]: unable to link '{s}': NoSpaceLeft\n", .{try p.at("out")}));
+                p.io = null;
+                if (value == 2) try p.expectLog("cache: replayed ");
+                try expectRuns(p, options, value);
+            }
+            // The link would replace the device, which root may.
+            try p.tmp.dir.symLink(p.threaded.io(), "/dev/null", "null", .{});
+            try p.expectErrors("m.zig", .{ .output = "null" }, "null': it is not a regular file\n");
+        }
+    }.check);
+}
+
 test "an edit that the cache failed to record is undone" {
     try with(struct {
         fn check(p: *Project) !void {

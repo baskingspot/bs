@@ -1933,8 +1933,8 @@ fn swaps(emit: *Emit, arena: Allocator, link_atoms: []const Atom, debug: []const
     return s;
 }
 
-/// Links the atoms `finish` prepared into `sub_path`. Returns false, after
-/// printing the error, if the link failed.
+/// Links the atoms `finish` prepared into `sub_path`. Returns false, with
+/// `link_diagnostic`, if the link failed.
 pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
     var diag: Elf.Diagnostic = .{};
     // Source paths are as the compiler opened them, relative to the cwd.
@@ -1949,7 +1949,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
             image.* = MachOObject.emit(emit.gpa, emit.atoms.items, options) catch |err| break :memory err;
         } else MachOObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
         result catch |err| {
-            try emit.linkFailed(err, diag);
+            try emit.linkFailed(sub_path, err, diag);
             return false;
         };
         return true;
@@ -1991,7 +1991,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
             image.* = MachO.emit(emit.gpa, io, emit.atoms.items, options) catch |err| break :memory err;
         } else MachO.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
         result catch |err| {
-            try emit.linkFailed(err, diag);
+            try emit.linkFailed(sub_path, err, diag);
             return false;
         };
         return true;
@@ -2022,7 +2022,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
             // import a name a changed library no longer defines.
             error.NotInGlibc => {
                 for (imports) |imp| if (!emit.libraryDefines(imp.name)) {
-                    print("error: undefined symbol: {s} (no shared library or glibc defines it)\n", .{imp.name});
+                    emit.link_diagnostic = .{ .code = .@"undefined-symbol", .loc = null, .msg = try emit.allocator().print("undefined symbol: {s} (no shared library or glibc defines it)", .{imp.name}) };
                     break;
                 };
                 return false;
@@ -2060,7 +2060,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         image.* = Elf.emit(emit.gpa, io, atoms, options) catch |err| break :memory err;
     } else Elf.link(emit.gpa, io, dir, sub_path, atoms, options);
     result catch |err| {
-        try emit.linkFailed(err, diag);
+        try emit.linkFailed(sub_path, err, diag);
         return false;
     };
     return true;
@@ -2220,14 +2220,13 @@ fn machoDefines(emit: *Emit, name: []const u8) !bool {
     return emit.libraryDefines(name);
 }
 
-/// Reports link error `err`: one a program can fix as `link_diagnostic`,
-/// the rest on stderr.
-fn linkFailed(emit: *Emit, err: anyerror, diag: Elf.Diagnostic) !void {
+/// Reports link error `err` of `sub_path` as `link_diagnostic`.
+fn linkFailed(emit: *Emit, sub_path: []const u8, err: anyerror, diag: Elf.Diagnostic) !void {
     if (err == error.RelocationOverflow and diag.reloc == .aarch64_branch26) {
         emit.link_diagnostic = try branchRangeDiagnostic(emit.allocator(), diag.atom, emit.symbolName(diag.target.?, diag.addend));
         return;
     }
-    print("error: link failed: {t} (atom '{s}' target {x})\n", .{ err, diag.atom, if (diag.target) |t| @backingInt(t) else 0 });
+    emit.link_diagnostic = .{ .code = .@"link-failed", .loc = null, .msg = try diag.message(emit.allocator(), sub_path, err) };
 }
 
 /// An aarch64 branch whose target is out of its ±128 MiB reach, which

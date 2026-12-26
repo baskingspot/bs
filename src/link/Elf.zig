@@ -384,6 +384,12 @@ pub const Diagnostic = struct {
     addend: i32 = 0,
     /// The input index of the atom, the lowest one if several failed.
     index: ?usize = null,
+
+    /// `err` for the user, who asked for the output `path`.
+    pub fn message(d: Diagnostic, arena: Allocator, path: []const u8, err: anyerror) Allocator.Error![]const u8 {
+        if (d.atom.len == 0) return arena.print("unable to link '{s}': {t}", .{ path, err });
+        return arena.print("unable to link '{s}': {t} (atom '{s}')", .{ path, err, d.atom });
+    }
 };
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
@@ -401,8 +407,8 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
     /// `Options.symbols` does not fit the atoms: wrong lengths, or a
     /// number out of range.
     InvalidSymbols,
-    /// Writing the output file failed, for example because the disk is
-    /// full.
+    NoSpaceLeft,
+    /// Writing the output file failed for another reason.
     WriteFailed,
     /// An input's record is malformed (see `AtomSlice.check`), or an
     /// input section's (`InputSection`).
@@ -2769,12 +2775,10 @@ fn nonAlloc(name: u32, ty: elf.SHT, offset: u64, size: u64) elf.Elf64.Shdr {
     return .{ .name = name, .type = ty, .flags = .{ .shf = .{} }, .addr = 0, .offset = offset, .size = size, .link = 0, .info = 0, .addralign = 1, .entsize = 0 };
 }
 
-/// Maps a positional write's error to the linker's: cancellation passes
-/// through, and every other failure is the write failing, as the raw
-/// `pwrite` loops reported it.
+/// Maps a positional write's error to the linker's.
 pub fn writeError(err: Io.File.WritePositionalError) Error {
     return switch (err) {
-        error.Canceled => error.Canceled,
+        error.Canceled, error.NoSpaceLeft => |e| e,
         else => error.WriteFailed,
     };
 }

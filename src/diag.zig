@@ -100,6 +100,7 @@ pub const Code = enum(u16) {
     // The linkers.
     @"branch-range",
     @"version-script",
+    @"link-failed",
     // ziglint's rules (`lint/`): the rule's ID is in `Diagnostic.rule`.
     style,
     deprecated,

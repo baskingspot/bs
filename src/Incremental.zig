@@ -229,6 +229,9 @@ recording: ?Io.Future(anyerror!Recorded) = null,
 /// An edit build's replay of `prev` (`beginReplay`); the atoms it loaded
 /// point into its packs until `close`.
 replay: ?*Replay = null,
+/// Why a relink failed that a full build could not do either, as when the
+/// disk is full, with `error.LinkFailed`; allocated with `gpa`.
+link_error: ?[]const u8 = null,
 
 /// Opens and locks the directory of the compilation that `args` (the
 /// command line after `bs`) describes, run from the current directory.
@@ -382,6 +385,7 @@ pub fn close(inc: *Incremental) void {
     }
     inc.maintainGlobal();
     if (inc.replay) |r| r.destroy();
+    if (inc.link_error) |e| inc.gpa.free(e);
     if (inc.prev) |*m| m.close(inc.gpa, inc.io);
     inc.global.close(inc.io);
     inc.local.close(inc.io);
@@ -939,8 +943,8 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         // A damaged pack or manifest: build from scratch instead.
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
-            return err;
+            inc.link_error = try diag.message(gpa, sub_path, err);
+            return error.LinkFailed;
         },
     };
     if (input.trusted == null) inc.noteBaseChecked(checked);
@@ -1041,8 +1045,8 @@ fn linkMachO(
         // A damaged pack or manifest: build from scratch instead.
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
-            return err;
+            inc.link_error = try diag.message(gpa, sub_path, err);
+            return error.LinkFailed;
         },
     };
     if (input.trusted == null) inc.noteBaseChecked(checked);
@@ -1441,7 +1445,7 @@ fn linkWithObjects(
             .diag = &diag,
             .local_symbols = converted.symbols,
             .unwind = converted.unwind,
-        }) catch |err| return inc.linkFailed(err, diag);
+        }) catch |err| return inc.linkFailed(sub_path, err, diag);
         if (pack_atoms.trusted == null) inc.noteBaseChecked(.{ m.id, m.pack_id });
         return .{ .atoms = numbered.len + extra.items.len, .gathered = gathered };
     }
@@ -1476,7 +1480,7 @@ fn linkWithObjects(
         .aliases = aliases.items,
         .dynamic = if (glibc != null) &dynamic else null,
     };
-    Elf.linkInput(gpa, io, out_dir, sub_path, with_inputs, options) catch |err| return inc.linkFailed(err, diag);
+    Elf.linkInput(gpa, io, out_dir, sub_path, with_inputs, options) catch |err| return inc.linkFailed(sub_path, err, diag);
     if (pack_atoms.trusted == null) inc.noteBaseChecked(.{ m.id, m.pack_id });
     return .{ .atoms = numbered.len + extra.items.len, .gathered = gathered };
 }
@@ -1701,13 +1705,13 @@ const WithInputs = struct {
 
 /// A link with object inputs that failed: null, saying why, if the pack
 /// or the manifest is damaged or the objects no longer fit it, which a
-/// build then reports.
-fn linkFailed(inc: *const Incremental, err: anyerror, diag: Elf.Diagnostic) anyerror!?Linked {
+/// build then reports. `error.LinkFailed` sets `link_error`.
+fn linkFailed(inc: *Incremental, sub_path: []const u8, err: anyerror, diag: Elf.Diagnostic) anyerror!?Linked {
     switch (err) {
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo, error.UndefinedSymbol, error.DuplicateSymbol, error.InvalidRelocation, error.RelocationOverflow, error.AlignmentTooLarge => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
-            return err;
+            inc.link_error = try diag.message(inc.gpa, sub_path, err);
+            return error.LinkFailed;
         },
     }
 }

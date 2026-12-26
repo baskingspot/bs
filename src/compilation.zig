@@ -405,6 +405,16 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and
         !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off")) InputsRecord.open(init.arena.allocator(), job) else null;
     defer if (rec) |*r| r.close(init.io);
+    // A link replaces what is there, so with `-femit-bin=/dev/null` root would
+    // lose the device.
+    if (out_path) |path| if (Io.Dir.cwd().statFile(init.io, path, .{})) |st| {
+        if (st.kind != .file) return .{ .errors = try dupeDiagnostics(init.arena.allocator(), &.{.{
+            .code = .@"link-failed",
+            .loc = null,
+            .msg = try init.arena.allocator().print("unable to write '{s}': it is not a regular file", .{path}),
+            .hint = if (st.kind == .directory) null else "to compile without an output, pass -fno-emit-bin",
+        }}) };
+    } else |_| {};
     // Under the lock, without which maintenance deletes them.
     if (job.opts.listen and job.opts.emit_bin != .path) for ([_]?[]const u8{ out_path, alt_path }) |path|
         if (path) |p| try Io.Dir.cwd().createDirPath(init.io, Io.Dir.path.dirname(p).?);
@@ -463,6 +473,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
         i.rt_code = null;
     };
     while (true) return compileReplaying(init, job, if (rt_code) |*r| r else null, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| {
+        if (err == error.LinkFailed) return .{ .errors = try dupeDiagnostics(init.arena.allocator(), &.{.{ .code = .@"link-failed", .loc = null, .msg = inc_opt.?.link_error.? }}) };
         replay_mode = replay_mode.retry(err) orelse return err;
         if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
         if (err == error.NamesFullBuild) if (inc_opt) |i| i.endReplay();

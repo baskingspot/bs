@@ -357,10 +357,9 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fno-lto"},                       .{"-fno-sanitize-coverage-trace-pc-guard"},
     .{"-fincremental"},                  .{"-fno-incremental"},
     .{"--debug-rt"},                     .{"-fno-dll-export-fns"},
-    .{"--compress-debug-sections=none"},
-    .{"-fno-sanitize-thread"},           .{"-fno-emit-implib"},
-    .{"-fno-emit-llvm-bc"},              .{"-fno-emit-llvm-ir"},
-    .{"-fno-emit-h"},
+    .{"--compress-debug-sections=none"}, .{"-fno-sanitize-thread"},
+    .{"-fno-emit-implib"},               .{"-fno-emit-llvm-bc"},
+    .{"-fno-emit-llvm-ir"},              .{"-fno-emit-h"},
 });
 
 /// Ignored options that take a parameter.

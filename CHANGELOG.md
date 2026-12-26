@@ -23,6 +23,7 @@ Changes a user of bs notices, newest first, in the
 - Under `bs build`, errors name files of the Zig lib directory by their whole path, as zig does. They said `std/Build.zig:1:1`, which is no file in the project.
 - A root source file that does not exist is a compile error like any other, `nofile.zig:1:1: error[bad-import]: unable to load "nofile.zig": FileNotFound`, instead of one that ends bs. `bs build --watch` builds the step once the file is there, and `--error-format=json` reports it.
 - Command line options do what zig's do: a program given as `-Mapp=src/main.zig` is named `app`, not `main`; `-femit-bin` without a path undoes an earlier `-femit-bin=<path>` or `-fno-emit-bin`; `-j<n>`, `-h` and `--help` are taken; response files may use single quotes and `#` comments; and a module that nothing imports, a `--name` with a `/`, and `--dep root`, `builtin` or `std=x` are errors. An unknown option or a file with an unknown extension is reported as such, where bs asked to build `foo.txt` with upstream zig.
+- A link that fails, as when the disk is full, is a compile error that names the output and the reason, also over `--listen=-`, and `-femit-bin=/dev/null` is refused instead of replacing the device.
 
 ## [0.2.2] - 2026-12-25
 
