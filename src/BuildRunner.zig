@@ -286,7 +286,6 @@ pub fn compileTool(init: std.process.Init, dir: []const u8, compile_args: []cons
                 diag.printDiagnostics(io, diags, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
                 diag.fatal("bs could not compile the {s} ({s})", .{ what, root });
             },
-            .failed => diag.fatal("bs could not link the {s} ({s})", .{ what, root }),
         }
     }
     try std.process.setCurrentPath(io, cwd);

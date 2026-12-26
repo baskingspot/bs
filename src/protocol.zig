@@ -130,7 +130,6 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
                 try server.serveErrorBundle(.error_bundle, .empty);
             },
             .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
-            .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
         }
     }
     std.process.exit(0);

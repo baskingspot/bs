@@ -182,6 +182,12 @@ test "an output that cannot be written is an error, of a first build and of an e
                 if (value == 2) try p.expectLog("cache: replayed ");
                 try expectRuns(p, options, value);
             }
+            // The archive is written after the link of its object.
+            var faults: Faults = .init(.fail, 0);
+            faults.only = .{ .op = "dirCreateFileAtomic", .path = "lib.a" };
+            p.io = faults.install(p.threaded.io());
+            try p.expectErrors("m.zig", .{ .command = .build_lib, .output = "lib.a", .verify = false }, try p.arena.print("error[link-failed]: unable to write '{s}': NoSpaceLeft\n", .{try p.at("lib.a")}));
+            p.io = null;
             // The link would replace the device, which root may.
             try p.tmp.dir.symLink(p.threaded.io(), "/dev/null", "null", .{});
             try p.expectErrors("m.zig", .{ .output = "null" }, "null': it is not a regular file\n");

@@ -170,7 +170,6 @@ pub fn run(init_std: std.process.Init) !void {
             diag.printDiagnostics(init.io, diags, opts.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
             std.process.exit(1);
         },
-        .failed => std.process.exit(1),
     }
     const docs_path: ?[]const u8 = switch (opts.emit_docs) {
         .none => null,

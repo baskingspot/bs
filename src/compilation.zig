@@ -369,8 +369,6 @@ pub const Outcome = union(enum) {
     /// from the cache. `at_alt`: the build wrote `alt_path`, not `out_path`.
     ok: struct { cache_hit: bool, at_alt: bool = false },
     errors: []const diag.Diagnostic,
-    /// Reported on stderr already (a failed link).
-    failed,
 };
 
 /// Compiles `job` into `out_path` (nothing for null), with `inc` as the
@@ -759,16 +757,8 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
     var lock = outputLock(io, job, bin_path);
     defer if (lock) |*l| l.deinit(io);
     if (job.opts.command.isObj()) {
-        if (!try writeMerged(init, bin_path, null, job.opts.link_inputs, c.objects, job.opts.bs_target)) return .failed;
-    } else {
-        var members: std.ArrayList(Archive.Input) = .empty;
-        for (job.opts.link_inputs) |path| try members.append(arena, .{ .name = Io.Dir.path.basename(path), .bytes = try readInput(init, path) });
-        for (c.objects) |o| try members.append(arena, .{ .name = o.member, .bytes = o.bytes });
-        (if (job.opts.bs_target == .aarch64_macos) Archive.writeDarwin(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items) else Archive.write(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items)) catch |err| {
-            std.log.err("unable to write the archive '{s}': {t}", .{ bin_path, err });
-            return .failed;
-        };
-    }
+        if (try writeMerged(init, bin_path, null, job.opts.link_inputs, c.objects, job.opts.bs_target)) |d| return .{ .errors = try dupeDiagnostics(arena, &.{d}) };
+    } else if (try writeArchive(init, bin_path, null, job.opts.link_inputs, c.objects, job.opts.bs_target)) |d| return .{ .errors = try dupeDiagnostics(arena, &.{d}) };
     // Best effort: without the stamp, the next build writes the archive.
     const written = if (lock) |l| l.written(io, Io.Dir.cwd(), bin_path) catch null else null;
     if (written != null) if (stamp_path) |sp| if (CSource.archiveStamp(batch.?, arena, bin_path) catch null) |stamp| {
@@ -795,19 +785,16 @@ fn readInput(init: std.process.Init, path: []const u8) ![]u8 {
 /// inputs and the C objects, in that order, as upstream's `build-obj`
 /// does (link/ElfMerge.zig, link/MachOMerge.zig; on aarch64-macos a
 /// single input is copied as it is, debug info included, as upstream
-/// copies it). Returns false after reporting an error.
-fn writeMerged(init: std.process.Init, bin_path: []const u8, zig_obj: ?[]const u8, link_inputs: []const []const u8, c_objects: []const CSource.Object, target: InternPool.Target) !bool {
+/// copies it). Returns why it could not, or null.
+fn writeMerged(init: std.process.Init, bin_path: []const u8, zig_obj: ?[]const u8, link_inputs: []const []const u8, c_objects: []const CSource.Object, target: InternPool.Target) !?diag.Diagnostic {
     const arena = init.arena.allocator();
     var inputs: std.ArrayList(ElfMerge.Input) = .empty;
     if (zig_obj) |bytes| try inputs.append(arena, .{ .path = bin_path, .bytes = bytes });
     for (link_inputs) |path| try inputs.append(arena, .{ .path = path, .bytes = try readInput(init, path) });
     for (c_objects) |o| try inputs.append(arena, .{ .path = o.path, .bytes = o.bytes });
     if (target == .aarch64_macos and inputs.items.len == 1) {
-        Io.Dir.cwd().writeFile(init.io, .{ .sub_path = bin_path, .data = inputs.items[0].bytes }) catch |err| {
-            std.log.err("unable to write '{s}': {t}", .{ bin_path, err });
-            return false;
-        };
-        return true;
+        Io.Dir.cwd().writeFile(init.io, .{ .sub_path = bin_path, .data = inputs.items[0].bytes }) catch |err| return unwritable(arena, bin_path, err);
+        return null;
     }
     var why: []const u8 = "";
     const merged = (if (target == .aarch64_macos)
@@ -815,17 +802,27 @@ fn writeMerged(init: std.process.Init, bin_path: []const u8, zig_obj: ?[]const u
     else
         ElfMerge.merge(init.gpa, arena, inputs.items, if (target.arch() == .aarch64) .aarch64 else .x86_64, &why)) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => {
-            std.log.err("{s}", .{why});
-            return false;
-        },
+        else => return .{ .code = .@"link-failed", .loc = null, .msg = why },
     };
     defer init.gpa.free(merged);
-    Io.Dir.cwd().writeFile(init.io, .{ .sub_path = bin_path, .data = merged }) catch |err| {
-        std.log.err("unable to write '{s}': {t}", .{ bin_path, err });
-        return false;
-    };
-    return true;
+    Io.Dir.cwd().writeFile(init.io, .{ .sub_path = bin_path, .data = merged }) catch |err| return unwritable(arena, bin_path, err);
+    return null;
+}
+
+/// Writes the static library of the same three, as `writeMerged`; the Zig
+/// object's member has the name in `zig_obj`.
+fn writeArchive(init: std.process.Init, bin_path: []const u8, zig_obj: ?Archive.Input, link_inputs: []const []const u8, c_objects: []const CSource.Object, target: InternPool.Target) !?diag.Diagnostic {
+    const arena = init.arena.allocator();
+    var members: std.ArrayList(Archive.Input) = .empty;
+    if (zig_obj) |o| try members.append(arena, o);
+    for (link_inputs) |path| try members.append(arena, .{ .name = Io.Dir.path.basename(path), .bytes = try readInput(init, path) });
+    for (c_objects) |o| try members.append(arena, .{ .name = o.member, .bytes = o.bytes });
+    (if (target == .aarch64_macos) Archive.writeDarwin(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items) else Archive.write(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items)) catch |err| return unwritable(arena, bin_path, err);
+    return null;
+}
+
+fn unwritable(arena: Allocator, path: []const u8, err: anyerror) !?diag.Diagnostic {
+    return .{ .code = .@"link-failed", .loc = null, .msg = try arena.print("unable to write '{s}': {t}", .{ path, err }) };
 }
 
 /// Appends the files the C sources read, each once: sources share most of
@@ -1294,8 +1291,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     defer link_node.end();
     const ready = try emit.finish();
     stages.mark("emit");
-    if (zcu.failed()) return .{ .errors = try dupeDiagnostics(arena, try zcu.diagnostics(arena, paths)) };
-    if (!ready) return .failed;
+    if (!ready or zcu.failed()) return .{ .errors = try dupeDiagnostics(arena, try zcu.diagnostics(arena, paths)) };
     // The cache records the build while it links, and keeps the record
     // only if the link succeeds.
     // A lazy edit build links from the manifest it appends to.
@@ -1309,36 +1305,25 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     const archive = opts.command == .build_lib and !opts.dynamic;
     const merged = opts.command.isObj() and (opts.link_inputs.len != 0 or c_batch != null);
     const link_path = if (archive or merged) try arena.print("{s}.o.tmp", .{bin_path}) else bin_path;
-    var linked = lazy_linked orelse try emit.link(init.io, Io.Dir.cwd(), link_path);
-    if (linked and lazy_linked == null and merged) {
+    var link_error: ?diag.Diagnostic = if (lazy_linked orelse try emit.link(init.io, Io.Dir.cwd(), link_path)) null else emit.link_diagnostic.?;
+    if (link_error == null and lazy_linked == null and (merged or archive)) {
         defer Io.Dir.cwd().deleteFile(init.io, link_path) catch {};
         const obj = try Io.Dir.cwd().readFileAlloc(init.io, link_path, arena, .unlimited);
-        linked = try writeMerged(init, bin_path, obj, opts.link_inputs, if (c_batch) |b| (try b.wait()).objects else &.{}, opts.bs_target);
-    }
-    if (linked and lazy_linked == null and archive) {
-        defer Io.Dir.cwd().deleteFile(init.io, link_path) catch {};
-        const obj = try Io.Dir.cwd().readFileAlloc(init.io, link_path, arena, .unlimited);
-        var members: std.ArrayList(Archive.Input) = .empty;
-        try members.append(arena, .{ .name = try arena.print("{s}.o", .{Io.Dir.path.stem(opts.root_src_path)}), .bytes = obj });
-        for (opts.link_inputs) |path| try members.append(arena, .{
-            .name = Io.Dir.path.basename(path),
-            .bytes = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited) catch |err| diag.fatal("unable to read '{s}': {t}", .{ path, err }),
-        });
-        if (c_batch) |b| for ((try b.wait()).objects) |o| try members.append(arena, .{ .name = o.member, .bytes = o.bytes });
-        (if (opts.bs_target == .aarch64_macos) Archive.writeDarwin(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items) else Archive.write(init.gpa, init.io, Io.Dir.cwd(), bin_path, members.items)) catch |err| {
-            std.log.err("unable to write the archive '{s}': {t}", .{ bin_path, err });
-            linked = false;
-        };
+        const c_objects = if (c_batch) |b| (try b.wait()).objects else &.{};
+        link_error = if (merged)
+            try writeMerged(init, bin_path, obj, opts.link_inputs, c_objects, opts.bs_target)
+        else
+            try writeArchive(init, bin_path, .{ .name = try arena.print("{s}.o", .{Io.Dir.path.stem(opts.root_src_path)}), .bytes = obj }, opts.link_inputs, c_objects, opts.bs_target);
     }
     stages.mark("link");
     // What is noted of a build is read beside its manifest: beside an
     // older one, it would pass this output for that build's.
-    if (inc_opt) |i| if (lazy_linked orelse i.finishRecord(linked)) {
+    if (inc_opt) |i| if (lazy_linked orelse i.finishRecord(link_error == null)) {
         if (lazy_linked == null) i.noteOutput(Io.Dir.cwd(), bin_path);
         lint_state.record(init.io, i.dir);
     };
     const written = if (lock) |l| l.written(init.io, Io.Dir.cwd(), bin_path) catch null else null;
-    if (rec) |r| if (linked) if (written) |stat| {
+    if (rec) |r| if (link_error == null) if (written) |stat| {
         var c_inputs: std.ArrayList(u8) = .empty;
         if (c_batch) |b| try c_inputs.appendSlice(arena, (try b.wait()).inputs);
         try r.write(arena, init.io, job, &fe, &zcu, c_inputs.items, bin_path, stat);
@@ -1347,7 +1332,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     stages.mark("cache record (after the link)");
     stages.report();
     if (stages.on) emit.codegen_stats.report("bs: codegen");
-    if (!linked) return if (emit.link_diagnostic) |d| .{ .errors = try dupeDiagnostics(arena, &.{d}) } else .failed;
+    if (link_error) |d| return .{ .errors = try dupeDiagnostics(arena, &.{d}) };
     return .{ .ok = .{
         .cache_hit = false,
         .at_alt = alt_path != null,

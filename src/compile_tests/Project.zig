@@ -248,7 +248,6 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
             p.errors = text.written();
             return error.CompileErrors;
         },
-        .failed => return error.LinkFailed,
     }
     const c = if (cache) |*c| c else return false;
     if (c.check_failed.load(.monotonic)) return error.CacheGaps;
