@@ -2639,7 +2639,8 @@ body. Four rewrites use it:
   hold. Its address, or the base of its field pointer, is computed before
   the loop or is a load that moves too (`self.in.buf.len`). No write
   anywhere in the loop's body, before or after the load, may overlap its
-  memory by the rules above, and no returning call is in the loop unless
+  memory by the rules above, and no returning call or atomic load (which
+  may show what another thread wrote) is in the loop unless
   the memory is a non-escaping local's; a write (or call) after which the
   path leaves the loop without repeating it counts only for loads later
   on that path (a tokenizer's keyword lookup as it returns a token). And

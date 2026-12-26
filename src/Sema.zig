@@ -22,6 +22,7 @@ const Ast = std.zig.Ast;
 const AstGen = std.zig.AstGen;
 const Zir = std.zig.Zir;
 
+const forward = @import("codegen/forward.zig");
 const prove = @import("codegen/prove.zig");
 const prove_programs = @import("codegen/prove_programs.zig");
 const rewrite = @import("codegen/rewrite.zig");
@@ -25680,6 +25681,44 @@ test "prove: an empty range or a field compared with a tag does not crash it" {
     try testAnalyzeWithSink(source, &sink, &errors.writer);
     try testing.expectEqualStrings("", errors.written());
     try testing.expectEqual(3, sink.seen);
+}
+
+test "forward: no load moves before a loop that waits for another thread" {
+    const source =
+        \\const S = struct { id: u32, data: u32, ready: u32 };
+        \\export fn wait(s: *S) u32 {
+        \\    const id = s.id;
+        \\    while (true) if (s.ready != 0) return s.data ^ id;
+        \\}
+    ;
+    const Sink = struct {
+        atomic: bool,
+        moved: u32 = undefined,
+
+        const Self = @This();
+
+        pub fn function(self: *Self, z: *Zcu, ir: *Ir) !void {
+            // `@atomicLoad` needs std, which a unit test has not.
+            if (self.atomic) for (ir.instructions.items(.tag), ir.instructions.items(.data)) |*tag, data| {
+                if (tag.* != .load) continue;
+                const p = data.ty_op.operand.toIndex() orelse continue;
+                if (ir.instructions.items(.tag)[@backingInt(p)] != .struct_field_ptr) continue;
+                const field = ir.extraData(Ir.StructField, ir.instructions.items(.data)[@backingInt(p)].ty_pl.payload).data.index;
+                if (field == 2) tag.* = .atomic_load;
+            };
+            var scratch: std.ArrayList(u32) = .empty;
+            defer scratch.deinit(testing.allocator);
+            self.moved = try forward.run(testing.allocator, &z.ip, ir, &scratch);
+        }
+    };
+    for ([2]bool{ false, true }, [2]u32{ 2, 0 }) |atomic, moved| {
+        var sink: Sink = .{ .atomic = atomic };
+        var errors: Io.Writer.Allocating = .init(testing.allocator);
+        defer errors.deinit();
+        try testAnalyzeWithSink(source, &sink, &errors.writer);
+        try testing.expectEqualStrings("", errors.written());
+        try testing.expectEqual(moved, sink.moved);
+    }
 }
 
 test "sroa: random programs over nested structs do the same with no struct in memory" {

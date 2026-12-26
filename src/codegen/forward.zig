@@ -641,8 +641,11 @@ const Walk = struct {
                 .store => if (w.direct(data.bin_op.lhs)) w.unknownKey(data.bin_op.lhs) else w.keyOf(data.bin_op.lhs) orelse w.unknownKey(data.bin_op.lhs),
                 .memset, .memcpy, .memmove, .set_union_tag => w.unknownKey(data.bin_op.lhs),
                 .optional_payload_ptr_set, .errunion_payload_ptr_set => w.unknownKey(data.ty_op.operand),
-                // Any memory but locals whose address does not escape.
-                .call, .atomic_store, .atomic_rmw, .cmpxchg, .assembly, .vector_store_elem, .c_va_start, .c_va_arg, .c_va_copy => if (w.writes(i, none))
+                // Any memory but locals whose address does not escape. An
+                // atomic load shows what another thread wrote before it
+                // stored the value loaded (`while (!ready.load(.acquire))
+                // {}`, then `data`).
+                .call, .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg, .assembly, .vector_store_elem, .c_va_start, .c_va_arg, .c_va_copy => |tag| if (tag == .atomic_load or w.writes(i, none))
                     .{ .base = .none, .field = 0, .disjoint = false, .root = none }
                 else
                     continue,
