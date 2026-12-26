@@ -1694,7 +1694,8 @@ test "edits of C, assembly and LLVM IR sources and their headers" {
 
 // Builds that differ only in what `builtin` says share donors and stored
 // code, but types that ask it lay out differently: with musl's libc, std's
-// `iovec` lengths and signal state do. -fstrip stands in for -lc here.
+// `iovec` lengths and signal state do. -fstrip stands in for -lc here, with
+// -ferror-tracing, which it turns off and which changes the code.
 test "builds whose builtin differs reuse only what is the same in both" {
     try with(struct {
         fn check(p: *Project) !void {
@@ -1725,7 +1726,7 @@ test "builds whose builtin differs reuse only what is the same in both" {
                 \\
             );
             for ([_]struct { []const u8, bool, bool }{ .{ "a", false, true }, .{ "b", true, true }, .{ "c", false, true }, .{ "d", true, false }, .{ "e", false, false } }, 0..) |build, i| {
-                const options: Project.Options = .{ .local = build[0], .flags = if (build[1]) &.{"-fstrip"} else &.{}, .donors = build[2] };
+                const options: Project.Options = .{ .local = build[0], .flags = if (build[1]) &.{ "-fstrip", "-ferror-tracing" } else &.{}, .donors = build[2] };
                 try p.expectFull("m.zig", options, if (i != 0 and build[2]) "replaying donor" else "");
                 const ran = try std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{try p.at("out")} });
                 try testing.expectEqual(std.process.Child.Term{ .exited = 7 }, ran.term);
