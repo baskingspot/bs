@@ -2310,6 +2310,9 @@ user branches are coverage points and are only learned from.
   at that `br`. Knowledge that holds only where an instruction ran (an
   overflow operation's `exact`, read through the term of a later equal
   one) so never reaches a path where it did not.
+  `exact` itself is set only by a check that follows its operation with
+  no branch between, as Sema's do, and not in the check's failing side: a
+  program may test the bit of `@subWithOverflow` anywhere.
 - **Facts.** A branch's condition (a compare, `not`, the `and` of two
   in its true side, the `or` of two in its false side) holds in the
   side it leads to, negated in the other. A `switch` case whose items are
@@ -3287,7 +3290,8 @@ symbol or a local becomes (section atom, value + addend).
   GD's 16 bytes to `mov rax, fs:0; lea rax, [rax + x@tpoff]`; LD's
   `lea rdi, [rip + x@tlsld]; call __tls_get_addr` to the 12-byte padded
   `mov rax, fs:0`, with each DTPOFF32 becoming `x86_64_tpoff32` on the
-  offset; IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
+  offset (both also with `-fno-plt`'s call through the GOT);
+  IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
   (`x86_64_tpoff32`); TPOFF32 as is. TLS descriptors
   (`-mtls-dialect=gnu2`, GCC's default in nixpkgs):
   GOTPC32_TLSDESC's `lea rax, [rip + x@tlsdesc]` becomes `mov rax,
@@ -3716,7 +3720,7 @@ against glibc
 as x86_64-linux-gnu's: abilists' aarch64-linux-gnu symbols (`Glibc.arch`;
 the oldest version is 2.17), the loader `/lib/ld-linux-aarch64.so.1` as
 interpreter and DT_NEEDED soname, bs's start code
-(`Builtin.glibc_start_aarch64`, sysdeps/aarch64/start.S: the
+(`Builtin.glibcStart`, sysdeps/aarch64/start.S: the
 destructors' function arrives in x0), and libc_nonshared.a built with
 glibc's aarch64 include directories. The Zig code's extern slots to
 imports become R_AARCH64_ABS64 against the symbol, and copies
@@ -6275,9 +6279,13 @@ What bs links:
   the executable. A strong name nothing defines is an error. A glibc newer
   than abilists' newest links against the newest, with upstream's warning.
 - **No crt1.o, crti.o or crtn.o.** bs's start code is Zig
-  (`Builtin.glibc_start`, `glibc_start_aarch64`): a naked `_start` passes the
+  (`Builtin.glibcStart`): a naked `_start` passes the
   stack pointer and the loader's `rtld_fini` to `startMain`, which calls
-  `__libc_start_main`, and the file exports `_IO_stdin_used`. It sits next to
+  `__libc_start_main`, and the file exports `_IO_stdin_used`. glibc 2.34 and
+  later run the executable's init array when `init` is null; for an earlier
+  target it is `runInitArray`, which does what `__libc_csu_init` did, without
+  needing libc_nonshared.a. Every version runs the fini array itself. The file
+  sits next to
   builtin.zig in its content-addressed directory, whose hash covers both.
   builtin.zig imports it from a `comptime` block, which is not a declaration,
   so `@typeInfo(builtin)` stays upstream's. std's start code exports `main`,
@@ -6290,12 +6298,6 @@ What bs links:
   given libraries; one of C only, which upstream links with lld, needs them
   after those and only when used. The build and the relink use the same
   function.
-
-*Known defect:* the start code passes null `init` and `fini` to
-`__libc_start_main` for every version. Only glibc 2.34 and later run an
-executable's init arrays then. On an older glibc, C and C++ constructors and
-destructors do not run, where upstream passes `__libc_csu_init` and
-`__libc_csu_fini`.
 
 **Options.** `-lc`, `-lm`, `-lpthread`, `-ldl`, `-lrt`, `-lutil` and
 `-lresolv` (upstream's `isLibCLibName` for glibc) set `link_libc`. The native
@@ -6683,7 +6685,7 @@ equal upstream's for the same CPU.
 - **Executables of C only** (libxml2's xmllint): a rootless root
   module, or C files and no module, in `build-exe` or `run` with `-lc`
   (`Options.c_root`). Upstream analyzes no Zig and links glibc's crt1.o;
-  bs's start code is Zig (`Builtin.glibc_start`), so the root file is
+  bs's start code is Zig (`Builtin.glibcStart`), so the root file is
   bs's `Builtin.c_main` (`<global>/bs/c_main/<hash>/c_main.zig`),
   which declares `_start` so that std's start code exports neither
   `_start` nor `main`. glibc_start.zig calls C's `main`, and the build
@@ -7610,8 +7612,6 @@ the choice instead of failing:
 
 ## Known defects
 
-- On glibc older than 2.34, C and C++ constructors do not run in a bs
-  executable ("Linking glibc").
 - The donor key leaves out `-lc`, `-lc++` and `-lunwind`, so a first build
   that replays a donor can accept `extern "c++"` without `-lc++`, or report an
   undefined symbol instead of the missing option ("Edit builds: replaying
