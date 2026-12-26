@@ -462,6 +462,22 @@ EXTRA_DECL = {
         "    return x -% y;",
         "}",
     ],
+    # Values aligned to more than the stack (s_overalign).
+    "overalign": [
+        "const Oa = struct { x: [3]u32 align(64), y: u64 };",
+        "fn oaOff(p: anytype) u64 {",
+        "    return @intFromPtr(p) % @alignOf(@typeInfo(@TypeOf(p)).pointer.child);",
+        "}",
+        "noinline fn oaMake(x: u64) Oa {",
+        "    return .{ .x = .{ @truncate(x), 2, 3 }, .y = x ^ 5 };",
+        "}",
+        "noinline fn oaTry(x: u64) error{Oa}!Oa {",
+        "    return if (x % 5 == 0) error.Oa else oaMake(x);",
+        "}",
+        "noinline fn oaTake(v: Oa, k: u64) u64 {",
+        "    return oaOff(&v) +% v.y +% k *% v.x[0];",
+        "}",
+    ],
     # Switch shapes (s_swx).
     "swx": [
         "var gSwCnt: u64 = 0;",
@@ -1574,7 +1590,7 @@ class Gen:
             (2, "sroaesc"), (2, "retbig"), (2, "erragg"), (2, "packstore"),
             (2, "rvoglob"), (2, "boolret"), (1, "asmpin"), (2, "xcall"), (2, "prove3"),
             (2, "swx"), (2, "scopenum"), (2, "argbase"), (2, "mulbound"), (2, "retlen"),
-            (2, "sharefwd"), (2, "fwdalias"), (2, "storefwd"),
+            (2, "sharefwd"), (2, "fwdalias"), (2, "storefwd"), (2, "overalign"),
         ]
         if d >= 3 or ctx["stmts"] > ctx["stmt_cap"]:
             w = [(10, "decl"), (9, "assign"), (6, "sink")]
@@ -4379,6 +4395,28 @@ class Gen:
             self.sink(ctx, f"asmAdd({self.int_expr(ctx, U64, 1)}, {self.int_expr(ctx, U64, 1)})", U64)
         else:
             self.sink(ctx, f"asmXchg({self.int_expr(ctx, U64, 1)}, {self.int_expr(ctx, U64, 1)})", U64)
+
+    def s_overalign(self, ctx):
+        """How far a value whose type asks for more than the stack's 16
+        bytes is from its alignment, in the places a call's result goes."""
+        if ctx["fn"].pure:
+            return self.s_sroa(ctx)
+        self.extra.add("overalign")
+        x = self.int_expr(ctx, U64, 1)
+        v = self.fresh("oa")
+        k = self.pick([0, 1, 1, 1, 2, 3])
+        if k == 0:
+            self.sink(ctx, f"oaTake(oaMake({x}), 3)", U64)
+        elif k == 1:
+            self.emit(ctx, f"const {v} = oaTry({x});")
+            self.sink(ctx, f"if ({v}) |*p{v}| oaOff(p{v}) +% p{v}.y else |_| 1", U64)
+        elif k == 2:
+            self.emit(ctx, f"var {v} = [_]Oa{{ oaMake({x}), oaMake(7) }};")
+            self.emit(ctx, f"{v}[1].x[2] +%= {v}[0].x[0];")
+            self.sink(ctx, f"oaOff(&{v}[1]) +% {v}[1].x[2]", U64)
+        else:
+            self.emit(ctx, f"const {v} = oaMake({x});")
+            self.sink(ctx, f"oaOff(&{v}) +% oaTake({v}, 1)", U64)
 
     def s_xcall(self, ctx):
         """A chain of calls through extern and @extern function pointers on
