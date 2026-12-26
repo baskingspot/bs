@@ -37,6 +37,23 @@ const Cand = struct {
     tail: bool = false,
 };
 
+/// The candidates of the block being scanned.
+const Cands = struct {
+    list: std.ArrayList(Cand) = .empty,
+    /// Per instruction, its place in `list` if it is there: a place that
+    /// holds another load is an earlier block's.
+    at: []u32,
+    /// How many of `list` came before the last value that may write
+    /// memory, which settled them.
+    settled: usize = 0,
+
+    fn find(c: *const Cands, ref: Inst.Ref) ?*Cand {
+        const i = @backingInt(ref.toIndex() orelse return null);
+        const k = c.at[i];
+        return if (k < c.list.items.len and c.list.items[k].load == i) &c.list.items[k] else null;
+    }
+};
+
 /// Appends to `out` the loads whose users read them in place, and extends
 /// their pointers' intervals to their last users. `ctx.viewable(load,
 /// ty)` says whether the backend can read a load of type `ty` in place:
@@ -68,22 +85,27 @@ pub fn plan(f: *const Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool,
         while (it.next()) |s| addPred(f, pred, s, @intCast(bi));
     }
 
-    var cands: std.ArrayList(Cand) = .empty;
-    defer cands.deinit(gpa);
+    var cands: Cands = .{ .at = try gpa.alloc(u32, ir.instructions.len) };
+    defer gpa.free(cands.at);
+    defer cands.list.deinit(gpa);
+    @memset(cands.at, none);
     for (f.layout.items, 0..) |block, li| {
-        cands.clearRetainingCapacity();
+        cands.list.clearRetainingCapacity();
+        cands.settled = 0;
         const b = f.blocks.items[@backingInt(block)];
         const term_pos = Ssa.valuePos(b.start + b.len) - 1;
         for (f.blockInsts(block)) |v| {
-            scanValue(f, ir, ip, cands.items, v, term_pos, null);
+            scanValue(f, ir, ip, &cands, v, term_pos, null);
             const vi = @backingInt(v);
-            if (tags[vi] == .load and candidate(f, ir, ip, v) and ctx.viewable(v, datas[vi].ty_op.ty))
-                try cands.append(gpa, .{ .load = vi, .pending = live.items(.uses)[vi], .last = 0 });
+            if (tags[vi] == .load and candidate(f, ir, ip, v) and ctx.viewable(v, datas[vi].ty_op.ty)) {
+                cands.at[vi] = @intCast(cands.list.items.len);
+                try cands.list.append(gpa, .{ .load = vi, .pending = live.items(.uses)[vi], .last = 0 });
+            }
         }
-        termUses(ir, cands.items, b.term);
+        termUses(ir, &cands, b.term);
         // The users left may be at the head of a successor that only this
         // block reaches, later in the layout.
-        if (for (cands.items) |c| {
+        if (for (cands.list.items) |c| {
             if (!c.bad and c.pending != 0) break true;
         } else false) {
             var it = succs(f, ir, b.term);
@@ -97,15 +119,15 @@ pub fn plan(f: *const Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool,
                 seen = .{ seen[1], s };
                 const sb = f.blocks.items[s];
                 const s_term = Ssa.valuePos(sb.start + sb.len) - 1;
-                for (cands.items) |*c| c.tail = false;
+                for (cands.list.items) |*c| c.tail = false;
                 var wrote = false;
                 for (f.blockInsts(@fromBackingInt(s))) |v| {
-                    scanValue(f, ir, ip, cands.items, v, s_term, &wrote);
+                    scanValue(f, ir, ip, &cands, v, s_term, &wrote);
                 }
-                termUses(ir, cands.items, sb.term);
+                termUses(ir, &cands, sb.term);
             }
         }
-        for (cands.items) |c| {
+        for (cands.list.items) |c| {
             if (c.bad or c.pending != 0) continue;
             extend(f, ir, @fromBackingInt(c.load), c.last);
             try out.append(gpa, c.load);
@@ -141,42 +163,49 @@ fn candidate(f: *const Ssa, ir: *const Ir, ip: *const InternPool, l: Inst.Index)
 /// those with users still to come; in a successor (`wrote`, whether
 /// one came before in it), it disqualifies the users after it. Either way
 /// it disqualifies those a fused condition reads at the block's end.
-fn scanValue(f: *const Ssa, ir: *const Ir, ip: *const InternPool, cands: []Cand, v: Inst.Index, term_pos: u32, wrote: ?*bool) void {
-    if (cands.len == 0) return;
+fn scanValue(f: *const Ssa, ir: *const Ir, ip: *const InternPool, cands: *Cands, v: Inst.Index, term_pos: u32, wrote: ?*bool) void {
+    if (cands.list.items.len == 0) return;
     const live = f.live.slice();
     const vi = @backingInt(v);
     if (live.items(.fate)[vi] != .dead) {
         if (partOperand(ir, v)) |op| {
-            if (find(cands, op)) |c| {
+            if (cands.find(op)) |c| {
                 if (wrote) |w| if (w.*) {
                     c.bad = true;
                 };
-                c.pending -|= 1;
+                if (c.pending == 0) c.bad = true else c.pending -= 1;
                 const fused = live.items(.fate)[vi] == .fused;
                 c.last = @max(c.last, if (fused) term_pos else live.items(.def)[vi]);
                 c.tail = c.tail or fused;
             }
         } else {
             const Reads = struct {
-                cands: []Cand,
+                cands: *const Cands,
                 const Self = @This();
                 pub fn use(r: Self, ref: Inst.Ref) void {
-                    if (find(r.cands, ref)) |c| c.bad = true;
+                    if (r.cands.find(ref)) |c| c.bad = true;
                 }
             };
             Ssa.forEachOperand(ir, v, Reads{ .cands = cands });
         }
     }
     if (!writes(ir, ip, v)) return;
-    if (wrote) |w| w.* = true;
-    for (cands) |*c| {
-        if ((wrote == null and c.pending != 0) or c.tail) c.bad = true;
+    if (wrote) |w| {
+        // A user after the first such value is already disqualified.
+        if (w.*) return;
+        w.* = true;
+        for (cands.list.items) |*c| c.bad = c.bad or c.tail;
+        return;
     }
+    for (cands.list.items[cands.settled..]) |*c| {
+        if (c.pending != 0 or c.tail) c.bad = true;
+    }
+    cands.settled = cands.list.items.len;
 }
 
 /// A terminator that reads a candidate (a `br` passing it to a block's
 /// result, a `ret`) disqualifies it.
-fn termUses(ir: *const Ir, cands: []Cand, term: Ssa.Term) void {
+fn termUses(ir: *const Ir, cands: *const Cands, term: Ssa.Term) void {
     const data = ir.instructions.items(.data)[@backingInt(term.inst)];
     const ref: Inst.Ref = switch (term.tag) {
         .jump => if (ir.instructions.items(.tag)[@backingInt(term.inst)] == .br) data.br.operand else return,
@@ -185,7 +214,7 @@ fn termUses(ir: *const Ir, cands: []Cand, term: Ssa.Term) void {
         .ret => data.un_op,
         .fallthrough, .noreturn, .unreach => return,
     };
-    if (find(cands, ref)) |c| c.bad = true;
+    if (cands.find(ref)) |c| c.bad = true;
 }
 
 /// The aggregate operand of a part read.
@@ -197,12 +226,6 @@ fn partOperand(ir: *const Ir, v: Inst.Index) ?Inst.Ref {
         .struct_field_val => ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
         else => null,
     };
-}
-
-fn find(cands: []Cand, ref: Inst.Ref) ?*Cand {
-    const i = @backingInt(ref.toIndex() orelse return null);
-    for (cands) |*c| if (c.load == i) return c;
-    return null;
 }
 
 /// Whether value `v` may write memory: anything with an effect but debug
