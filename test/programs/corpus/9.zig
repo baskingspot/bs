@@ -7273,3 +7273,28 @@ pub const case_6401 = .{ struct {
         return sum;
     }
 }.run, 123432121123 };
+
+pub const case_6402 = .{ struct {
+    // Tags in runs with gaps between them, at the ends of the tag type or
+    // not, and names of tags in no order.
+    const std = @import("std");
+    const Ends = enum(i8) { z = 127, y = 126, a = -128, b = -127, mid = 0, m = 50, n = 51, o = 52 };
+    const Inner = enum(u8) { c = 9, a = 7, b = 8, x = 40 };
+    const Wide = enum(u100) { a = 5, b = 6, z = 1 << 70, y = (1 << 70) + 1 };
+    const Far = enum(u32) { b = 1000, a = 1, c = 0xffff_ffff };
+    fn same(comptime E: type) u8 {
+        var n: u8 = 0;
+        for (std.enums.values(E)) |e| {
+            var int = @backingInt(e);
+            const p: *volatile @TypeOf(int) = &int;
+            const back: E = @fromBackingInt(p.*);
+            const name = @tagName(back);
+            if (back != e or name[name.len] != 0) return 100;
+            if (std.meta.stringToEnum(E, name) == e) n += 1;
+        }
+        return n;
+    }
+    pub fn run() u8 {
+        return same(Ends) * 10 + same(Inner) + same(Wide) + same(Far);
+    }
+}.run, 91 };

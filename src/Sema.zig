@@ -10048,46 +10048,49 @@ fn checkNamedEnumValue(sema: *Sema, block: *Block, operand: Ref, id: PanicId) Co
     try sema.addSafetyCheck(block, try sema.namedTagOk(block, int, info), id, .none, .none);
 }
 
-/// Whether tag integer `int` names one of enum `info`'s tags. When the tag
-/// values form one contiguous range, as an enum without explicit values
-/// does, that is a range check rather than one comparison per tag.
+/// Whether tag integer `int` names one of enum `info`'s tags: one range
+/// check for each run of consecutive values, so one in all for an enum
+/// without explicit values, rather than one comparison per tag.
 fn namedTagOk(sema: *Sema, block: *Block, int: Ref, info: *const InternPool.ContainerInfo) CompileError!Ref {
     const ip = sema.ip;
-    contiguous: {
-        var lo: i128 = std.math.maxInt(i128);
-        var hi: i128 = std.math.minInt(i128);
-        var lo_v: Index = .none;
-        var hi_v: Index = .none;
-        for (info.field_defaults) |v| {
-            const x: i128 = switch (ip.indexToKey(v).int.storage) {
-                .u64 => |x| x,
-                .i64 => |x| x,
-                .big => break :contiguous,
-            };
-            if (x < lo) {
-                lo = x;
-                lo_v = v;
-            }
-            if (x > hi) {
-                hi = x;
-                hi_v = v;
-            }
+    const Tag = struct {
+        // Null past 64 bits, where every value is a run of its own.
+        x: ?i128,
+        v: Index,
+        const Self = @This();
+        fn lessThan(_: void, a: Self, b: Self) bool {
+            return (a.x orelse return false) < (b.x orelse return true);
         }
-        // Tag values are distinct, so `len` of them spanning `len` values
-        // fill the range.
-        if (lo_v == .none or hi - lo + 1 != info.field_defaults.len) break :contiguous;
-        var ok: Ref = .fromInterned(.bool_true);
-        if (lo_v != try sema.minIntValue(info.tag_type)) ok = try sema.addBinOp(block, .cmp_gte, int, .fromInterned(lo_v));
-        if (hi_v != try sema.maxIntValue(info.tag_type)) {
-            const le = try sema.addBinOp(block, .cmp_lte, int, .fromInterned(hi_v));
-            ok = if (ok == Ref.fromInterned(.bool_true)) le else try sema.addBinOp(block, .bit_and, ok, le);
-        }
-        return ok;
-    }
+    };
+    const tags = try sema.arena.alloc(Tag, info.field_defaults.len);
+    for (tags, info.field_defaults) |*tag, v| tag.* = .{ .v = v, .x = switch (ip.indexToKey(v).int.storage) {
+        .u64 => |x| x,
+        .i64 => |x| x,
+        .big => null,
+    } };
+    std.mem.sort(Tag, tags, {}, Tag.lessThan);
+    const min = try sema.minIntValue(info.tag_type);
+    const max = try sema.maxIntValue(info.tag_type);
     var ok: Ref = .fromInterned(.bool_false);
-    for (info.field_defaults) |v| {
-        const eq = try sema.addBinOp(block, .cmp_eq, int, .fromInterned(v));
-        ok = if (ok == Ref.fromInterned(.bool_false)) eq else try sema.addBinOp(block, .bit_or, ok, eq);
+    var i: usize = 0;
+    while (i < tags.len) {
+        const lo = tags[i];
+        var hi = lo;
+        i += 1;
+        while (i < tags.len and tags[i].x != null and tags[i].x.? == hi.x.? + 1) : (i += 1) hi = tags[i];
+        const in = if (lo.v == hi.v)
+            try sema.addBinOp(block, .cmp_eq, int, .fromInterned(lo.v))
+        else if (lo.v == min and hi.v == max)
+            return .fromInterned(.bool_true)
+        else if (lo.v == min)
+            try sema.addBinOp(block, .cmp_lte, int, .fromInterned(hi.v))
+        else if (hi.v == max)
+            try sema.addBinOp(block, .cmp_gte, int, .fromInterned(lo.v))
+        else in: {
+            const ge = try sema.addBinOp(block, .cmp_gte, int, .fromInterned(lo.v));
+            break :in try sema.addBinOp(block, .bit_and, ge, try sema.addBinOp(block, .cmp_lte, int, .fromInterned(hi.v)));
+        };
+        ok = if (ok == Ref.fromInterned(.bool_false)) in else try sema.addBinOp(block, .bit_or, ok, in);
     }
     return ok;
 }

@@ -3628,6 +3628,8 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 try cg.e.movImm(.x, .x10, t.len);
                 try cg.e.cmp(.x, .x9, .r(.x10));
                 try cg.e.bcond(.lo, named);
+                const unnamed = try cg.e.newLabel();
+                cg.e.bind(unnamed);
                 try cg.e.brk(1);
                 cg.e.bind(named);
                 try cg.e.loadAddr(.x12, t.key, 0);
@@ -3635,6 +3637,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 try cg.e.ldr(.word, .x9, .at(.x10, 0));
                 try cg.e.ldr(.word, .x10, .at(.x10, 4));
                 try cg.e.addSub(.sub, .x, .x10, .x10, .r(.x9));
+                try cg.e.cbz(false, .x, .x10, unnamed);
                 try cg.e.addSub(.sub, .x, .x10, .x10, .{ .imm = 1 });
                 try cg.e.addSub(.add, .x, .x9, .x9, .r(.x12));
                 try cg.storeReg(dst, .x9, 8);

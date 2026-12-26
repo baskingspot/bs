@@ -6058,6 +6058,8 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 const named = try cg.e.newLabel();
                 try cg.e.alu(.cmp, .qword, .{ .reg = .rax }, .{ .imm = t.len });
                 try cg.e.jcc(.b, .{ .label = named });
+                const unnamed = try cg.e.newLabel();
+                cg.e.bind(unnamed);
                 try cg.e.ud2();
                 cg.e.bind(named);
                 try cg.e.lea(.qword, .rdx, Mem.sym(t.key, 0));
@@ -6066,6 +6068,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 try cg.e.mov(.dword, .{ .reg = .rax }, .{ .mem = offset });
                 try cg.e.alu(.sub, .qword, .{ .reg = .rcx }, .{ .reg = .rax });
                 try cg.e.alu(.sub, .qword, .{ .reg = .rcx }, .{ .imm = 1 });
+                try cg.e.jcc(.b, .{ .label = unnamed });
                 try cg.e.alu(.add, .qword, .{ .reg = .rax }, .{ .reg = .rdx });
                 try cg.e.mov(.qword, .{ .mem = dst }, .{ .reg = .rax });
                 try cg.e.mov(.qword, .{ .mem = offsetMem(dst, 8) }, .{ .reg = .rcx });

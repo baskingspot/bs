@@ -3094,37 +3094,46 @@ pub fn contentAtom(emit: *Emit, alignment: u64, bytes: []const u8, targets: []co
     return key;
 }
 
-/// The names of an enum whose tags count up from `first` in field order,
-/// for `@tagName`: `len + 1` u32 offsets into the atom, then the names, each
-/// with its 0. Name `i` is from offset `i` to the 0 before offset `i + 1`.
+/// The names of an enum's tags by value from `first`, for `@tagName`:
+/// `len + 1` u32 offsets into the atom, then the names, each with its 0.
+/// Name `i` is from offset `i` to the 0 before offset `i + 1`; for a value
+/// without a tag the two offsets are the same.
 pub const TagNames = struct { key: SymbolKey, first: u64, len: u32 };
 
 /// The `TagNames` of enum type `ty`, whose tags fit in 64 bits, or null when
-/// they do not count up. One atom without references, however many units
-/// name tags of the enum.
+/// fewer than a quarter of the values in their range are tags. One atom
+/// without references, however many units name tags of the enum.
 pub fn tagNames(emit: *Emit, ty: Index) !?TagNames {
     const ip = &emit.zcu.ip;
     const info = ip.structInfo(ty);
-    const n = info.field_names.len;
-    if (n == 0) return null;
-    const first = CodeGen.intBits(ip, info.field_defaults[0]);
-    var size: usize = 4 * (n + 1);
-    for (info.field_names, info.field_defaults, 0..) |name, v, i| {
-        if (CodeGen.intBits(ip, v) != first +% i) return null;
+    var lo: i128 = std.math.maxInt(i128);
+    var hi: i128 = std.math.minInt(i128);
+    var size: usize = 0;
+    for (info.field_names, info.field_defaults) |name, v| {
+        const x = ip.intValue(i128, v).?;
+        lo = @min(lo, x);
+        hi = @max(hi, x);
         size += ip.stringSlice(name).len + 1;
     }
-    const bytes = try emit.gpa.alloc(u8, size);
+    if (hi < lo or @divTrunc(hi - lo, 4) >= info.field_names.len) return null;
+    const n: u32 = @intCast(hi - lo + 1);
+    const names = try emit.gpa.alloc(?[]const u8, n);
+    defer emit.gpa.free(names);
+    @memset(names, null);
+    for (info.field_names, info.field_defaults) |name, v|
+        names[@intCast(ip.intValue(i128, v).? - lo)] = ip.stringSlice(name);
+    const bytes = try emit.gpa.alloc(u8, 4 * (@as(usize, n) + 1) + size);
     defer emit.gpa.free(bytes);
-    var at: u32 = @intCast(4 * (n + 1));
-    for (info.field_names, 0..) |name, i| {
+    var at: u32 = 4 * (n + 1);
+    for (names, 0..) |tag, i| {
         std.mem.writeInt(u32, bytes[4 * i ..][0..4], at, .little);
-        const s = ip.stringSlice(name);
-        @memcpy(bytes[at..][0..s.len], s);
-        bytes[at + s.len] = 0;
-        at += @intCast(s.len + 1);
+        const name = tag orelse continue;
+        @memcpy(bytes[at..][0..name.len], name);
+        bytes[at + name.len] = 0;
+        at += @intCast(name.len + 1);
     }
     std.mem.writeInt(u32, bytes[4 * n ..][0..4], at, .little);
-    return .{ .key = try emit.contentAtom(4, bytes, &.{}, &.{}), .first = first, .len = @intCast(n) };
+    return .{ .key = try emit.contentAtom(4, bytes, &.{}, &.{}), .first = @truncate(@as(u128, @bitCast(lo))), .len = n };
 }
 
 fn unitSymbol(emit: *Emit, unit: Zcu.AnalUnit) !SymbolKey {
