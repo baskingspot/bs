@@ -155,7 +155,7 @@ fn assemble(comptime Asm: type, emit: *Emit, block: *const Zcu.GlobalAsm, nth: u
             } else if (eql(u8, directive, ".p2align") or eql(u8, directive, ".balign")) {
                 if (g.cg.e.code.items.len != 0) return g.fail("bs does not support '{s}' after the start of container-level assembly yet", .{s});
                 const first = std.mem.trim(u8, arg[0 .. std.mem.findScalar(u8, arg, ',') orelse arg.len], " \t");
-                const n = std.fmt.parseInt(u8, first, 0) catch return g.fail("bad alignment in '{s}'", .{s});
+                const n = std.fmt.parseInt(u16, first, 0) catch return g.fail("bad alignment in '{s}'", .{s});
                 const a: std.mem.Alignment = if (eql(u8, directive, ".p2align"))
                     if (n < 16) @fromBackingInt(@intCast(n)) else return g.fail("bad alignment in '{s}'", .{s})
                 else if (n != 0 and std.math.isPowerOfTwo(n)) .fromByteUnits(n) else return g.fail("bad alignment in '{s}'", .{s});

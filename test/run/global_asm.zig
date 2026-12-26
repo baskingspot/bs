@@ -7,7 +7,8 @@
 //! it): the langref's `my_func`, a second global after the start of its
 //! block, a local label, a template that is a comptime string
 //! expression, and `.set` aliases of a Zig export and of a label, made
-//! global in another block. The edit leaves the comptime blocks green, so
+//! global in another block. The aarch64 block starts where a table of
+//! exception vectors may. The edit leaves the comptime blocks green, so
 //! an edit build takes their atoms from the cache.
 const builtin = @import("builtin");
 
@@ -30,7 +31,7 @@ comptime {
             \\  mov $10, %eax
             \\1: ret
         ),
-        .aarch64 => asm (".p2align 2\n.global " ++ prefix ++ "my_func\n" ++ prefix ++ "my_func:\n" ++
+        .aarch64 => asm (".balign 0x800\n.global " ++ prefix ++ "my_func\n" ++ prefix ++ "my_func:\n" ++
                 \\  add w0, w0, w1
                 \\  ret
                 \\
@@ -60,6 +61,7 @@ extern fn twice_alias(a: i32) i32;
 extern fn clamp_alias(a: i32) i32;
 
 pub fn main() u8 {
+    if (builtin.cpu.arch == .aarch64 and @intFromPtr(&my_func) % 0x800 != 0) return 1;
     const sum = my_func(12, 24) + clamp10(40) + clamp10(4) - 4 + twice_alias(2) - 4 + clamp_alias(50) - 10;
     return @intCast(sum);
 }
