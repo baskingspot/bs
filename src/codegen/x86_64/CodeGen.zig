@@ -5907,10 +5907,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 const elem_size = try cg.memDest(.rdi, .rdx, data.bin_op.lhs);
                 if (elem_size != 1) try cg.e.imul(.qword, .rdx, .{ .reg = .rdx }, @intCast(elem_size));
                 try cg.load(.rsi, data.bin_op.rhs);
-                const name = @tagName(tag);
-                if (!cg.emit.obj or cg.emit.shared) _ = try cg.emit.requestCompilerRtExport(name);
-                _ = try cg.emit.useExtern(name, false);
-                return cg.e.call(.{ .sym = Emit.externAddrKey(name) });
+                return cg.e.call(.{ .sym = try cg.emit.useMemFunction(@tagName(tag)) });
             }
             const elem_size = try cg.memDest(.rdi, .rcx, data.bin_op.lhs);
             if (elem_size != 1) try cg.e.imul(.qword, .rcx, .{ .reg = .rcx }, @intCast(elem_size));

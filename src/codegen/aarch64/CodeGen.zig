@@ -3681,12 +3681,8 @@ fn callMem(cg: *CodeGen, tag: Inst.Tag, data: Inst.Data) Error!void {
         // libSystem's, through its slot.
         try cg.callExtern(name);
     } else {
-        // A direct call, as upstream's: the link binds it to the program's
-        // export, an input's definition or compiler_rt's (`externTarget`),
-        // and an object leaves it to the symbol of that name.
-        if (!cg.emit.obj or cg.emit.shared) _ = try cg.emit.requestCompilerRtExport(name);
-        _ = try cg.emit.useExtern(name, false);
-        try cg.e.bl(.{ .sym = Emit.externAddrKey(name) });
+        // A direct call, as upstream's.
+        try cg.e.bl(.{ .sym = try cg.emit.useMemFunction(name) });
     }
     try cg.restoreTrace();
 }

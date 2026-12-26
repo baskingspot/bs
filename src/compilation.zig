@@ -1096,6 +1096,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     var emit: Emit = .init(init.gpa, &zcu);
     defer emit.deinit();
     emit.obj = opts.command.isObj() or opts.command == .build_lib or job.check;
+    emit.check = job.check;
     emit.own_mem = own_mem_now;
     emit.rt_code = rt_code;
     emit.pic = if (opts.pie) .pie else if (opts.pic) .pic else .none;

@@ -38,10 +38,16 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
             // `bs build` names the bs that runs it here.
             try p.write("local/bs/compiler", "this one");
             // glibc sets `environ` by another name, which a copy of it in the
-            // executable would miss.
+            // executable would miss. `@memmove` calls compiler_rt's, which the
+            // check must ask for too: the executable replays the check's code.
             try p.write("app.zig",
                 \\pub const panic = @import("std").debug.no_panic;
                 \\pub fn main() u8 {
+                \\    var moved = [_]u8{ 1, 2, 3, 4 };
+                \\    var n: usize = 3;
+                \\    _ = &n;
+                \\    @memmove(moved[1..][0..n], moved[0..n]);
+                \\    if (moved[3] != 3) return 101;
                 \\    if (@import("builtin").link_libc and @extern(*?*anyopaque, .{ .name = "environ" }).* == null) return 100;
                 \\    return @import("lib.zig").value();
                 \\}
