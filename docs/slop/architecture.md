@@ -5843,19 +5843,23 @@ What it settled, for whoever takes it up:
   logs merged by unit key, and `Replay`'s per-node state is written under
   the unit's claim.
 
-## The command line and `bs build` (built 2026-11-03)
+## The command line and `bs build`
 
 - bs is a drop-in for `zig build-exe`, `build-obj`, `build-lib`, `run`,
-  `test` and `build`, and for the two commands build steps and tools run
-  on the compiler: `fmt` (`b.addFmt`; upstream's src/fmt.zig, copied) and
-  `env` (zls's tests read the lib directory from it). `options.parseOptions` sorts every option upstream accepts, and
-  every one upstream's build runner passes, into four classes:
+  `test`, `test-obj`, `translate-c`, `ast-check` and `build`, and for the two
+  commands build steps and tools run on the compiler: `fmt` (`b.addFmt`;
+  upstream's src/fmt.zig, copied) and `env` (zls's tests read the lib
+  directory from it). `cc`, `c++`, `ar` and `ranlib` exec upstream zig, and
+  `objcopy` is `[unsupported]`. `options.parseOptions` sorts every option
+  upstream accepts, and
+  every one upstream's build runner passes, into five classes:
   implemented (`-M`/`--dep`, `--name`, `-femit-bin`, `--cache-dir`,
   `-fsingle-threaded`, `-freference-trace`, `--listen=-`, ...); ignored,
   because it changes nothing bs does (link layout, C-only settings,
   settings bs always has: `-fcompiler-rt`, `-fno-lto`, ...);
   refused only where they would change the output (`-iquote`, `--libc`,
-  `--dynamic-linker`, `--image-base`, `-z`: `options.LinkSetting`);
+  `--dynamic-linker`, `--image-base`, `-z`, `-mcmodel`, `-needed-l`,
+  `-weak-l`: `options.LinkSetting`);
   unsupported, which makes the compile fail with an `[unsupported]`
   diagnostic naming the option and the way out; and unknown, also
   `[unsupported]`. Response files (`@file`, which the runner writes for
@@ -5894,10 +5898,8 @@ What it settled, for whoever takes it up:
 - **Backend flags.** A compilation with `-fllvm` (what `.use_llvm =
   true` in a `build.zig` becomes) in Debug is compiled by
   upstream zig of the same release (**Hand-off to upstream zig** below);
-  other Debug compilations are bs's, with bs's backend and linker. Until 2026-11-14 bs accepted
-  `-fllvm` without a word and compiled it itself (uucode's table
-  generator, which libvaxis builds with `.use_llvm = true` in Debug, then
-  compiled with bs; it now goes to zig). `builtin.zig_backend` names the
+  other Debug compilations are bs's, with bs's backend and linker.
+  `builtin.zig_backend` names the
   backend that compiles (`Options.zigBackend`): `.stage2_x86_64` on
   x86_64-linux in every mode, since bs's x86_64 backend has the
   self-hosted backend's limits (no tail calls, SSE in inline assembly),
@@ -5930,27 +5932,29 @@ What it settled, for whoever takes it up:
   interop").
 - **`bs build`** (`src/BuildRunner.zig`) does what upstream's `zig build`
   does, with bs as the compiler. It compiles upstream's build runner,
-  `<zig lib>/compiler/Maker.zig`, with bs in ReleaseSafe as upstream
-  does, into `<global cache>/bs/o/<hash>/maker`, the hash taken from
-  bs's identity (`Incremental.compilationKey`'s store seed), the zig lib
-  directory and the mode. ReleaseSafe is bs's one code generation, but
-  std takes its ReleaseSafe paths: the runner's `SafeAllocator` captures
-  no stack trace per allocation (in Debug, DWARF unwinding on every
-  allocation was the largest item of a no-change build's runner time),
-  no error return traces, and upstream's `.info` log level. The compile runs from that directory so
-  its key, which includes the working directory, is the same for every
-  project, and a build that changed nothing reuses it without relinking.
-  bs then replaces itself with `maker build --zig-lib=<lib> --zig=<bs>
-  --global-cache=<global> --seed=<random> <user args>`. The runner
-  compiles `build.zig` (with `configurer.zig`) and every compile step by
-  running bs with `--listen=-`.
+  `<zig lib>/compiler/Maker.zig`, into `<global cache>/bs/o/<hash>/maker`,
+  the hash taken from bs's identity (`Incremental.compilationKey`'s store
+  seed), the zig lib directory and the mode (`BuildRunner.tool_mode`). A
+  release bs builds it in ReleaseSafe, as upstream does, and a Debug bs in
+  Debug. ReleaseSafe is bs's one code generation, but std takes its
+  ReleaseSafe paths: the runner's `SafeAllocator` captures no stack trace per
+  allocation (in Debug, DWARF unwinding on every allocation was the largest
+  item of a no-change build's runner time), there are no error return traces,
+  and the log level is upstream's `.info`. The compile runs from that
+  directory so its key, which includes the working directory, is the same for
+  every project, and a build that changed nothing reuses it without
+  relinking. bs then runs `maker build --zig-lib=<lib> --zig=<bs>
+  --global-cache=<global> --seed=<random> <user args>` as a child, so that it
+  can name the steps upstream zig compiled once the runner ends
+  (`reportHandoffs`), and exits with the runner's code. The runner compiles
+  `build.zig` (with `configurer.zig`) and every compile step by running bs
+  with `--listen=-`.
 - **Which bs built it.** The runner keys its configuration cache and its
   steps' manifests on `builtin.zig_version_string`, upstream's "0.17.1"
-  for every bs, and on their inputs, not on the compiler binary, so a
-  `bs build` by another bs kept the last one's configuration: its build
-  graph, and the lint findings its configure compile reported (the
-  ziglint thread, 2026-11-08). Before it replaces itself with the runner,
-  `bs build` writes its identity (the store seed) to `<local
+  for every bs, and on their inputs, not on the compiler binary. Left
+  alone, a build by another bs would keep the last one's configuration: its
+  build graph, and what its configure compile reported. So before it starts
+  the runner, `bs build` writes its identity (the store seed) to `<local
   cache>/bs/compiler` unless the file holds it already, finding the
   local cache as `Maker.zig` does (ZIG_LOCAL_CACHE_DIR, `--cache-dir`,
   else the build root's `.zig-cache`), and `protocol.serve` reports that file
@@ -5959,7 +5963,7 @@ What it settled, for whoever takes it up:
   runner configures and compiles again; programs still see upstream's
   version. The no-change cost is a read of the file and a stat per
   manifest (test/build/check.sh).
-- **`bs doc <symbol>`** (`src/Doc.zig`, owner's request 2026-11-24) is
+- **`bs doc <symbol>`** (`src/Doc.zig`) is
   rockorager's zigdoc in bs: the location, alias chain, category,
   signature, doc comments and members of a public declaration, in
   zigdoc's format. It reads syntax only, parsing a
@@ -5985,15 +5989,19 @@ What it settled, for whoever takes it up:
   global cache, build root or working directory), then either
   `emit_digest` (with `cache_hit` when nothing was compiled) and an empty
   error bundle, or the errors as an error bundle. The output is
-  `<local cache>/o/<digest>/<name>`, where the runner looks for it; the
-  digest is `Incremental.outputDigest`, a salted hash of the compilation's
-  key without `--listen=-`. It does not change with edits, so an edited
-  build relinks in place, and when the output's stat is unchanged
+  `<local cache>/o/<digest>/<name>`, where the runner looks for it. A
+  compilation has two such directories, whose digests
+  (`Incremental.outputDigests`) are salted hashes of its key without
+  `--listen=-`, so they do not change with edits. `zig build --watch` watches
+  the output that run steps execute, also while it builds, and would run them
+  again for a build that writes into that directory. So a build that cannot
+  leave the last output as it is writes into the other directory
+  (`Listener.open`). When the output's stat is unchanged
   (`Incremental.noteOutput`) a no-change build does not touch it, so the
-  runner's InstallArtifact sees nothing to copy. The output directory
-  belongs to the compilation's cache directory, which can recompute its
-  digest: trimming the compilation is to delete it too (cache owner, not
-  built yet; nothing scans `o/`, which upstream's outputs share).
+  runner's InstallArtifact sees nothing to copy. Trimming a compilation's
+  cache directory deletes both of its output directories first, since it can
+  recompute their digests (`cache.maintainCompilations`); nothing scans `o/`,
+  which upstream's outputs share.
   bs also creates `<local cache>/tmp`, which upstream's compiler creates
   and the runner writes into.
 - **An output's writers take turns** (`cache.OutputLock`), from before a link
@@ -6007,18 +6015,20 @@ What it settled, for whoever takes it up:
   when it has changed by then, bs replaces itself with a new process
   (`Restart` in protocol.zig), which does the update from the start.
 - **Every input is reported,** the zig lib directory's files too, so that
-  `--watch` sees an edit there, since 2026-12-23. They are about 700 of a
-  configure script's 720. The runner records the configure script's inputs in
-  its configuration cache manifest, and when the build script cannot be cached
-  (it runs a process, such as ziggy's `git describe`) it hashes each of them
-  on every build. Leaving out the default lib directory's took the runner's own
-  time in a no-change `bs build` of ziggy from 58 to 8 ms (bench/README.md).
+  `--watch` sees an edit there (owner, 2026-12-23: people edit std too). They
+  are about 700 of a configure script's 720. The runner records the configure
+  script's inputs in its configuration cache manifest, and when the build
+  script cannot be cached (it runs a process, such as ziggy's `git
+  describe`) it hashes each of them on every build. Leaving out the default
+  lib directory's files would take the runner's own time in a no-change `bs
+  build` of ziggy from 58 to 8 ms, and would hide those edits
+  (bench/README.md).
 - **Errors over the protocol** travel as std's `ErrorBundle`, built by
   `diag.toBundle` from bs's diagnostic records, and the runner renders
   them in upstream's format, with upstream's text: a compile error has no
   code and none of bs's own notes (candidates, the hint, fixes), since a
   step's `expect_errors` compares the rendered text with what zig gives
-  (2026-11-14, for parity; fastmem's hooks steps expect
+  (fastmem's hooks steps expect
   `error: <@compileError message>`). Only what upstream has no
   counterpart of keeps its code: a lint finding (`[style Z001] ...`, with
   its notes) and an `[unsupported]` error, which the conformance tools
@@ -6027,8 +6037,8 @@ What it settled, for whoever takes it up:
   trace keeps upstream's limit (`-freference-trace=n`, else two frames for
   the first error that has a trace) and its hidden-frame count. A step bs
   cannot build answers every update with one `[unsupported]` error, so the
-  runner reports it as that step's failure and builds the rest; commands
-  bs does not implement (`cc`, `test-obj`, ...) are
+  runner reports it as that step's failure and builds the rest; a command
+  bs does not implement (`objcopy`) is
   served the same way. Without `--listen=-`, bs renders with its own
   renderer (`--error-format`).
 - **Libraries and docs.** `build-lib` (static, upstream's default) writes
@@ -6049,24 +6059,13 @@ What it settled, for whoever takes it up:
   docs (`getEmittedDocs`) for every step.
 - **`--watch`** is upstream's runner keeping each compile step's bs alive
   and sending an `update` per rebuild; each update compiles as a CLI build
-  does, through the on-disk cache. There is no in-memory session (owner's
-  decision, 2026-11-03): replay's lazy edit builds are as fast one-shot as
+  does, through the on-disk cache. There is no in-memory session (owner,
+  2026-11-03): replay's lazy edit builds are as fast one-shot as
   upstream's in-process session. `zig build --watch` panics on Linux older
-  than 6.5 (bench/README.md), for the runner bs builds too, so it is not
-  tested on the orbs.
-- Measured (2026-11-03, orb, bs ReleaseFast, bench.py vaxis `zig-build`,
-  details in bench/README.md): first build of a project with the runner
-  cached 2.37 s (upstream 6.51 s), edit 139–144 ms (1.19–1.20 s), no edit
-  38 ms (24 ms: the Debug runner is slower than upstream's ReleaseSafe
-  one); the build.zig compile 0.69 s first, 1.7 ms unchanged, 0.21 s
-  after an edit (upstream 1.2 s, 6.7 ms, 1.2 s). Compiling the runner is
-  once per bs binary, about 3 s (upstream: once per global cache, 75 s
-  with LLVM). bs's own repository builds with `bs build`, and
-  `bs build test` passes the same 169 steps and 47 of 48 unit tests (1
-  skipped) as `zig build test`; its oracle steps find upstream zig on
-  PATH when the build's compiler is not a zig release.
+  than 6.5, for the runner bs builds too, so it is not tested on the orbs.
+  bench/README.md has the measurements of `bs build` and of `--watch`.
 
-### Finding the zig lib directory at run time (built 2026-11-05)
+### Finding the zig lib directory at run time
 
 A released bs (`just release-build`, shipped by the org's release
 workflow) runs where its build tree is not, so the lib directory it
@@ -6074,8 +6073,9 @@ compiles against (std, compiler_rt, the build runner, translate-c,
 libc's and libc++'s sources) is found when it runs (`src/toolchain.zig`):
 
 - `--zig-lib-dir` (`--zig-lib=` for `bs build`), else `ZIG_LIB_DIR`,
-  else the lib directory of upstream zig: `BS_ZIG`, else `zig` on PATH,
-  else `~/.cache/bs/zig-<host>-0.17.1/zig` (`toolchain.findZig`, which
+  else the lib directory of upstream zig: `BS_ZIG`, else the first `zig` on
+  PATH that is not bs, else `~/.cache/bs/zig-0.17.1/zig` or
+  `~/.cache/bs/zig-<host>-0.17.1/zig` (`toolchain.findZig`, which
   C compiles use too). That zig must report 0.17.1 (`zig version`), and
   `zig env`, run without ZIG_LIB_DIR, names its lib directory, which
   copes with every install layout (release tarball, Homebrew, mise, Nix).
@@ -6093,15 +6093,15 @@ Nothing else in a bs binary depends on where it was built: C and C++
 compiles find upstream zig as above, and the docs viewer and build web
 UI wasm are embedded.
 
-**One release.** bs compiles Zig 0.17.1 only (owner, 2026-12-23; until
-then it also compiled 0.16.0). A project's `minimum_zig_version` is a lower
+**One release.** bs compiles Zig 0.17.1 only (owner, 2026-12-23). A
+project's `minimum_zig_version` is a lower
 bound, which upstream does not check either, so bs builds the project
 anyway; when that build fails and the field names another release, the
 first error gets a note at it (`minimum_zig.note`).
 
-## Fuzzing (designed and built 2026-11-03; x86_64-linux)
+## Fuzzing
 
-Goal: upstream 0.17.1's built-in fuzzer works with bs on x86_64-linux:
+Upstream 0.17.1's built-in fuzzer works with bs on x86_64-linux:
 `-ffuzz`, `std.testing.fuzz`, and `zig build test --fuzz` under `bs
 build`. Agents fuzz to find a crash, then minimize and fix it.
 
@@ -6120,11 +6120,9 @@ separate compilation (a static library, ReleaseFast, uninstrumented, with
 its own root, `std_options`, and copy of std), so its own work never
 shows as coverage. Upstream's self-hosted x86_64 backend, its Linux Debug
 default, does not instrument: `--fuzz` there fails with "pcs_len was
-zero". Measured (orb, `zig build test --fuzz=30M -Dllvm`, fresh cache):
-upstream's LLVM build finds a planted out-of-bounds write behind a
-`key=bs!` prefix after 6.7 M runs, about 20 s.
+zero".
 
-**bs's design.**
+**What bs does.**
 
 - **Command line.** `-ffuzz` and `-fno-fuzz` are per module, as
   upstream's: each `-M` takes the last one before it, and a root file
@@ -6143,7 +6141,7 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   module's in every module, where upstream gives each module its own.
   `zig build --fuzz` passes `-ffuzz` ahead of the root module and a
   module's `.fuzz` ahead of its `-M`. `-ffuzz` on `build-obj` and
-  `build-lib` is `[unsupported]` for now. For aarch64-linux and
+  `build-lib` is `[unsupported]`. For aarch64-linux and
   aarch64-macos, where the aarch64 backend places no points and the
   Mach-O linker defines no section bounds, a compilation with `-ffuzz` on
   any module goes to upstream zig (**Hand-off to upstream zig**), which
@@ -6173,21 +6171,21 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   fuzzer.zig's `export fn`, and fuzzer.zig's `extern fn runner_test_run`
   to the test runner's. Unit keys stay unique because module names do:
   the family's names hold an '=', which no `-M` name can.
-  Why not a separate compilation linked in: bs's linker does not read
-  objects, and a second Zcu would need its own cache manifest, relink
-  path, error numbering and symbol-key salt. As a family, the fuzzer gets
+  Why not a separate compilation linked in: a second Zcu would need its own
+  cache manifest, relink path, error numbering and symbol-key salt. As a
+  family, the fuzzer gets
   the per-declaration cache, parallel CodeGen, edit builds and debug info
   for free; the cost is analyzing the std code fuzzer.zig reaches a
   second time, once per project (it is cached like any other unit).
-- **Coverage points**, upstream's set. Sema marks the arms of the
-  branches the user wrote (`Ir.CondBr.arms`, upstream's
+- **Coverage points** are upstream's set. Sema marks the arms of the
+  branches the user wrote (`Ir.CondBr.cover`, upstream's
   `then_cov`/`else_cov`): both arms of a ZIR `condbr` (`if`, `while`,
   `orelse`, `catch`), of `and`/`or`, and of the error check of
   `catch |e| switch`, and the error arm of `try`. Branches Sema adds
   itself (safety checks, error-trace bookkeeping, `select`, switches
   lowered as chains, vector loops) and switch cases get none, as
   upstream's. The shared SSA layer turns the marks into points
-  (`Ssa.place` with `cover`), so aarch64 reuses them: the function's
+  (`Ssa.place` with `cover`): the function's
   entry, and each marked arm that is not cold. A cold arm (a call of a
   noreturn function, such as `@panic`) ends the run, so its counter
   would tell the fuzzer nothing. A covered block is never bypassed by
@@ -6201,8 +6199,8 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   adding to it, which is all the fuzzer reads (zero or not), cannot wrap
   to zero after 256 hits as an 8-bit add does, needs no load, and touches
   no register and no flag, so it goes anywhere without the allocator's
-  knowledge. On aarch64 it will be `adrp`/`strb` with a scratch register.
-- **Atoms.** An instrumented function's unit gets two more atoms, keyed
+  knowledge.
+- **Atoms** (`Emit.addCoverage`). An instrumented function's unit gets two more atoms, keyed
   from its function key: the counters (section `sancov_cntrs`, zero-fill,
   alignment 1, one byte per point) and the PC table (section
   `sancov_pcs`, alignment 8, one `x86_64_abs64` relocation per point to
@@ -6213,17 +6211,14 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   section and the two atoms are added together, the two arrays line up
   index for index, as the fuzzer requires; their sizes (n and 8n bytes)
   need no padding between atoms.
-- **Format changes** (append-only): `Atom.Section` gains `sancov_cntrs`
-  and `sancov_pcs` (the cache stores the section as a byte and checks it
-  with `std.enums.fromInt`; `Elf.Place.section` has 4 bits, for
-  these eight and `.data.rel.ro`, taken from the 38-bit offset). The ELF linker places `__sancov_pcs1` after `.rodata`
+- **Sections.** The ELF linker places `__sancov_pcs1` after `.rodata`
   in the R segment and `__sancov_cntrs` (NOBITS) after `.bss`, and
   writes their section headers only when they are not empty, so a build
-  without `-ffuzz` links exactly as before. It defines the four
+  without `-ffuzz` links as if they did not exist. It defines the four
   boundary symbols as link-time addresses (`Atom.SymbolKey.sectionBound`),
   which the extern slots of `@extern("__start___sancov_cntrs")` and the
   others name; the cached relink passes their symbol numbers
-  (`Elf.Symbols.bounds`). Objects do not get the sections yet.
+  (`Elf.Symbols.bounds`). Objects do not get the sections.
 - **Cache.** Instrumented atoms differ from plain ones, so the store
   seed and the compilation key include the flag (the target string gets
   `+fuzz`). No node key holds a module's flag, so the target string also
@@ -6236,8 +6231,7 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   inputs by key (`<module>:<path>`), so an edit of a std file outdates
   both copies.
 - **Cost when off**: one flag test per function in CodeGen and per
-  `place`, and the linker's per-section arrays grow from 6 to 8 entries;
-  no extra atoms, sections, analysis or format bytes.
+  `place`; no extra atoms, sections, analysis or format bytes.
 - **`bs build`.** The runner's fuzz rebuild passes `-ffuzz` and bs
   builds it; the test binary runs as upstream's does. `--fuzz` without a
   limit also serves upstream's web UI, whose wasm client (lib/build-web)
@@ -6251,52 +6245,17 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   another `--zig-lib-dir` the client stays the embedded one.
 - **The fuzzer's hot loop.** Each run, the fuzzer reads the counters 64
   at a time (`PcBitsetIterator.next`:
-  `@as(@Vector(64, u8), @splat(0)) != counters[0..64].*`). Sema maps a
-  runtime vector operation with a loop over the elements, about 25
-  instructions per element, which made that line 95% of the fuzzer's
-  time. Sema now lowers `==` and `!=` on byte vectors of 8 to 64
-  elements (multiples of 8) as u64 words (`cmpBytes`: xor, a carry-free
-  "byte is nonzero" test, and a multiply that gathers the eight top bits),
-  in every build: std's `mem.eql`, `indexOfScalar` and `countScalar` use
-  the same compare. Since the backend lowers vectors in XMM registers
-  ("Vectors" above), runtime compares go there instead (`pcmpeqb`/
-  `pmovmskb`, four of each for 64 bytes); `cmpBytes` remains for
-  targets whose backend does not (aarch64, until NEON lowering).
+  `@as(@Vector(64, u8), @splat(0)) != counters[0..64].*`), and this line
+  dominates its time. The backend lowers the compare in vector registers
+  ("Vectors" above): `pcmpeqb` and `pmovmskb`, four of each for 64 bytes.
 
-**Measured** (orb, 4 vCPU, ReleaseFast bs, 2026-11-04):
-
-- Finding bugs: `bs build test --fuzz=60M` finds the `key=bs!`
-  overflow above in 3 tries out of 3, after 14.0 M, 13.7 M and 3.3 M runs
-  (131, 107 and 25 s); upstream LLVM finds it after 6.7 M, 8.5 M and
-  6.2 M runs, 18 to 27 s. (`zig build test-build` plants a crash that needs
-  no coverage; `compile_tests/driver.zig` checks the counters and their
-  addresses in a program of its own.) The test has 9 522 points, against
-  upstream's 10 172 (19 787 before Sema marked user branches). bs runs
-  about 130 k inputs/s against upstream LLVM's 335 k/s (90 k/s with
-  twice the points, 10 k/s before `cmpBytes`). The rest is backend code
-  quality: `PcBitsetIterator.next` still takes 43% of the fuzzer's time,
-  `SafeAllocator.init` 18% and `isFresh` 9%. Re-measured 2026-11-04 on
-  main 5d9b337 (`key=` test, `--fuzz=3M --seed=1`, 10 725 points, runner
-  start included): 15.3 s, about 210 k/s, after the backend's `@splat`
-  and copy work; 14.2 s (about 227 k/s) with the fuzzer's family built
-  ReleaseFast, as upstream's; upstream LLVM 8.3 s. `PcBitsetIterator.next`
-  is 54% of the fuzzer process's time, `SafeAllocator.init` (two 16 KiB
-  copies of the allocator per input) 11%, `isFresh` 10%.
-- Compile time, `bs test` of that test, cache off: 0.16 s plain, 0.34 s
-  with `-ffuzz` (the fuzzer's family analyzes std's code a second time;
-  86 MB against 48 MB peak). A rebuild with nothing changed takes 0.00 s
-  either way, and an edit of a function body 0.01 to 0.03 s. Upstream
-  `zig test -ffuzz -fllvm`, fresh cache: 27.9 s (7.6 s without
-  `-ffuzz`).
-- Run time of instrumented code (bench/runtime as tests, plain against
-  `-ffuzz`): fib 0.11 to 0.12 s, sieve 0.14 to 0.24 s, sort 0.38 to
-  0.40 s, hash and nbody within noise, fmt 0.12 to 0.13 s. Upstream LLVM
-  Debug pays more for its atomic adds: fib 0.14 to 0.70 s, sieve 0.51 to
-  1.00 s.
-- Off: std's tests compile in the same time as on main (median of 6,
-  6.76 s against 6.75 s), and in a hello world only the functions with
-  byte-vector compares change (`cmpBytes`: `mem.indexOfScalar` and
-  `mem.eql` over 4 KiB run 2.7x faster).
+With empty caches, bs compiled a fuzz test in 0.34 s and upstream in 27.9 s
+(2026-11-04). Its fuzzer took 14.2 s for 3 M inputs and upstream LLVM's
+8.3 s. The rest is the quality of the code for `PcBitsetIterator.next` and
+`SafeAllocator.init`. It finds a planted
+overflow behind a `key=bs!` prefix after 3 to 14 M runs, upstream after 6 to
+9 M. `zig build test-build` plants a crash that needs no coverage, and
+`compile_tests/driver.zig` checks the counters and their addresses.
 
 ## C interop (milestone 9; designed 2026-11-03, for review)
 
