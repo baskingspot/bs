@@ -1735,7 +1735,7 @@ def run_one_case(compiler, case, args, workdir):
     elif kind != "run":
         r["status"] = "pass"
     else:
-        code, out, err, timed_out = run_process([str(bin_path)], out_dir, args.run_timeout)
+        code, out, err, timed_out = run_process(exec_argv(bin_path), out_dir, args.run_timeout)
         r["exit"], r["stdout"] = code, out[-LOG_LIMIT:]
         if timed_out:
             r["status"] = "run_timeout"
