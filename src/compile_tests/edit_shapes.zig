@@ -265,7 +265,7 @@ fn step(p: *Project, shapes: *const Shapes, dropped: *const Dropped, s: *const S
     const want: Outcome = if (p.errors.len != 0) .{ .errors = p.errors } else .{ .image = try p.read("clean") };
     if (std.meta.activeTag(got) != std.meta.activeTag(want)) return error.OtherOutcome;
     if (got == .errors) {
-        if (std.mem.eql(u8, try withoutTraces(arena, got.errors), try withoutTraces(arena, want.errors))) return false;
+        if (std.mem.eql(u8, got.errors, want.errors)) return false;
         say("edit build:\n{s}clean build:\n{s}", .{ got.errors, want.errors });
         return error.OtherErrors;
     }
@@ -294,15 +294,6 @@ fn step(p: *Project, shapes: *const Shapes, dropped: *const Dropped, s: *const S
         return error.OtherOutput;
     }
     return true;
-}
-
-/// Errors without their reference traces, which an edit build knows only as
-/// far as it analyzed the referrers again.
-fn withoutTraces(arena: Allocator, errors: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, errors, '\n');
-    while (lines.next()) |line| if (!std.mem.startsWith(u8, line, "  ref: ")) try out.print(arena, "{s}\n", .{line});
-    return out.items;
 }
 
 /// A symbol's name without the number of a generic instance, which counts

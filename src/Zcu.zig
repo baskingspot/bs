@@ -48,10 +48,6 @@ deps: std.array_hash_map.Custom(AnalUnit, []const Dependee, AnalUnit.ArrayContex
 /// those, ascending. Such an edge counts for invalidation, but the unit
 /// does not resolve its dependee itself. Arena-allocated.
 conditional_deps: AnalUnit.Map([]const u32),
-/// What each unit whose analysis failed had read before it did, without
-/// conditional dependencies (`recordFailedDeps`): the units a failing
-/// build reaches through it, for `Replay.errorsReached`. Arena-allocated.
-failed_deps: AnalUnit.Map([]const Dependee),
 /// Empty dependee maps with their capacity kept, for Sema's per-unit sets
 /// (`Sema.takeDepMap`), so that each of the many units does not grow a
 /// fresh one. Per analysis thread once Sema runs in parallel.
@@ -609,7 +605,6 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .namespaces = .empty,
         .deps = .empty,
         .conditional_deps = .empty,
-        .failed_deps = .empty,
         .dep_maps = .empty,
         .string_cache = &.{},
         .nav_ptrs = .empty,
@@ -691,7 +686,6 @@ pub fn deinit(zcu: *Zcu) void {
     zcu.comptime_decls.deinit(gpa);
     zcu.comptime_memo.deinit(gpa);
     zcu.conditional_deps.deinit(gpa);
-    zcu.failed_deps.deinit(gpa);
     for (zcu.dep_maps.items) |*m| m.deinit(gpa);
     zcu.dep_maps.deinit(gpa);
     gpa.free(zcu.string_cache);
@@ -1512,16 +1506,6 @@ pub fn recordDeps(zcu: *Zcu, unit: AnalUnit, deps: []const Dependee, conditional
     if (conditional.len != 0) {
         try zcu.conditional_deps.put(zcu.gpa, unit, try zcu.arena.allocator().dupe(u32, conditional));
     } else _ = zcu.conditional_deps.remove(unit);
-    _ = zcu.failed_deps.remove(unit);
-}
-
-/// Records what `unit` read before its analysis failed (`failed_deps`):
-/// `deps` with `conditional[i]` set for each conditional one.
-pub fn recordFailedDeps(zcu: *Zcu, unit: AnalUnit, deps: []const Dependee, conditional: []const bool) !void {
-    const arena = zcu.arena.allocator();
-    var plain: std.ArrayList(Dependee) = .empty;
-    for (deps, conditional) |d, c| if (!c) try plain.append(arena, d);
-    try zcu.failed_deps.put(zcu.gpa, unit, plain.items);
 }
 
 /// Renders a unit's stable key, which does not depend on analysis order or
@@ -1791,8 +1775,7 @@ fn unqueueFunc(zcu: *Zcu, func: InternPool.Index) void {
 /// reached (`Replay.assumeReached`), such as a thread's entry point that
 /// calls the old `fn serve(port: u16)` after a `named: bool` parameter was
 /// added. Its body is the new ZIR, so Sema must not analyze it against the
-/// old type; and its unit key, its declaration's, names the new function's
-/// node (`Replay.errorsReached`). Only a resolved declaration can tell.
+/// old type. Only a resolved declaration can tell.
 pub fn isStaleFunc(zcu: *Zcu, func: InternPool.Index) bool {
     const ip = &zcu.ip;
     const f = ip.keyPayload(.func, func);
@@ -2096,10 +2079,11 @@ pub fn analyzeAll(zcu: *Zcu, sink: anytype) !void {
     };
     // A lazy edit build also walks the last build's graph from them.
     const lazy = if (zcu.replay) |r| r.lazy else false;
+    const walks_first = lazy and zcu.replay.?.traced == null;
     if (lazy) try zcu.replay.?.startWalk();
     var queues: Queues = .{};
     while (true) {
-        if (lazy and zcu.replay.?.walking()) {
+        if (walks_first and zcu.replay.?.walking()) {
             try zcu.replay.?.walk();
             continue;
         }

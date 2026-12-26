@@ -228,6 +228,9 @@ recording: ?Io.Future(anyerror!Recorded) = null,
 /// An edit build's replay of `prev` (`beginReplay`); the atoms it loaded
 /// point into its packs until `close`.
 replay: ?*Replay = null,
+/// The nodes of the units that a build that failed analyzed again, for the
+/// build that finds its errors (`checkErrors`).
+redone: std.bit_set.Dynamic,
 /// Why a relink failed that a full build could not do either, as when the
 /// disk is full, with `error.LinkFailed`; allocated with `gpa`.
 link_error: ?[]const u8 = null,
@@ -290,6 +293,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .force_undefined = &.{},
         .libc_first = false,
         .renew_output = false,
+        .redone = .{},
         .verify = .off,
         .lint_changed = false,
         .exits = true,
@@ -383,6 +387,7 @@ pub fn close(inc: *Incremental) void {
     }
     inc.maintainGlobal();
     if (inc.replay) |r| r.destroy();
+    inc.redone.deinit(inc.gpa);
     if (inc.link_error) |e| inc.gpa.free(e);
     if (inc.prev) |*m| m.close(inc.gpa, inc.io);
     inc.global.close(inc.io);
@@ -1734,6 +1739,9 @@ fn noRelink(inc: *const Incremental, comptime fmt: []const u8, args: anytype) bo
 
 pub const ReplayMode = enum {
     lazy,
+    /// After a build that failed: finds its errors as a full build does
+    /// (`Replay.traced`).
+    traced,
     eager,
     off,
 
@@ -1747,7 +1755,13 @@ pub const ReplayMode = enum {
     /// changing memory functions retries at the current level.
     pub fn retry(mode: ReplayMode, reason: anyerror) ?ReplayMode {
         return switch (reason) {
-            error.LazyFallback => if (mode == .lazy) .eager else null,
+            error.LazyFallback => if (mode == .lazy or mode == .traced) .eager else null,
+            // An eager build after a traced one has other errors than that.
+            error.ErrorsRerun => switch (mode) {
+                .lazy => .traced,
+                .eager => .off,
+                .traced, .off => null,
+            },
             error.NamesFullBuild => if (mode != .off) .off else null,
             error.NamesRerun, error.OwnMemRerun => mode,
             else => null,
@@ -1785,10 +1799,12 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // Nor does it follow a donor of another kind of output: its log would
     // keep that kind, and an object may leave symbols undefined that an
     // executable's link must report.
+    // None of this matters to a build that links and records nothing.
+    const traced = mode == .traced;
     const other_inputs = inc.donor != null and (has_inputs or linksInputs(m)) and !try inc.donorSharesLinkInputs(m);
-    const lazy = !rebound and !other_inputs and mode == .lazy and inc.prev.?.output == inc.output and (inc.own_mem_fixed or @as(u2, @bitCast(inc.own_mem)) == 0) and
+    const lazy = traced or !rebound and !other_inputs and mode == .lazy and inc.prev.?.output == inc.output and (inc.own_mem_fixed or @as(u2, @bitCast(inc.own_mem)) == 0) and
         (!has_inputs or (!inc.link_objects_pending and (inc.donor != null or !try inc.linkInputsChanged(m))));
-    const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
+    const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, if (traced) &inc.redone else null, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             if (inc.timing) print("cache: not replaying: {t}\n", .{err});
@@ -3139,7 +3155,7 @@ fn dropRecord(inc: *Incremental, len: u64) void {
     f.setLength(inc.io, len) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
-/// Ends the lazy replay, for the caller to build again eagerly.
+/// Ends the replay, for the caller to build again eagerly.
 fn fallBack(inc: *Incremental) error{LazyFallback} {
     inc.dropDonorBase();
     inc.endReplay();
@@ -3149,13 +3165,21 @@ fn fallBack(inc: *Incremental) error{LazyFallback} {
     return error.LazyFallback;
 }
 
-/// For a lazy build that failed: builds again eagerly if a unit with an
-/// error may be one a full build does not reach (`Replay.errorsReached`).
-pub fn checkLazyErrors(inc: *Incremental, emit: *const Emit) !void {
+/// After an edit build's analysis: builds again for the errors of a full
+/// build if it failed (`Replay.traced`). If that finds none, a full build
+/// does not reach the units with errors; it builds again eagerly then, and
+/// also if an error may be of an export this build does not know.
+pub fn checkErrors(inc: *Incremental, emit: *const Emit, failed: bool) !void {
     const r = inc.replay orelse return;
-    if (!r.lazy or !bindsExports(emit) and try r.errorsReached()) return;
-    if (inc.timing) print("cache: building again eagerly: an error may be in a unit a full build does not reach, or of an export this build does not know\n", .{});
-    return inc.fallBack();
+    const traced = r.traced != null;
+    if (traced and failed and !bindsExports(emit) or !traced and !failed) return;
+    if (inc.timing) print("cache: building again {s}\n", .{if (traced) "eagerly: the errors may not be a full build's" else "for the errors of a full build"});
+    if (!traced) {
+        try inc.redone.resize(inc.gpa, r.state.len, false);
+        for (r.state, 0..) |state, n| inc.redone.setValue(n, state == .red);
+    }
+    const eagerly = inc.fallBack();
+    return if (traced) eagerly else error.ErrorsRerun;
 }
 
 /// Whether code of this build depends on the exports (`Emit.pcrelTarget`),

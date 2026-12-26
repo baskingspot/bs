@@ -96,9 +96,6 @@ deps: std.ArrayList(Zcu.Dependee),
 /// Per entry of `deps`: whether only a lowering for the comptime
 /// evaluator read it (see `Zcu.conditional_deps`).
 deps_conditional: std.ArrayList(bool),
-/// Whether `finish` recorded `deps`: otherwise the unit failed, and
-/// `destroy` records what it read (`Zcu.recordFailedDeps`).
-finished: bool,
 /// The entries of `deps` with their indices, once it is long enough to
 /// search this way.
 deps_set: DependeeMap,
@@ -1112,7 +1109,6 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .switch_seen_pool = .empty,
         .deps = .empty,
         .deps_conditional = .empty,
-        .finished = false,
         .deps_set = .empty,
         .dep_cache = @splat(0),
         .memo_dep_cache = @splat(0),
@@ -1155,12 +1151,6 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
 fn destroy(sema: *Sema) void {
     const gpa = sema.gpa;
     if (sema.zcu.unit_timing) |*t| t.stop(gpa, sema.zcu.io, sema.owner, sema.timer);
-    // Not a lowering for the comptime evaluator, which is no analysis of
-    // its unit. Without the record, a failing lazy build builds again
-    // eagerly (`Replay.errorsReached`).
-    if (!sema.finished and sema.bc == null) {
-        sema.zcu.recordFailedDeps(sema.owner, sema.deps.items, sema.deps_conditional.items) catch {}; // ziglint-ignore: Z026 -- without it a failing lazy build builds again eagerly
-    }
     sema.ir_insts.deinit(gpa);
     sema.ir_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -1189,7 +1179,6 @@ fn finish(sema: *Sema) !void {
     var conditional: std.ArrayList(u32) = .empty;
     for (sema.deps_conditional.items, 0..) |c, i| if (c) try conditional.append(sema.arena, @intCast(i));
     try sema.zcu.recordDeps(sema.owner, sema.deps.items, conditional.items);
-    sema.finished = true;
 }
 
 fn rootBlock(sema: *Sema, namespace: u32, src_base: Ast.Node.Index, is_comptime: bool) Block {
@@ -2090,8 +2079,8 @@ fn analyzeUnionLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternP
 /// its type, is a function of the last build that this one does not have
 /// (`Zcu.isStaleFunc`): its declaration decides, resolved first as in a
 /// full build. The error is for the cache, not the user: no full build
-/// reaches such a function, so a lazy build that does builds again
-/// eagerly (`Replay.errorsReached`).
+/// reaches such a function, nor does the build that finds a failed one's
+/// errors (`Incremental.checkErrors`).
 fn refuseStaleFunc(sema: *Sema, block: *Block, src: Src, func: Index) CompileError!void {
     const zcu = sema.zcu;
     if (zcu.replay == null) return;
@@ -2135,7 +2124,7 @@ pub fn analyzeFuncBody(zcu: *Zcu, func_index: Index) CompileError!Ir {
     // A function an edit build decoded from the last build's records may
     // be gone, with a type that does not fit its ZIR's parameters: its
     // declaration decides, resolved first as in a full build. The error
-    // sends a lazy build back to an eager one (`Replay.errorsReached`).
+    // makes the build start again (`Incremental.checkErrors`).
     try sema.refuseStaleFunc(&block, block.nodeSrc(.zero), func_index);
     for (fn_ty.param_types) |pt| try sema.resolveLayout(&block, block.nodeSrc(.zero), pt);
     try sema.resolveLayout(&block, block.nodeSrc(.zero), fn_ty.return_type);

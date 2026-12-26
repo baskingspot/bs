@@ -486,7 +486,7 @@ test "edit of data that an unchanged generic instance points to" {
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
 // its only referrer, now fails first, so a full build never reaches `thing`
-// and reports no error in it (`Replay.errorsReached`).
+// and reports no error in it (`Replay.traced`).
 test "edit with an error in a function no longer reached" {
     try with(struct {
         fn leaf(p: *Project, sentinel: u8) !void {
@@ -935,16 +935,14 @@ test "errors in an edit of a program that compiled" {
             } else unreachable;
             const block = std.mem.findLast(u8, source, "\n// error\n").?;
             var code = source[0..block];
-            var want: std.ArrayList([]const u8) = .empty;
+            var want: std.ArrayList(u8) = .empty;
             var lines = std.mem.splitScalar(u8, source[block + "\n// error\n".len ..], '\n');
             while (lines.next()) |line| if (std.mem.cutPrefix(u8, line, "// edit-from: ")) |texts| {
                 const end = std.mem.findPos(u8, texts, 1, "\" \"").? + 1;
                 const now = try std.zig.string_literal.parseAlloc(p.arena, texts[0..end]);
                 const at = std.mem.find(u8, code, now).?;
                 code = try std.mem.concat(p.arena, u8, &.{ code[0..at], try std.zig.string_literal.parseAlloc(p.arena, texts[end + 1 ..]), code[at + now.len ..] });
-            } else if (line.len > 3 and !std.mem.startsWith(u8, line, "//   ref: ")) {
-                try want.append(p.arena, if (std.mem.startsWith(u8, line, "// " ++ name)) line["// ".len + name.len ..] else line[3..]);
-            };
+            } else if (line.len > 3) try want.print(p.arena, "{s}\n", .{line[3..]});
             try p.write(name, code);
             if (try p.build(name, .{})) |errors| {
                 print("{s}\n", .{errors});
@@ -952,7 +950,8 @@ test "errors in an edit of a program that compiled" {
             }
             try p.write(name, source);
             const errors = try p.build(name, .{}) orelse return error.Compiled;
-            for (want.items) |line| try expectContains(errors, line);
+            const dir = errors[0..std.mem.find(u8, errors, name).?];
+            try expectContains(try std.mem.replaceOwned(u8, p.arena, errors, dir, ""), want.items);
         }
     }.check);
 }

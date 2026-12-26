@@ -5327,22 +5327,25 @@ records only what changed, and links from the manifest.
   (`Emit.extern_data`), or a change in the link's inputs outside the atoms
   (external symbols, whether the error name table is written, and new
   error names while it is). `BS_CACHE_TIMING` says why.
-- *Failing lazily.* A lazy build that fails prints its errors without
-  recording, but only if a full build reaches each unit with one
-  (`Replay.errorsReached`, called from `main` before the errors are
-  returned): a walk from the roots over the edges that hold now, a red
-  node's from this build's analysis (`Zcu.deps` without its conditional
-  ones; for a unit that failed, what it read before it did,
-  `Zcu.failed_deps`, which `Sema.destroy` records; and the functions it
-  queued), any other node's recorded ones,
-  none out of an outdated node left undecided. Otherwise it builds
-  again eagerly. The walk's assumption (`assumeReached`) can enter a
-  unit from an assumed node that a unit analyzed again no longer
-  reaches: one that takes a function's address rather than calling it
-  (no `func_inline` edge, so not outdated), whose referrer now fails
-  before referring to it.
-  The check costs a walk of the graph, and only failing lazy builds pay
-  it.
+- *Failing.* What a full build reports depends on the order of its analysis:
+  a reference trace names the first unit that referred to another, a
+  dependency loop starts at the unit analysis entered it from, and an error
+  counts only if analysis reaches it. A lazy build goes where the edits are, so
+  when one fails it builds again to find the errors (`Replay.traced`,
+  `Incremental.checkErrors`): every unit from which references lead to one
+  that the failed build analyzed again is too (`outdateCallers`), from the
+  roots and in a full build's order, and the walk of the others, which the
+  type names need, comes last. The other units stay unloaded, as in any lazy
+  build. Starting from the units an edit reaches, before their dependencies'
+  results are compared, would analyze most of a program after a declaration
+  is added to its root file. If that finds no
+  error, only a unit that a full build does not reach had one, and an eager
+  build follows: `assumeReached` can enter a unit from an assumed node that a
+  unit analyzed again no longer reaches, such as one that takes a function's
+  address, whose referrer now fails before referring to it. An eager build
+  that fails is followed by one without the cache.
+  Only failing builds pay for this: up to about as much as the first of the
+  two builds took.
 - *Functions of the last build.* A unit's records can name a function as it
   was: a thread's
   entry point under the old `std.Thread.spawn` instance names the old
@@ -5350,8 +5353,8 @@ records only what changed, and links from the manifest.
   That item is no function of this build (`Zcu.isStaleFunc`: its
   declaration's value, or its generic owner's, is another), and its
   unit key, its declaration's, is the new function's. Sema refuses to
-  analyze its body (the new ZIR) against the old type, and
-  `errorsReached` finds no node for it, so the build goes eager
+  analyze its body (the new ZIR) against the old type, which starts the
+  build again, and that one does not reach the item
   (test/run/edit_spawn_param.zig). A call that reads the callee's ZIR
   (generic, inline or comptime) refuses such a function too
   (`Sema.refuseStaleFunc`; test/run/edit_generic_param.zig). A generic
@@ -7192,12 +7195,10 @@ unit not yet analyzed or queued, so the hot path pays nothing; the map costs
 about 8 MB on the std test build. The site is a lazy `Src` resolved only when
 an error is rendered. Each error records its failed unit, and the trace
 follows first references from it until a unit nothing referred to. First
-references are deterministic because one thread analyzes in a fixed order.
-*Known gap:* in an edit build, a referrer loaded green from the cache
-records nothing, so its frame is missing: an error in a function whose
-callers did not change has no `ref:` line, and a build without a cache shows
-it. Closing the gap needs the manifest to keep each unit's first reference
-site.
+references are deterministic because one thread analyzes in a fixed order. A
+unit loaded from the cache records none, so an edit build that fails analyzes
+the units that lead to its errors again ("*Failing*" under "Edit builds:
+replaying cached results").
 
 Notes that point at declarations (`decl` in the record) show the
 declaration's source line after the message: `function return type
@@ -7624,8 +7625,3 @@ the choice instead of failing:
   With `cx16` (x86-64-v2) 128-bit atomics are allowed, as upstream
   (`Sema.atomicElemType`), and lowered with `lock cmpxchg16b`
   (`codegen/x86_64/atomic128.zig`).
-
-## Known defects
-
-- An error in an edit build has no `ref:` frame for a caller loaded from the
-  cache ("The diagnostic record").

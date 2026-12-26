@@ -604,6 +604,8 @@ test "edit retries preserve the strongest replay restriction so far" {
     try testing.expectEqual(.off, eager.retry(error.NamesFullBuild).?);
     try testing.expectEqual(null, eager.retry(error.LazyFallback));
     try testing.expectEqual(null, off.retry(error.LazyFallback));
+    try testing.expectEqual(.eager, lazy.retry(error.ErrorsRerun).?.retry(error.LazyFallback).?);
+    try testing.expectEqual(.off, eager.retry(error.ErrorsRerun).?);
     try testing.expectEqual(null, off.retry(error.NamesFullBuild));
     for ([_]ReplayMode{ lazy, eager, off }) |mode| {
         try testing.expectEqual(mode, mode.retry(error.NamesRerun).?);
@@ -1356,6 +1358,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     for (lint_state.covered_files.items) |i| zcu.lint_covered.set(i);
     try zcu.analyzeAll(&emit);
     try zcu.checkExportCollisions();
+    if (inc_opt) |i| try i.checkErrors(&emit, zcu.failed());
     if (bench_runs != 0) try emit.benchCodegen(bench_runs);
     stages.markSplit("sema", "codegen", emit.codegen_ns);
     sema_node.end();
@@ -1379,7 +1382,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     if (lint_cfg) |cfg| if (zcu.lint_findings.items.len != 0) {
         astgen_errors = try std.mem.concat(arena, diag.Diagnostic, &.{ astgen_errors, try semaLintDiagnostics(arena, &fe, &zcu, cfg, paths) });
     };
-    if (zcu.failed()) if (inc_opt) |i| try i.checkLazyErrors(&emit);
     // A lazy edit build leaves the test list as the last build linked it.
     if (is_test and !(if (zcu.replay) |r| r.lazy else false)) Sema.populateTestFunctions(&zcu) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
