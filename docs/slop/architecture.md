@@ -4041,7 +4041,7 @@ Two ways were compared:
   installed executable loses them, and lldb skips an object whose
   mtime moved.
 
-**Tests.** build.zig's `addMachOInputs` has upstream's Clang compile
+**Tests.** build.zig's `addTestInputs` has upstream's Clang compile
 test/link_input/macho_*.c for aarch64-macos and `zig ar
 --format=darwin` archive two of them, and Archive.zig's and
 MachOInput.zig's tests embed the results, so they run on Linux too. The
@@ -4708,17 +4708,10 @@ Rejected, with that benchmark:
   into the manifest's log (not past the fold size).
   below); recording comptime side effects.
 
-### Edit builds: replaying cached results (designed 2026-11-03, for review)
-
-Being built in steps (each mergeable, full builds unchanged): result
-hashes (done), references (2a, done), seeds from ZIR (2b, done), result
-closures (3, done), the hook and the verify mode (4a, done; see "Step 4a
-as built" below), and lazy edit builds with a Delta and a relink from the
-manifest (4b, done; see "Step 4b as built"). What an edit
-build does, and what it needs from Sema, Zcu, and the InternPool:
+### Edit builds: replaying cached results
 
 **Flow.** The no-edit check finds changed inputs. The frontend loads every
-file as today (unchanged files are ZIR cache hits). Before Sema runs,
+file (unchanged files are ZIR cache hits). Before Sema runs,
 `Incremental` computes the *seeds* from the changed files alone
 (`src/cache/seeds.zig`). Each node records its source
 (`Manifest.Source`, a `sources` section parallel to the nodes): an input
@@ -4736,23 +4729,20 @@ recorded instruction to the new ZIR. A node is a seed if its instruction
 no longer maps, if its `src_hash` changed (for `func_body`, its result,
 which is that hash; a type whose key moved does not map either, see
 "Analysis units"), if its container's declaration names changed, in
-order (`namespace`), or if the name it looks up appeared, disappeared,
-or changed `pub` (`namespace_name`); a changed embedded file's node is a
+order (`namespace`), if the name it looks up appeared, disappeared,
+or changed `pub` (`namespace_name`), or if its declaration's deprecation, a
+doc comment that no source hash covers, changed (`deprecation`). A changed
+embedded file's node is a
 seed, and without the old ZIR every node of the input is. A container's
 `src_hash` is AstGen's fields hash with the attributes AstGen 0.17.1
 leaves out of it mixed in (`seeds.srcHash`): a struct's layout, a
-union's kind, an enum's `_`. Until 2026-11-06 an edit to one alone
-(`struct` to `extern struct`) left the layout green: a stale
-`@sizeOf`, or a missing compile error (the edit hunter, seed 5202;
-test/run/edit_container_attrs.zig). Recording the
-sources costs nothing measurable and 8 bytes a node plus the looked-up
-names (libvaxis: manifest 2.94 to 3.22 MB). `BS_CACHE_CHECK` computes
-the seeds this way and checks that they reach every changed result:
-conformance after edits to three std files (a body in `mem.zig`, a
-comment in `debug.zig`, a new declaration and a default in `fmt.zig`)
-reports 0 missed in all 113 units; mapping `mem.zig` takes 1.2 ms.
+union's kind, an enum's `_`. Otherwise an edit to one alone
+(`struct` to `extern struct`) would leave the layout green, with a stale
+`@sizeOf` or a missing compile error
+(test/run/edit_container_attrs.zig). `BS_CACHE_CHECK` computes
+the seeds this way and checks that they reach every changed result.
 The *possibly outdated* set is everything reachable from the seeds over
-reverse edges (`Manifest.rdeps`, already fast: 2 ms for 30k nodes).
+reverse edges (`Manifest.rdeps`).
 Sema then runs from the usual roots, and every unit it reaches is either
 re-analyzed or loaded:
 
@@ -4768,53 +4758,39 @@ Atoms from the pack, appends the new ones (`Pack.append`), writes a
 `Manifest.Delta` (new atoms numbered with only their targets looked up),
 and links the numbered input.
 
-**The hook** is in Zcu, in the functions that already own unit state, so
-Sema itself does not change:
-
-```zig
-// Zcu: set by Incremental for an edit build, null otherwise.
-replay: ?*Replay = null,
-
-// ensureNavVal, ensureStructLayout, ensureFuncIes, before calling Sema:
-if (zcu.replay) |r| if (try r.load(zcu, unit)) { mark resolved; return; }
-// analyzeAll, for a queued function: a loaded function is `done` without
-// IR; its recorded references are queued instead of analyzing its body.
-// analyzeAll, for a comptime declaration: a loaded one replays its exports.
-```
-
-`Replay.load` (cache side, in `src/Incremental.zig`) decides green or red
-as above, and for green units writes the result into Zcu state: `nav.ty`,
+**The hook** is in Zcu, in the functions that own unit state, so
+Sema does not know of it. `Zcu.replay` is the edit build's `Replay`
+(`src/Replay.zig`), or null. `ensureNavVal`, `ensureStructLayout`,
+`ensureStructDefaults`, `ensureFuncIes`, and `analyzeAll`'s function queue
+and `comptime` declarations ask `Replay.load*`, with the unit marked in
+progress, before they call Sema. For a green unit it writes the result into
+the Zcu: `nav.ty`,
 `nav.val`, `is_const`, `linkage`, `alignment`; a container's
 `ContainerInfo`; a function's inferred error names (`inferred_errors`); a
-function's references. It returns false for red units, and Zcu analyzes as today.
-Two things Sema must add, both narrow:
+function's references. For a red one it returns false, and Zcu analyzes.
 
-- **References** (recorded since 2026-11-03): which functions a unit
-  queued (`Zcu.queueFuncFrom`, from `navRef`, calls, coercions of a
-  function to a function pointer, and `@export`), and what its code
-  requested from Emit during CodeGen (`Emit.unit_refs`): declarations'
-  data (`navKey`), error codes (`useError`), external symbols
-  (`useExtern`), compiler_rt helpers (`Emit.requestCompilerRt`,
-  `requestCompilerRtExport`), and the error name table
-  (`useErrorNames`). The manifest stores them per node (`Manifest.Ref`:
-  a node for functions and data, an error code, or a name), in the base
-  and in log records. Loading a function replays them, so the set of
-  linked units is the set reachable this build, and functions no longer
-  referenced drop out of the link instead of lingering in the pack. A
-  function is also reached when a unit resolves its inferred error set,
-  which analyzes and emits its body: replay reaches it through the
-  `func_ies` dependency the same way. `BS_CACHE_CHECK` verifies that
-  the recorded graph reaches every function the build analyzed from the
-  analysis roots (comptime declarations, exports, tests); every recorded
-  conformance unit passes, including x86_64's 184k functions. Function
-  pointers in a declaration's data are queued by the coercion that made
-  them, in Sema, so lowering values (`funcKey`) needs no reference.
-- **Result hashes at runtime**: `Replay` compares a re-analyzed unit's new
-  result with the manifest's before its dependents decide, so the hashing
-  `record` does today moves to one function both use.
+**References.** A node records which functions a unit
+queued (`Zcu.queueFuncFrom`, from `navRef`, calls, coercions of a
+function to a function pointer, and `@export`), and what its code
+requested from Emit during CodeGen (`Emit.unit_refs`): declarations'
+data (`navKey`), error codes (`useError`), external symbols
+(`useExtern`), compiler_rt helpers (`Emit.requestCompilerRt`,
+`requestCompilerRtExport`), and the error name table
+(`useErrorNames`). The manifest stores them per node (`Manifest.Ref`:
+a node for functions and data, an error code, or a name), in the base
+and in log records. Loading a function replays them, so the set of
+linked units is the set reachable this build, and functions no longer
+referenced drop out of the link instead of lingering in the pack. A
+function is also reached when a unit resolves its inferred error set,
+which analyzes and emits its body: replay reaches it through the
+`func_ies` dependency the same way. `BS_CACHE_CHECK` verifies that
+the recorded graph reaches every function the build analyzed from the
+analysis roots (comptime declarations, exports, tests). Function
+pointers in a declaration's data are queued by the coercion that made
+them, in Sema, so lowering values (`funcKey`) needs no reference.
 
-**Serialized results** (`src/cache/results.zig`, recorded since
-2026-11-03). A result is the closure of InternPool items it references
+**Serialized results** (`src/cache/results.zig`).
+A result is the closure of InternPool items it references
 plus a few scalars. The manifest stores them, not the store: replay
 loads the previous build's results of the same compilation, which the
 manifest already maps, and one item table per manifest stores each item
@@ -4829,8 +4805,8 @@ once, where store payloads would repeat `[]const u8` in every entry.
   `aggregate` bytes are inline too.
 - Each node's result (`results`, `result_starts`): a short list of words
   per unit kind, its `Index` fields references into the table. Empty for
-  a node without one: a log record's nodes (until step 4's Delta stores
-  them), unresolved declarations, and results that cannot be encoded.
+  a node without one: unresolved declarations, and results that cannot be
+  encoded.
 - Loading walks a result's references, memoized per item: an item whose
   stable hash the run already has (`ip.indexOfHash`, a map built on first
   use) is taken as it is; otherwise its
@@ -4854,7 +4830,7 @@ once, where store payloads would repeat `[]const u8` in every entry.
   that owns the parent namespace, captures, display name, stable key),
   everything `Zcu.createContainerType` takes. Interning one goes through
   a Zcu function that creates the type and scans its namespace as
-  analysis does (Sema thread); a reified type's fields come from its
+  analysis does; a reified type's fields come from its
   captures, which hold all of `@Struct`'s arguments, through
   `Sema.fillReifiedInfo`, which shares `fillReified` with `zirReifyContainer`, so the two
   cannot drift. `func` as (owner
@@ -4869,20 +4845,15 @@ once, where store payloads would repeat `[]const u8` in every entry.
   but a type's capture can name comptime memory), anything that refers
   to one, cycles, and items nested deeper than 1000. Such a result is not
   stored and its unit is re-analyzed in every edit build that reaches it.
-  None occur in conformance or the std tests.
 - `BS_CACHE_CHECK` decodes every recorded result from its words alone,
   rebuilding each item from its key (`ip.find` instead of the hash
   shortcut, container types, functions, and declarations found by their
   locators), and checks that it yields this build's exact indices and
-  scalars, and that `ip.indexOfHash` finds each item. All 113 conformance
-  units (714k results, 849k items) and the std tests (38k results, 130k
-  items) round-trip with none unencodable.
-- Cost: encoding runs on its own thread while `record` builds the graph
-  and looks up the store, so a full build does not wait for it. The
-  `zig` workload (upstream's compiler) has 70k results over 188k items,
-  15 MB of words, encoded in 60 to 80 ms; its manifest grows from 75 to
-  93 MB and its peak RSS by about 45 MB (1.355 to 1.40 GB). Hello: 4.6k
-  results, 7.1k items, 610 KB, 2 ms.
+  scalars, and that `ip.indexOfHash` finds each item.
+- Encoding runs on its own thread while `record` builds the graph
+  and looks up the store, so a full build does not wait for it. On the
+  `zig` workload it makes the manifest 18 MB larger and peak RSS 45 MB
+  higher.
 - Interning a closure never calls `Zcu.ensure*`: container types come
   from `createContainerType` and a namespace scan, which need no
   declaration's value, and a `nav` pointer needs only the `NavIndex`.
@@ -4904,8 +4875,7 @@ once, where store payloads would repeat `[]const u8` in every entry.
   types with such captures stay out of results.
 - Never in a result: `comptime_alloc` pointers (already excluded from
   stable hashing; an escape is a compile error), and Zcu's per-run maps
-  (`comptime_memo` starts empty; memoizing comptime calls across builds
-  would be its own node kind later).
+  (`comptime_memo` starts empty).
 - Accepted, unrecorded order dependence: a generic instance runs with
   the largest `@setEvalBranchQuota` among its callers analyzed so far
   (`Zcu.branch_quotas`), as upstream, so whether a deep comptime loop in
@@ -4954,12 +4924,12 @@ once, where store payloads would repeat `[]const u8` in every entry.
   reproduce that, so file order can differ (libvaxis's `widgets.Table`
   tests run before `vxfw.vxfw`'s in bs and last in upstream).
 
-**Error codes and inferred error sets.** Codes stay append-only per
+**Error codes and inferred error sets.** Codes are append-only per
 compilation (`seedErrors` assigns the manifest's names first), so a name's
 code never changes while the compilation directory lives, including names
-only a skipped unit uses. That makes an `error_code(name)` dependency
-unnecessary: a comptime `@intFromError` result cannot go stale, and the
-dependency kind proposed earlier is dropped. An error set type lists its names in
+only a skipped unit uses. So there is no `error_code(name)` dependency: a
+comptime `@intFromError` result cannot go stale. An error set type lists
+its names in
 code order (upstream's is string intern order; both put
 `error{ One, Two } || error{Three}` as One, Two, Three, which
 `@typeInfo` and `@typeName` show), so seeded codes also keep that order
@@ -4968,26 +4938,20 @@ units take the next codes and go to the Delta. A function's inferred error
 set is the `func_ies` node: a green function's names come from its payload,
 so `ensureFuncIes` on a skipped function does not analyze its body; a
 re-analyzed function whose set is unchanged keeps callers green, and a
-changed set re-analyzes exactly the callers that resolved it. With
-parallel Sema the codes of names first seen in the same build depend on
-scheduling; outputs stay correct, but byte-identical output across cold
-builds would need sorting new names before assigning them at the end of
-analysis.
+changed set re-analyzes exactly the callers that resolved it.
 
-**`type_layout` result hash** (built 2026-11-03 in `record`; the eager
-`comptime_only` and its recorded walk are Sema's). A layout
-node's result used to be the type's identity, which is wrong under early
-cutoff: when a field's type grows,
-the field type's layout result changes, ours is re-analyzed, and its
-unchanged identity would stop the walk before the functions that use our
-offsets. The result hash becomes the hash of the canonical `ContainerInfo`
-encoding above (field names, field types' and `comptime` field values'
+**`type_layout` result hash.** A layout's result hash is the hash of the
+canonical `ContainerInfo`
+encoding above, not the type's identity: when a field's type grows,
+ours is re-analyzed, and an unchanged identity would stop the walk before
+the functions that use our offsets. It covers field names, field types' and
+`comptime` field values'
 stable hashes (an enum's tag values; other struct defaults are the
 `struct_defaults` node's result, so editing one re-analyzes only the
 struct inits that omit the field and `@typeInfo`, not code that reads
 offsets),
 offsets, tag type and its values, non-exhaustiveness, runtime tag, size,
-alignment, and `comptime_only`), computed once the status reaches
+alignment, and `comptime_only`, computed once the status reaches
 `have_layout`. Types reached only through pointers keep their identity:
 pointer types hash by the child type's identity, so self-referential types
 need no recursion. `comptime_only` must be in the hash: if `F` gains a
@@ -5016,10 +4980,10 @@ stable hash, since dependents read those too. `record` reads
 struct and union at `have_layout` (debug-asserted), so reading it writes
 nothing.
 
-**`struct_defaults`** (built 2026-11-03). A struct's non-`comptime` field
+**`struct_defaults`.** A struct's non-`comptime` field
 defaults are their own unit, as upstream's: a default may read the
-struct's layout or a containing type's, which, evaluated inside the
-layout unit, was a dependency loop (`union { a: struct { x: u32 =
+struct's layout or a containing type's, which inside the
+layout unit would be a dependency loop (`union { a: struct { x: u32 =
 @alignOf(@This()) } }`, behavior/union.zig). The unit depends on
 `type_layout(S)`; Sema reads defaults only after
 `resolveStructDefaults`, which records `Dependee.struct_defaults`: struct
@@ -5038,8 +5002,7 @@ hash is the container's, and its result hash is the defaults' stable
 hashes, 0 for a field without one, or the type's identity before they are
 resolved.
 
-**Edge kinds.** Every recorded dependency edge carries a kind, so that
-the format replay freezes can grow without a new graph:
+**Edge kinds.** Every recorded dependency edge carries a kind:
 
 - *plain*: U resolves D itself. Replay.load enters it, in order, with U
   marked in progress.
@@ -5055,31 +5018,32 @@ the format replay freezes can grow without a new graph:
   (green units make no calls), so lowering happens at different points and
   the recorded edge sets differ; both cover what the walker read.
 
-The optimizer's inlining (see "Optimizing backend") needs no third kind:
+The optimizer's inlining needs no third kind:
 a caller depends on the dependee `func_inline: f`, whose tag already says
 that it invalidates the caller's CodeGen, not its Sema. Its producer is
 `f`'s `func` unit (as `func_ies`'s), its result hash is the canonical
-hash of `f`'s inlinable SSA (positions relative to `f`'s base line;
+hash of `f`'s inlinable IR (positions relative to `f`'s base line;
 types and constants by stable hash, callees by Nav key), or a constant
 "not inlinable" marker, and every call site that passes the caller-side
 rules records it whether or not `f` was inlined, so that an edit that
-makes `f` inlinable reaches callers that call it. CodeGen records these
-edges (a per-caller list beside `Emit.unit_refs`). A caller red only
+makes `f` inlinable reaches callers that call it. A caller red only
 through them still re-runs Sema, since IR is not cached; a green `f`
 whose body a red caller needs is re-analyzed without being emitted, its
-manifest data kept (option (a) there).
+manifest data kept.
 
 The manifest stores the kind in the top 2 bits of each edge's word
-(`Manifest.Edge`: a 30-bit node index, two values spare; 2^30 nodes is
-ample). `record` takes it from `Zcu.conditional_deps`, and a plain edge
+(`Manifest.Edge`: a 30-bit node index). `record` takes it from
+`Zcu.conditional_deps`, and a plain edge
 to the same node wins. Reverse edges are plain node indices: both kinds
-invalidate.
+invalidate. A node's edges are in the order the unit read them, except those
+that analyze a function to compare (`func_ies`, `func_inline`): they come
+last, so that `greenNode` analyzes none that an earlier one decides against.
 
-**Roots and output kinds** (`bs build-obj` and `build-lib`, built
-2026-11-03). Reach already starts from what `record` gathers (namespace
+**Roots and output kinds.** Reach starts from what `record` gathers
+(namespace
 roots, exports, tests, `comptime` declarations), not from the entry, so
-an object's exports are its roots with no change there. What the relink
-needs besides the atoms is in the manifest (ZAPMAN12):
+an object's exports are its roots with no special case. What the relink
+of an object or library needs besides the atoms is in the manifest:
 
 - The header's output kind (`Manifest.Output`: exe, obj, lib). The
   compilation key holds the arguments, so the kind cannot change within a
@@ -5105,27 +5069,19 @@ needs besides the atoms is in the manifest (ZAPMAN12):
 - Donor keys include whether the build links an object: CodeGen makes an
   object's unresolved symbols imports instead of compiler_rt calls, so an
   executable's atoms are not an object's.
-- `-fPIC`, `-fPIE` and `-dynamic` builds skip the cache for now (see
+- `-fPIC`, `-fPIE` and `-dynamic` builds skip the cache (see
   "Position-independent code and shared libraries").
-- Checked by "objects and archives built again after edits" in `src/compile_tests/edits.zig`: cold, relink, lazy edit, an import that
-  goes (eager fallback), an export that comes back, and an import that
-  becomes weak (fallback, then a relink), for build-obj and build-lib, each byte-identical to a build without the cache and checked
-  with `BS_CACHE_VERIFY` and `BS_CACHE_CHECK`.
 
-**Step 4a as built** (2026-11-03). An edit build is a full build in which
+**Eager edit builds** (`BS_CACHE_REPLAY=eager`, and the fallback of a lazy
+one). An eager edit build is a full build in which
 green units are loaded instead of analyzed; `record` then writes a whole
-new manifest and pack from the Zcu and Emit, as a full build does. That
-leaves the Delta, instruction maps across log records, and the numbered
-relink to step 4b, which makes the edit build lazy as well; 4a's output
-and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
+new manifest from the Zcu and Emit, as a full build does, so its output
+and manifest are a full build's. `Incremental.beginReplay` creates the
+`Replay` after
+`seedErrors` if the compilation has a manifest (`BS_CACHE_REPLAY=off`
+turns it off): changed inputs, the seeds and their instruction maps
+(`seeds.compute`), and the outdated set.
 
-- `src/Replay.zig` owns it. `Incremental.beginReplay` creates it after
-  `seedErrors` if the compilation has a manifest (`BS_CACHE_REPLAY=off`
-  turns it off): changed inputs, the seeds and their instruction maps
-  (`seeds.compute`), and the outdated set. The Zcu hook is as above:
-  `ensureNavVal`, `ensureStructLayout`, `ensureStructDefaults`,
-  `ensureFuncIes`, and `analyzeAll`'s function queue and `comptime`
-  declarations ask `Replay.load*` with the unit marked in progress.
 - A unit is green if its node exists with a result (a function or
   `comptime` declaration needs none), its source hash is
   unchanged, it has no `analyze` reference, and every plain dependency
@@ -5143,9 +5099,7 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   to date with `ensureNavTy`, so loading a unit that took an address
   does not need the declaration's value.
   A declaration's `nav_val` and `nav_ty` results say whether it states its
-  type, since that decides which of the two its readers depend on: until
-  2026-12-24 a reader stayed green when only the type was stated or
-  dropped, and kept the other dependency.
+  type, since that decides which of the two its readers depend on.
 - *Subjects* (a `subjects` section beside the results): each node's live
   unit or dependee, so that a green unit's dependencies are made from the
   manifest alone: a declaration, a type, a function, a namespace with the
@@ -5187,13 +5141,9 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
 - `bs test` replays too: the test list is sorted (above). Its value,
   `builtin.test_functions`, is the one result set after analysis
   (`Sema.populateTestFunctions`), so it has an `analyze` reference and
-  an eager build analyzes it and sets its own list. Until 2026-11-14 the
-  build loaded the last build's list, and decoding its pointers made
-  each old test's container (`Resolver.container`, `fileRootType`),
-  whose scan queued the tests again: after an edit that stopped a file
-  from being imported, that file's tests still ran
-  (src/compile_tests/edits.zig; fastmem 0.2.0's
-  `-Dx86-dispatch=false` tests after a default build).
+  an eager build analyzes it and sets its own list. Loading the
+  last build's list would make each old test's container, whose scan queues
+  the tests again, so tests of a file no longer imported would still run.
 - Known limits: a unit is red, not loaded, if a result or dependency
   cannot be made (`BS_CACHE_CHECK` prints each one; none in hello or
   conformance). Two declarations that take each other's addresses, one
@@ -5225,8 +5175,8 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   `BS_CACHE_CHECK` on. The unit's first build is verified too: with
   donors it is an edit build of another unit's graph.
 
-**Step 4b as built** (2026-11-03). An edit build is lazy by default
-(`BS_CACHE_REPLAY=eager` selects 4a): it loads only what analysis reads,
+**Lazy edit builds** are the default. A lazy build loads only what analysis
+reads,
 records only what changed, and links from the manifest.
 
 - *The walk.* `Zcu.analyzeAll` starts `Replay.startWalk` from the root
@@ -5245,17 +5195,13 @@ records only what changed, and links from the manifest.
   A namespace whose container or roots an edit reached is made again, so
   that its scan queues the roots as they are now, and its node is
   recorded with its names as they are now (`Replay.made_namespaces`):
-  the green unit that evaluated the container is not loaded, so without
-  it nothing would list the namespace, and an edit that only adds or
-  removes a public declaration in an imported file left the node
-  undecided with its old names (`BS_CACHE_VERIFY` on zls's Server.zig;
-  "edits of std" in src/compile_tests/edits.zig).
+  the green unit that evaluated the container is not loaded, so
+  nothing else lists the namespace.
   A function an edit reached that turns out green decides its inferred
   error set and inline result as recorded (`Replay.commitLazy`): a
   non-empty set has a node whether or not a unit reads it, so the walk
-  may never reach it, and std's tests left seven `Io.Future` sets
-  undecided after a body edit in `std.debug.print`.
-- *Walking only the edits' cone* (2026-11-04). Every node records
+  may never reach it.
+- *Walking only the edits' cone.* Every node records
   whether a walk from the roots reaches it (`Flags.reached`: a full
   build's record sets it from reach, a lazy one's from `reachedNow`),
   and the base holds the reverse of the references reach follows
@@ -5280,31 +5226,23 @@ records only what changed, and links from the manifest.
   or written one reached before but not now, and then from what a node
   that goes reaches. Once it has looked at as many edges as there are
   nodes it gives up, and a walk forwards from the roots finds the same
-  nodes: the first edit after a cold build of zls leaves so many such
-  nodes that the search took 185 of its 219 ms (56 ms now). That finds
+  nodes. The search finds
   loops too: a function whose address is in a table that only the function
-  reads. (Until 2026-12-24 a fixpoint over
-  candidate nodes kept such a loop when it crossed files, so that an edit
-  build linked code a clean build does not have; the random edits of
-  `src/compile_tests/edit_model.zig` found it.) A build that replays a
+  reads. (A fixpoint over candidate nodes keeps such a loop, and links code
+  a clean build does not have.) A build that replays a
   donor assumes nothing, and does the same search: a constant that it
   brought up to date only to compare may be read by nothing now. A build falls back to
   eager if a node that goes offered or read type names
   (`contributeNames` counted it), or if the walk analyzed or wrote a
-  walked node that goes. (On vaxis, an edit in Vaxis.zig makes a struct type
-  declared in the edited function, its function and that function's
-  inferred error set new each time, and the old ones go; that had made
-  every such edit build eager, 140 against 28 ms.)
+  walked node that goes.
   With the cone past half the
-  reached nodes, or in a donor's build, it walks everything as before.
+  reached nodes, or in a donor's build, it walks everything.
   A node whose subject does not decode yet is not gone. A container that
   gained or lost a field maps to no instruction until analysis makes it
   again, and neither does what captured it. `Replay.settle` tries these
   nodes again when analysis has nothing left to do, and takes only those
-  that still do not decode for gone (`dead`). Until 2026-12-24 the walk
-  did so at once: a kept caller then named a function that was not linked
-  (`UndefinedSymbol`), and since the record of a failed link was kept,
-  every later build failed too. Now a failed link drops its record, and a
+  that still do not decode for gone (`dead`). A failed link drops its
+  record, or every later build would start from it and fail too, and a
   build in which a kept node names a gone one falls back to eager
   (`Incremental.checkGone`).
   `BS_CACHE_CHECK` walks the graph the build leaves in full
@@ -5312,12 +5250,8 @@ records only what changed, and links from the manifest.
   nodes, and fails the build, as for an eager one, if they differ. It
   checks only a delta the record will write, after `checkLinkInputs`;
   a lazy attempt that falls back clears what its checks found, since
-  the eager build checks itself. (Until 2026-11-05 a lazy build that
-  recorded such gaps succeeded, and a later fallback failed the eager
-  build with the lazy attempt's finding: the edit hunter's first sign of
-  compiler_rt declarations a lazy build visited but a full build did not
-  reach, see `addRtReach`.)
-- *Touching only the cone's part of the manifest* (2026-11-04). The
+  the eager build checks itself.
+- *Touching only the cone's part of the manifest.* The
   setup and the record around the cone walk cost per edit, not per
   node: the overlay keeps a bitset of the nodes the log touched, so
   `node`, `nodeRefs`, `flags` and the other accessors read an untouched
@@ -5334,7 +5268,7 @@ records only what changed, and links from the manifest.
   and skips `checkLinkInputs` unless a checked or written node has
   external or error-name references, or the build made new error names
   (whose table an unchanged node, a test runner's `@errorName`, may
-  link). zls Server.zig edit: setup 10.4 → 4.2 ms.
+  link).
 - *Loading on demand.* A green unit's result is decoded only when
   analysis reads it (`ensureNavVal` and the rest). Writing a result into
   the Zcu first brings the unit's plain dependencies up to date, as
@@ -5349,17 +5283,14 @@ records only what changed, and links from the manifest.
   the dependees whose results, references or subjects changed. A
   union's generated tag enum has no node: the union's layout makes the
   enum whole, so a read of the enum's layout depends on the union's
-  (`layoutOwner`), whose result includes the enum's fields and values
-  (until 2026-12-24 the enum had a node that no dependency led to, and a
-  tag value that came from another file changed no reader). Its item is
+  (`layoutOwner`), whose result includes the enum's fields and values.
+  Its item is
   written again when its fields changed. A
   subject is compared by its item's stable hash (`sameSubject`): a
   function whose type changes keeps its dependees' keys, and a subject
   left naming the old function item, its instruction remapped to the
-  new ZIR, interned a function of the old type with the new body for
-  the next build (a crash in `analyzeFuncBody` after `main` gained a
-  parameter, from upstream's test/incremental with donors; any lazy
-  build after such an edit). `BS_CACHE_VERIFY` compares dependees'
+  new ZIR, would intern a function of the old type with the new body for
+  the next build. `BS_CACHE_VERIFY` compares dependees'
   subjects the same way. Their atoms are
   appended to the local pack. It also holds the changed and new inputs,
   this build's result items after the manifest's (items it decoded keep
@@ -5382,9 +5313,7 @@ records only what changed, and links from the manifest.
   not reach. `stale` marks nodes an edit reached that the build left
   undecided, which the next lazy build seeds again. The build that left
   it undecided may have written new results of what it depends on, so a
-  build that needs it analyzes it again without comparing any: until
-  2026-12-24 `greenNode` compared, and `const c1 = c2 + 10` that nothing
-  read for one build kept its value from before `c2` changed. A function
+  build that needs it analyzes it again without comparing any. A function
   analyzed again that no longer has an inferred error or an inline result
   writes the empty one over the manifest's (`Graph.collect`), or a caller
   added later would read the old one, whose returned length removes bounds
@@ -5401,8 +5330,7 @@ records only what changed, and links from the manifest.
   the declaration), exported or test declarations added or
   removed, in a test build a namespace with tests or exports that was
   reached and no longer is (the link would keep
-  `builtin.test_functions`'s data, which names its tests: until
-  2026-11-14 such a build failed with an undefined symbol), a
+  `builtin.test_functions`'s data, which names its tests), a
   declaration's data lowered for the first time without its
   unit being analyzed, data with the address of an external symbol
   (`Emit.extern_data`), or a change in the link's inputs outside the atoms
@@ -5421,33 +5349,26 @@ records only what changed, and links from the manifest.
   unit from an assumed node that a unit analyzed again no longer
   reaches: one that takes a function's address rather than calling it
   (no `func_inline` edge, so not outdated), whose referrer now fails
-  before referring to it. Until 2026-11-06 such a unit's errors were
-  printed though a full build never analyzes it (the edit hunter, seeds
-  5201 and 5202 on the zig compiler; src/compile_tests/edits.zig).
+  before referring to it.
   The check costs a walk of the graph, and only failing lazy builds pay
-  it. Such a unit's records can name a function as it was: a thread's
+  it.
+- *Functions of the last build.* A unit's records can name a function as it
+  was: a thread's
   entry point under the old `std.Thread.spawn` instance names the old
   `serve`, with its old function type, after `serve` gained a parameter.
   That item is no function of this build (`Zcu.isStaleFunc`: its
   declaration's value, or its generic owner's, is another), and its
   unit key, its declaration's, is the new function's. Sema refuses to
   analyze its body (the new ZIR) against the old type, and
-  `errorsReached` finds no node for it, so the build goes eager. Until
-  2026-11-12 Sema read the new parameter's type past the old type's end
-  and reported a false type mismatch (parcel;
-  test/run/edit_spawn_param.zig). A call that reads the callee's ZIR
+  `errorsReached` finds no node for it, so the build goes eager
+  (test/run/edit_spawn_param.zig). A call that reads the callee's ZIR
   (generic, inline or comptime) refuses such a function too
-  (`Sema.refuseStaleFunc`, 2026-11-14): the old entry point instantiated
-  the old generic `serve` and read past its type's end the same way
-  (test/run/edit_generic_param.zig). A generic function coerced to
+  (`Sema.refuseStaleFunc`; test/run/edit_generic_param.zig). A generic
+  function coerced to
   another function type (`const f: fn (anytype, anytype) void = foo`) is
   a function of its own, with the declaration's ZIR and that type, and
-  its calls instantiate it; it is not the declaration's value, and from
-  2026-11-12 to 2026-11-14 the check took it and its instances for
-  functions of the last build, in every build that replays records,
-  another program's included: upstream's cast.zig, fn.zig and
-  generics.zig failed to compile in a conformance run after its first
-  file, 239 tests. `Zcu.isCoercedFunc` tells one from the types (a
+  its calls instantiate it; it is not the declaration's value, but it is no
+  stale function either. `Zcu.isCoercedFunc` tells one from the types (a
   generic type, of a declaration that is generic, with its parameter
   count, calling convention and comptime parameters); the old function
   of a generic declaration that kept those passes as one
@@ -5456,17 +5377,14 @@ records only what changed, and links from the manifest.
   as before, and also requires the full build's nodes to be neither
   `stale` nor, with atoms, `unlinked` there. Nodes only in the edit
   build's manifest count only if they are linked.
-- Known gaps: `bs test` skips `populateTestFunctions` in a lazy build,
+- `bs test` skips `populateTestFunctions` in a lazy build,
   since the test list is as linked (adding or removing a test falls
   back). Inputs touched without a change are rehashed until the next
-  build that records them. The own pack grows with each record until the
-  log folds, which compacts it when dead records dominate.
+  build that records them.
 - A changed input that the build did not read, such as a file that the
   edit no longer imports, is recorded as `unread` (`Manifest.Input`): it
   can change again, or go, without a build, and a build that reads it
-  again takes it for changed. Until 2026-12-26 the log kept its old
-  contents, so once the file was deleted every build, with nothing
-  edited, was an edit build that linked the program again.
+  again takes it for changed.
 
 **Debug info of green functions.** `src_hash` ignores a declaration's
 line, so lines added above a green function move its `base_line`
@@ -5482,7 +5400,7 @@ test/run/panic_inline.zig rebuilds after such an edit and checks the
 trace. The verify
 edit scripts include moving an inlined callee's lines.
 
-**First builds: donors** (built 2026-11-03). A compilation's first build
+**First builds: donors.** A compilation's first build
 (no manifest in its directory: a new project, a new git worktree, a new
 command line) replays another compilation's manifest, a donor, instead of
 analyzing everything.
@@ -5502,14 +5420,16 @@ analyzing everything.
   their space as they do the packs'. A lazy build does not publish: its
   atoms are in the compilation's own pack. (With 4 per key, a corpus run
   of 80 programs, most sharing one key, evicted every program's own
-  donor, so each next first build replayed a neighbour's eagerly:
-  ghostty-vt-test 11.4 s instead of 0.18 s lazily.)
-- *The donor key* (`donorKey`): the store seed (bs and the target), the
+  donor, so each next first build replayed a neighbour's eagerly.)
+- *The donor key* (`donorKey`): the store seed (bs and the target, with the
+  options that change code but no node's key, `cacheTarget`: `-ffuzz`,
+  `-mcpu`, `-fno-builtin`, the backend, modules' own modes), the
   std directory, and the options Zcu reads without recording a dependency
   (`-fsingle-threaded`, which decides whether declarations are
   threadlocal, test filters, and the root module's `-M` name, which
   `@src()` and messages show while its files are keyed `=root:` or
-  `=main:` in every compilation), whether the build links an object,
+  `=main:` in every compilation), the glibc version of `-lc`, `-Mstd=`,
+  `-fentry=`, whether the build links an object,
   which CodeGen reads (an object imports what it does not define), and
   whether a test build tests std itself (`bs test <lib>/std/std.zig`,
   `Frontend.testsStd`). Only the module under test has tests among its
@@ -5519,9 +5439,8 @@ analyzing everything.
   it green would record a graph that misses the container's tests
   (`BS_CACHE_CHECK` reports them as not reached).
   Everything else (the builtin module, root and modules, every file) is
-  an input the replay checks. Options that change code without changing
-  builtin.zig (`-fPIC`, `-ffuzz`) must join the key, or the store seed as
-  `-ffuzz` does, when they land.
+  an input the replay checks. An option that changes code without changing
+  builtin.zig must join the donor key or the store seed.
 - *Choosing.* `useDonor` runs after the frontend: among the donors of
   this compilation's key, it takes the one whose builtin module is this
   build's, then one it can replay lazily (below), then the program's own
@@ -5536,7 +5455,7 @@ analyzing everything.
 - *Replaying.* The build is an edit build against the donor, lazy where
   it can be (below) and otherwise eager, so that it records a full
   manifest of its own and publishes it in turn. Error codes
-  are seeded from the donor (`seedErrors`). Inputs now carry their file's
+  are seeded from the donor (`seedErrors`). Inputs carry their file's
   key (`Manifest.Input.key`, `<module>:<path in it>`), and `Replay.create`
   matches files to inputs by key, which is what nodes name files by:
   within one compilation keys and paths correspond, and a donor's file is
@@ -5562,15 +5481,12 @@ analyzing everything.
   swap `root` and `revo`, so capi's `@import("revo")` gives another
   module in each) then has that file as a changed input with no new ZIR
   whose key does not hold, and its units are analyzed again however
-  their sources compare (`Replay.rebound`): before, they loaded green
-  and named the donor's module by its name. Its embedded files' input
-  keys carry the same tag (`Incremental.embedKey`); without it, every
-  edit build took them for a donor's, changed, and a donor of the same
-  program replayed eagerly (src/compile_tests/edits.zig). In an eager replay, a function's atom is loaded only if its debug
+  their sources compare (`Replay.rebound`). Its embedded files' input
+  keys carry the same tag (`Incremental.embedKey`). In an eager replay, a function's atom is loaded only if its debug
   info names paths this build's would (`Replay.debug_paths`): source paths
   are as the compiler opened them, so with relative paths a worktree's
   functions load, and with absolute ones only std's do.
-- *Lazy donor builds* (built 2026-11-04). A donor build is a lazy edit
+- *Lazy donor builds.* A donor build is a lazy edit
   build against the donor's manifest: it walks from the roots, loads only
   what analysis reads, and links from the manifest. `finishLazy`
   hard-links the donor's manifest into the compilation's directory as its
@@ -5581,7 +5497,8 @@ analyzing everything.
   also records each file that has this build's contents but another path
   or stat than the donor's input (another worktree), so the next build's
   stat check passes. Like any lazy build it does not publish a donor.
-  `Replay.donorEager` keeps a donor build eager in three cases:
+  A donor build is eager in these cases (`Replay.donorEager` has the first
+  two):
   - the donor has inputs whose key names no file here (another
     project's files): a log keeps the donor's inputs, and those would stay
     changed inputs in every later build;
@@ -5591,27 +5508,24 @@ analyzing everything.
     this build's. A manifest's path table lists every path its atoms name,
     compile units and inlined callees' files included
     (`Manifest.AtomSymbols.other_files`), so this reads the table, not
-    the records (scanning 135 k records' debug info took 31 ms on the zig
-    workload); `useDonor` ranks donors that pass right after the builtin
+    the records; `useDonor` ranks donors that pass right after the builtin
     match;
   - the build has object, archive or shared library inputs, whose paths
-    the log would keep.
+    the log would keep. The runtime libraries of `-lc` do not count: every
+    compilation keyed the same way links the same ones
+    (`donorSharesLinkInputs`).
 
-  Cold-local (empty local cache, a donor of the same program in the
-  global cache), ReleaseFast, median of 10, eager → lazy: hello 71 → 14
-  ms, zig workload 3710 → 673 ms, a fresh zls worktree 459 → 54 ms,
-  vaxis 223 → 130 ms. Each output is byte-identical to a build without the
-  cache, and BS_CACHE_VERIFY reports 0 differences. What remains on the
-  zig workload is mostly the frontend (584 ms): cold-local empties the
-  local cache, which holds the project files' ZIR.
+  With an empty local cache and a donor of the same program (ReleaseFast,
+  eager → lazy): hello 71 → 14
+  ms, a fresh zls worktree 459 → 54 ms, the zig workload 3710 → 673 ms, of
+  which 584 ms are the frontend, since the
+  local cache holds the project files' ZIR.
 - *Output.* The link order is a function of the atoms (`groupByOwner`), so
   the output is the bytes of a full build with the same error codes. A
   full build without a donor numbers codes by first use, which can differ
   from the donor's: then the error values differ, and so do the names of
   generic instances whose comptime arguments include error set types,
-  which list names in code order. Making those canonical is determinism
-  rule 5 of parallel Sema (names ordered by name, codes assigned at the
-  end).
+  which list names in code order.
 - *Bounds.* `Store.maintain` counts each donor as its manifest plus the
   linked packs the store no longer has, trims donors by last use (the
   manifest's mtime, renewed at most hourly when used) and age with the
@@ -5625,31 +5539,20 @@ analyzing everything.
 - *What it cannot reuse.* Knowledge spread over several projects: a build
   replays one donor, so std units that only a third project analyzed are
   analyzed again, and a donor with another builtin module (`bs test`
-  after `build-exe`) turns most of std red. Whatever reads codes or other
-  build-wide state through a path the graph does not record.
-- *What first builds found.* A donor replays a history that a full build
-  of this program never had, so it shows recordings that depend on
-  analysis order. `BS_CACHE_VERIFY` on first builds found two, both
-  fixed in Sema: anonymous types keyed under the generic instance that
-  made them first (above), and memo hits that did not refer to the
-  functions the memoized call referred to (`Zcu.Memo.funcs`), so only the
-  first caller's `func_refs` had them. That also broke lazy edit builds
-  without donors ("not linked"). And `builtin.test_functions` is set
+  after `build-exe`) turns most of std red.
+- *What they check.* A donor replays a history that a full build
+  of this program never had, so `BS_CACHE_VERIFY` on first builds finds
+  recordings that depend on
+  analysis order. `builtin.test_functions` is set
   after analysis from the build's tests, so `checkPrediction` exempts it
   like the link node.
-
-Reviewed by the Sema thread (2026-11-03); its answers to the two open
-questions (calling back into `Zcu.ensure*`, anonymous types' ordinals) and
-its corrections (`comptime_only` in the layout hash, Emit-side references,
-the test list) are folded in above.
 
 What the cache must get right, or edit-rebuilds will not be Go-class:
 
 - **Validation cost.** Go re-checks hundreds of packages per build; checking
   tens of thousands of declarations the same way would put a floor of tens of
   milliseconds under every rebuild, which is why edit-rebuilds walk from the
-  edit instead. Target: a no-edit rebuild of the libvaxis
-  example in under 10 ms beyond process start.
+  edit instead.
 - **Namespace-level dependencies.** Adding or removing a declaration must
   invalidate the units that looked that name up or reflected over the whole
   namespace (`@typeInfo(T).decls`), and no others.
@@ -5665,10 +5568,9 @@ What the cache must get right, or edit-rebuilds will not be Go-class:
   its body; early cutoff keeps callers green when an edit leaves the set
   unchanged.
 
-The cache makes warm and edit-rebuild builds fast, and makes a new project
-fast when its std code is already cached. It does not make a build with an
+The cache does not make a build with an
 empty cache fast; that depends on Sema and comptime throughput, parallel
-analysis, and the single-pass backend.
+CodeGen, and the single-pass backend.
 
 Rejected alternative: upstream-style persistence of the whole InternPool and
 dependency graph as one mmap-able snapshot per project. It loads faster but

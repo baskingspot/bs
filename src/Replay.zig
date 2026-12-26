@@ -104,10 +104,10 @@ navs_indexed: usize,
 /// `isChangedPath` by debug-info path, owning its keys.
 changed_paths: std.StringHashMapUnmanaged(bool),
 deps: std.ArrayList(Zcu.Dependee),
-/// A lazy edit build (step 4b): green units are not loaded unless an
+/// A lazy edit build: green units are not loaded unless an
 /// analysis reads them, and their functions' atoms stay in the pack; the
 /// build records only what changed (`Incremental.recordLazy`). Otherwise
-/// every unit the build reaches is loaded or analyzed (step 4a).
+/// every unit the build reaches is loaded or analyzed.
 lazy: bool,
 /// Why a donor's build that asked to be lazy replays eagerly instead
 /// (`donorEager`).

@@ -3035,7 +3035,7 @@ fn verifyReplay(inc: *Incremental) !void {
 }
 
 // ---------------------------------------------------------------------------
-// A lazy edit build's end (step 4b)
+// A lazy edit build's end
 
 /// Ends a lazy edit build (`Replay.lazy`), in place of `startRecord`, the
 /// link, and `finishRecord`: appends what the build changed to the
