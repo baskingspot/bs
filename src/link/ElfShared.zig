@@ -4,6 +4,7 @@
 //! in docs/slop/architecture.md). Read in place.
 
 const std = @import("std");
+const print = std.debug.print;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 
@@ -38,6 +39,9 @@ pub const Symbol = struct {
     /// A function (STT_FUNC or STT_GNU_IFUNC), which an import of it is
     /// as well (STT_FUNC, as lld and upstream's linker write it).
     func: bool = false,
+    /// The library uses its own definition whatever the executable has
+    /// (STV_PROTECTED), so a copy of it would be another object.
+    protected: bool = false,
     size: u64,
     value: u64,
 };
@@ -57,12 +61,12 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
     if (shdrs_end > bytes.len) return error.InvalidShared;
     const shdrs = std.mem.bytesAsSlice(elf.Elf64_Shdr, bytes[@intCast(eh.e_shoff)..@intCast(shdrs_end)]);
     const section = struct {
-        fn f(all: @TypeOf(shdrs), b: []const u8, index: usize) Error![]const u8 {
+        fn f(comptime T: type, all: @TypeOf(shdrs), b: []const u8, index: usize) Error![]align(1) const T {
             if (index >= all.len) return error.InvalidShared;
             const sh = all[index];
             const end = std.math.add(u64, sh.sh_offset, sh.sh_size) catch return error.InvalidShared;
-            if (sh.sh_type == elf.SHT_NOBITS or end > b.len) return error.InvalidShared;
-            return b[@intCast(sh.sh_offset)..@intCast(end)];
+            if (sh.sh_type == elf.SHT_NOBITS or end > b.len or sh.sh_size % @sizeOf(T) != 0) return error.InvalidShared;
+            return std.mem.bytesAsSlice(T, b[@intCast(sh.sh_offset)..@intCast(end)]);
         }
     }.f;
 
@@ -74,15 +78,15 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
     var dynamic: []align(1) const elf.Elf64_Dyn = &.{};
     for (shdrs, 0..) |sh, i| switch (sh.sh_type) {
         elf.SHT_DYNSYM => {
-            syms = std.mem.bytesAsSlice(elf.Elf64_Sym, try section(shdrs, bytes, i));
-            strtab = try section(shdrs, bytes, sh.sh_link);
+            syms = try section(elf.Elf64_Sym, shdrs, bytes, i);
+            strtab = try section(u8, shdrs, bytes, sh.sh_link);
         },
-        elf.SHT_GNU_VERSYM => versym = std.mem.bytesAsSlice(u16, try section(shdrs, bytes, i)),
+        elf.SHT_GNU_VERSYM => versym = try section(u16, shdrs, bytes, i),
         elf.SHT_GNU_VERDEF => {
-            verdef = try section(shdrs, bytes, i);
+            verdef = try section(u8, shdrs, bytes, i);
             verdef_count = sh.sh_info;
         },
-        elf.SHT_DYNAMIC => dynamic = std.mem.bytesAsSlice(elf.Elf64_Dyn, try section(shdrs, bytes, i)),
+        elf.SHT_DYNAMIC => dynamic = try section(elf.Elf64_Dyn, shdrs, bytes, i),
         else => {},
     };
     const str = struct {
@@ -135,7 +139,7 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
         }
         const gop = try lib.symbols.getOrPut(arena, name);
         if (gop.found_existing) continue;
-        gop.value_ptr.* = .{ .version = version, .object = sym.st_type() == elf.STT_OBJECT, .tls = sym.st_type() == elf.STT_TLS, .func = sym.st_type() == elf.STT_FUNC or sym.st_type() == elf.STT_GNU_IFUNC, .size = sym.st_size, .value = sym.st_value };
+        gop.value_ptr.* = .{ .version = version, .object = sym.st_type() == elf.STT_OBJECT, .tls = sym.st_type() == elf.STT_TLS, .func = sym.st_type() == elf.STT_FUNC or sym.st_type() == elf.STT_GNU_IFUNC, .protected = sym.st_other & 3 == 3, .size = sym.st_size, .value = sym.st_value };
     }
     lib.undefs = undefs.items;
     return lib;
@@ -162,4 +166,36 @@ pub fn aliases(lib: *const ElfShared, arena: Allocator, value: u64) Allocator.Er
         }
     }.lt);
     return out.items;
+}
+
+// Debug's safety checks catch a read past the library or a section.
+test "damaged shared libraries" {
+    const testing = std.testing;
+    const good: []const u8 = @embedFile("elf_input_shared.so");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lib = try parse(arena, "lib.so", "lib.so", good, .x86_64);
+    try testing.expect(lib.get("shared_get").?.func);
+    const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, good[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const headers = eh.e_shnum * @sizeOf(elf.Elf64_Shdr);
+    var refused: usize = 0;
+    for (0..2000) |seed| {
+        errdefer print("seed {d}\n", .{seed});
+        _ = arena_state.reset(.retain_capacity);
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var bytes = try arena.dupe(u8, good);
+        if (random.uintLessThan(u8, 8) == 0) bytes = bytes[0..random.uintLessThan(usize, bytes.len)];
+        for (0..1 + random.uintLessThan(usize, 3)) |_| {
+            // Mostly the section headers, which say where all else is.
+            const at = if (random.uintLessThan(u8, 4) != 0) @as(usize, @intCast(eh.e_shoff)) + random.uintLessThan(usize, headers) else random.uintLessThan(usize, good.len);
+            if (at < bytes.len) bytes[at] = if (random.boolean()) bytes[at] +% 1 else random.int(u8);
+        }
+        _ = parse(arena, "lib.so", "lib.so", bytes, .x86_64) catch |err| switch (err) {
+            error.InvalidShared => refused += 1,
+            else => |e| return e,
+        };
+    }
+    try testing.expect(refused > 0);
 }

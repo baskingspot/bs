@@ -1323,17 +1323,13 @@ const InputResolver = struct {
     /// (`importSym`), under the import's key, so that every reference uses
     /// the definition: a copy of a shared library's data object, of the
     /// size returned, or a stub for a function, of size 0
-    /// (`ElfDynamic.Export.Copy`). Null for a shared object.
+    /// (`ElfDynamic.Export.Copy`). Null for a shared object, and where
+    /// `Glibc.copySize` is.
     pub fn copySym(r: InputResolver, name: []const u8) !?u64 {
         // A shared object copies nothing: its data references to another
         // module's symbols go through the GOT.
         if (r.emit.shared) return null;
-        const size: u64 = if (Glibc.sharedSymbol(r.emit.shared_libs, name)) |s|
-            if (s.sym.object) s.sym.size else 0
-        else s: {
-            const sym = r.emit.glibc.?.get(name).?;
-            break :s if (sym.object) sym.size else 0;
-        };
+        const size = r.emit.glibc.?.copySize(r.emit.shared_libs, name) orelse return null;
         try r.emit.copies.put(r.emit.gpa, r.emit.imports.getKey(name).?, size);
         return size;
     }

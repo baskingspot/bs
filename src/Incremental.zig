@@ -1301,12 +1301,7 @@ fn linkWithObjects(
         }
 
         pub fn copySym(r: Self, name: []const u8) !?u64 {
-            const size: u64 = if (Glibc.sharedSymbol(r.shared, name)) |s|
-                if (s.sym.object) s.sym.size else 0
-            else s: {
-                const sym = r.glibc.?.get(name).?;
-                break :s if (sym.object) sym.size else 0;
-            };
+            const size = r.glibc.?.copySize(r.shared, name) orelse return null;
             try r.copies.put(r.arena, try r.arena.dupe(u8, name), size);
             return size;
         }

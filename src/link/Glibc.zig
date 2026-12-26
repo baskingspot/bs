@@ -364,6 +364,20 @@ pub fn sharedSymbol(shared: []const ElfShared, name: []const u8) ?struct { lib: 
     return null;
 }
 
+/// The size of the executable's copy of `name`, a library's data object, or
+/// 0 for a function, which gets a stub instead. Null where neither works,
+/// as lld has it: the library uses its own whatever the executable has
+/// (`protected`), or does not say what the symbol is or its size.
+pub fn copySize(g: *const Glibc, shared: []const ElfShared, name: []const u8) ?u64 {
+    const s = sharedSymbol(shared, name) orelse {
+        const sym = g.get(name).?;
+        return if (sym.object) sym.size else 0;
+    };
+    if (s.sym.protected) return null;
+    if (s.sym.func) return 0;
+    return if (s.sym.object and s.sym.size != 0) s.sym.size else null;
+}
+
 /// `name` may end with `@` and one of glibc's versions, which assembly
 /// binds a reference to (`.symver memcpy, memcpy@GLIBC_2.2.5`). Whether that
 /// version has the symbol is for the loader to say.
@@ -489,6 +503,19 @@ test load {
     const arena = arena_state.allocator();
     var lib_a: ElfShared = .{ .path = "liba.so", .soname = "liba.so", .symbols = .empty, .undefs = &.{ .{ .name = "__tls_get_addr", .weak = false }, .{ .name = "sin", .weak = true } } };
     try lib_a.symbols.put(arena, "a", .{ .version = null, .object = false, .size = 0, .value = 0 });
+    // Non-PIC code gets a copy of a data object, whose size must be known,
+    // or a function's stub, but not of a symbol its library protects.
+    const Entry = struct { []const u8, ElfShared.Symbol, ?u64 };
+    for ([_]Entry{
+        .{ "data", .{ .version = null, .object = true, .size = 4, .value = 8 }, 4 },
+        .{ "code", .{ .version = null, .object = false, .func = true, .size = 9, .value = 0 }, 0 },
+        .{ "untyped", .{ .version = null, .object = false, .size = 4, .value = 8 }, null },
+        .{ "unsized", .{ .version = null, .object = true, .size = 0, .value = 8 }, null },
+        .{ "protected", .{ .version = null, .object = true, .protected = true, .size = 4, .value = 8 }, null },
+    }) |e| {
+        try lib_a.symbols.put(arena, e[0], e[1]);
+        try testing.expectEqual(e[2], g236.copySize(&.{lib_a}, e[0]));
+    }
     const lib_b: ElfShared = .{ .path = "libb.so", .soname = "libb.so", .symbols = .empty, .undefs = &.{.{ .name = "cos", .weak = false }} };
     var imports = [_]ElfObject.Import{.{ .key = .fromName("a"), .name = "a" }};
     const opts = try g236.dynamicOptions(arena, &imports, &.{}, &.{}, &.{ lib_a, lib_b }, true, false);

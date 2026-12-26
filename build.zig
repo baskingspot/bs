@@ -1569,6 +1569,7 @@ fn addTestInputs(b: *std.Build, m: *std.Build.Module) void {
     every.addFileArg(b.path("test/link_input/every.s"));
     every.addArg("-o");
     m.addAnonymousImport("elf_input_every.o", .{ .root_source_file = every.addOutputFileArg2("every.o", .{}) });
+    m.addAnonymousImport("elf_input_shared.so", .{ .root_source_file = sharedObject(b, "") });
     m.addAnonymousImport("macho_input_main.o", .{ .root_source_file = objs[0] });
     m.addAnonymousImport("macho_input_lib.a", .{ .root_source_file = lib });
 }

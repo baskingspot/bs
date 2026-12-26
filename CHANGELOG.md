@@ -44,6 +44,7 @@ Changes a user of bs notices, newest first, in the
 - bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
 - A shared library stays needed when one C object refers to a name of it weakly and a later one strongly. bs left the library out, and the program crashed at the first call. An edit that made the reference strong did the same.
 - C objects compiled with `-fPIC -fno-plt`, as Arch Linux compiles its packages, link when they use thread-locals. bs said that it does not link `R_X86_64_TLSGD` yet.
+- A program compiled without `-fPIC` that uses a shared library's variable is an error, as zig's, when the library protects the variable or gives it no type or size. bs made a copy the library did not use, or read code as the variable. A damaged shared library no longer crashes bs.
 
 ## [0.2.2] - 2026-12-25
 
