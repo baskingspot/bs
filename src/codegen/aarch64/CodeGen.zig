@@ -2708,9 +2708,10 @@ fn genTerm(cg: *CodeGen, term: Ssa.Term, next: Ssa.Block.Index) Error!void {
                 if (fall) return cg.e.bcond(cc, cg.blockLabel(term.succ[0]));
                 try cg.e.bcond(cc.negate(), cg.blockLabel(term.succ[1]));
             } else {
+                // Its low bit, as the x86_64 backend.
                 const c = try cg.use(cond, .x9);
-                if (fall) return cg.e.cbz(true, .x, c, cg.blockLabel(term.succ[0]));
-                try cg.e.cbz(false, .x, c, cg.blockLabel(term.succ[1]));
+                if (fall) return cg.e.tbz(true, c, 0, cg.blockLabel(term.succ[0]));
+                try cg.e.tbz(false, c, 0, cg.blockLabel(term.succ[1]));
             }
             try cg.jumpTo(term.succ[0], next);
         },

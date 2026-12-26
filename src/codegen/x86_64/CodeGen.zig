@@ -4615,7 +4615,7 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
             const x = data.ty_op.operand;
             if (x.toIndex()) |xi| if (cg.homes[@backingInt(xi)] == .fused) return (try cg.condFlags(xi)).negate();
             const r = try cg.regOf(x, .rax);
-            try cg.e.@"test"(.byte, .{ .reg = r }, .{ .reg = r });
+            try cg.e.@"test"(.byte, .{ .reg = r }, .{ .imm = 1 });
             return .e;
         },
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => {
@@ -4683,7 +4683,8 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
                 const r = (try cg.locOf(data.un_op)).reg;
                 const flag: u6 = @intCast(8 * Type.optionalFlagOffset(ip, opt_ty));
                 if (flag < 31) {
-                    try cg.e.@"test"(.dword, .{ .reg = r }, .{ .imm = @as(i32, 1) << @intCast(flag) });
+                    // The whole byte, as in memory and as upstream.
+                    try cg.e.@"test"(.dword, .{ .reg = r }, .{ .imm = @as(i32, 0xff) << @intCast(flag) });
                 } else {
                     try cg.e.mov(.qword, .{ .reg = .rax }, .{ .reg = r });
                     try cg.e.shift(.shr, .qword, .{ .reg = .rax }, flag);
@@ -4981,7 +4982,9 @@ fn genTerm(cg: *CodeGen, term: Ssa.Term, next: Ssa.Block.Index) Error!void {
             const fused = if (cond.toIndex()) |c| cg.homes[@backingInt(c)] == .fused else false;
             const cc: Encoder.Cond = if (fused) try cg.condFlags(cond.toIndex().?) else cc: {
                 const r = try cg.regOf(cond, if (tag == .br) cg.r11() else .rax);
-                try cg.e.@"test"(.byte, .{ .reg = r }, .{ .reg = r });
+                // Its low bit, as upstream's backends: an undefined bool,
+                // the byte 0xaa, is false.
+                try cg.e.@"test"(.byte, .{ .reg = r }, .{ .imm = 1 });
                 break :cc .ne;
             };
             // Fall through to whichever side follows.
