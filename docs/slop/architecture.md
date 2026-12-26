@@ -4764,8 +4764,13 @@ resolve externs by name. Rules, as ld's:
 - A strong definition beats weak ones; among weak ones, the first in
   input order wins.
 - An undefined name pulls the archive member whose symbol index defines
-  it. Pulling repeats over all archives until nothing changes (lld's
-  semantics, so archive order and cycles do not matter).
+  it, wherever the archive stands, and what that member needs in turn, so
+  archive order and cycles do not matter for which members load. Where a
+  member stands among the objects decides the order of constructors and
+  which weak definition wins, and is upstream's (`ElfInput.pull`): at its
+  archive's place in programs with Zig code and on Mach-O, after the object
+  that first needs it in C-only programs, as lld loads it (2026-12-26;
+  members came after all objects before).
 - `--force_undefined <name>` (the build API's `forceUndefinedSymbol`;
   2026-11-05, for zig-graph-compiler) adds a name to what the link
   wants, in `Emit.pullInputs` and in Incremental's relink, so the member

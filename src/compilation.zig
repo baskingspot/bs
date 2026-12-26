@@ -1188,7 +1188,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     link_inputs.shared_libs = shared_libs;
     link_inputs.lld = opts.c_root;
     link_inputs.arch = if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64;
-    var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    var macho_inputs: MachOInput = .init(arena);
     const target_inputs: Emit.Inputs = if (opts.bs_target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     if (c_batch) |b| if (!emit.obj or emit.shared) {
         emit.inputs = target_inputs;

@@ -573,7 +573,7 @@ test "an object and a Darwin archive of it read back with MachOInput" {
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var in: MachOInput = .{ .arena = arena_state.allocator(), .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    var in: MachOInput = .init(arena_state.allocator());
     try in.addArchive("lib.a", lib);
     const Ctx = struct {
         const Self = @This();
@@ -588,9 +588,10 @@ test "an object and a Darwin archive of it read back with MachOInput" {
         }
     };
     // The index names the member's three definitions, not the import.
-    try testing.expectEqual(0, try in.pull(&.{"entry"}, Ctx{}));
+    try in.pull(&.{"entry"}, Ctx{});
+    try testing.expectEqual(1, in.objects.items.len);
     try testing.expectEqualStrings("lib.a(an_object_with_a_long_name.o)", in.objects.items[0].path);
-    _ = try in.pull(&.{"hidden"}, Ctx{});
+    try in.pull(&.{"hidden"}, Ctx{});
     try testing.expectEqual(2, in.objects.items.len);
     try testing.expectEqualStrings("lib.a(hidden.o)", in.objects.items[1].path);
     const c = try in.convert(Ctx{});

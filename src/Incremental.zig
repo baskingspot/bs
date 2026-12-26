@@ -1192,7 +1192,7 @@ fn linkWithInputs(
     gathered: Io.Timestamp,
 ) !?Linked {
     if (inc.macos != null) {
-        var objects: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+        var objects: MachOInput = .init(arena);
         return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, places_in, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
     }
     var objects: ElfInput = .init(arena);
@@ -1341,7 +1341,7 @@ fn linkWithObjects(
         const name = if (!macho) arg else if (arg.len > 1 and arg[0] == '_') arg[1..] else return inc.noLink("--force_undefined {s} names no Darwin symbol", .{arg});
         try externs.put(arena, name, {});
     }
-    _ = try objects.pull(externs.keys(), resolver);
+    try objects.pull(externs.keys(), resolver);
     const converted = try objects.convert(resolver);
     if (objects.errors.items.len != 0) return inc.noLink("{s}", .{objects.errors.items[0]});
     if (macho) for (inc.force_undefined) |arg| {
@@ -1509,7 +1509,7 @@ fn sameObjectRequests(
     var new: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
     for (requested_imports.keys()) |key| try new.put(arena, key, {});
     var names: std.ArrayList([]const u8) = .empty;
-    try objects.undefinedSince(0, &names, arena);
+    try objects.takeUndefined(&names, arena);
     for (names.items) |name| if (Zcu.compilerRtExport(name)) |e| {
         var buf: [128]u8 = undefined;
         try new.put(arena, .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)), {});

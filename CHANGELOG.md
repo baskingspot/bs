@@ -15,6 +15,7 @@ Changes a user of bs notices, newest first, in the
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.
 - On x86_64, C functions get and return a union or struct of up to 16 bytes with a nested `long double` where C has it. bs put one such as `union { struct { long a; bool b; }; union { long double x; short y; }; }` in registers instead of memory.
 - `@atomicRmw` with `.Add`, `.Sub` or `.Nand` on an integer such as `u5` or `i24` wraps at its width. It left a carry in the memory, which later atomic operations read, and on aarch64 returned one.
+- Constructors of static library members run in zig's order. A member stands at its archive's place on the command line, and in a program of C only after the object that first needs it, as LLD puts it. bs ran them all after the constructors of the objects. The same order decides which of several weak definitions the program gets.
 
 ## [0.2.2] - 2026-12-25
 

@@ -611,7 +611,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     };
 
     // bs's own linker takes it as it takes the inputs.
-    var in: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    var in: MachOInput = .init(arena);
     try in.addObject("merged.o", merged);
     const Ctx = struct {
         const Self = @This();
@@ -625,6 +625,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
             return .fromName(name);
         }
     };
+    try in.pull(&.{}, Ctx{});
     const c = try in.convert(Ctx{});
     try testing.expectEqual(0, in.errors.items.len);
     try testing.expect((try in.lookup("second")) != null);

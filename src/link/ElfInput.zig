@@ -22,16 +22,26 @@ const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
+const ElfObject = @import("ElfObject.zig");
 const ElfShared = @import("ElfShared.zig");
 const Sections = @import("Sections.zig");
 
 const ElfInput = @This();
 
 arena: Allocator,
+/// What the caller added, in order, and how much of it `pull` took.
+inputs: std.ArrayList(Input),
+taken: usize,
+/// The loaded objects, in link order (`pull`).
 objects: std.ArrayList(Object),
 /// The objects' `Object.hash`es, each one's own.
 hashes: std.AutoHashMapUnmanaged(u64, void),
-archives: std.ArrayList(ArchiveInput),
+/// The first archive member that defines each name.
+members: std.StringHashMapUnmanaged(Place),
+/// The members loaded so far.
+pulled: std.AutoHashMapUnmanaged(Place, void),
+/// Undefined names to look for in `members`, the next one last.
+wanted: std.ArrayList([]const u8),
 /// Each global name the loaded objects define, strong over weak, else
 /// the first in input order.
 defs: std.StringHashMapUnmanaged(Def),
@@ -46,10 +56,9 @@ visibility: std.StringHashMapUnmanaged(u2),
 commons: std.array_hash_map.String(Common),
 /// COMDAT group signatures, each kept in its first object.
 groups: std.StringHashMapUnmanaged(void),
-/// Names the loaded objects reference without defining, in first-use
-/// order; some may be defined later (by a member pulled after). Not weak
-/// references, which pull no archive member.
-undefs: std.array_hash_map.String(void),
+/// Names referenced before anything defined them. Not weak references,
+/// which pull no archive member.
+undefs: std.StringHashMapUnmanaged(void),
 /// Problems found while loading, as messages for the caller to report.
 errors: std.ArrayList([]const u8),
 /// The output is a shared object (`build-lib -dynamic`): thread-locals
@@ -66,26 +75,32 @@ shared_libs: []const ElfShared,
 /// A C-only program, which upstream links with lld: the objects' globals
 /// of default or protected visibility are listed in .symtab as global
 /// (`Elf.LocalSymbol.bind`), as lld lists them, rather than local, as
-/// upstream's own linker lists them in programs with Zig code.
+/// upstream's own linker lists them in programs with Zig code. The two
+/// also order the members of archives differently (`pull`).
 lld: bool,
 /// The architecture of the objects the link takes.
 arch: Atom.Unwind.Arch,
 
 /// A link without inputs yet, for a static x86_64 executable.
 pub fn init(arena: Allocator) ElfInput {
-    return .{ .arena = arena, .objects = .empty, .hashes = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
+    return .{ .arena = arena, .inputs = .empty, .taken = 0, .objects = .empty, .hashes = .empty, .members = .empty, .pulled = .empty, .wanted = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
 }
 
 pub const Def = struct { object: u32, sym: u32, weak: bool };
 pub const Common = struct { size: u64, alignment: u64 };
 
-const ArchiveInput = struct {
-    path: []const u8,
-    reader: Archive.Reader,
-    /// Member header offsets already pulled.
-    pulled: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    runtime: bool,
+const Input = union(enum) {
+    object: Object,
+    archive: struct {
+        path: []const u8,
+        reader: Archive.Reader,
+        runtime: bool,
+    },
 };
+
+/// Where an object comes from: its index in `inputs`, and in an archive
+/// its header's offset.
+const Place = struct { input: u32, header: u64 };
 
 pub const Error = error{ OutOfMemory, InvalidObject, InvalidArchive, ThinArchive };
 
@@ -107,6 +122,10 @@ pub const Object = struct {
     first_global: u32,
     /// Per section: dropped as a later copy of a COMDAT group.
     discarded: []bool,
+    /// Set by `pull`.
+    place: Place,
+    /// Whether `takeUndefined` listed its names.
+    listed: bool,
     /// Per section: the SHT_RELA section applying to it, or 0.
     rela_of: []u32,
     /// Per section: a merged section's entries, in order, else empty.
@@ -192,6 +211,8 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         .shstrtab = undefined,
         .first_global = 0,
         .discarded = try arena.alloc(bool, shdrs.len),
+        .place = undefined,
+        .listed = false,
         .rela_of = try arena.alloc(u32, shdrs.len),
         .pieces = &.{},
     };
@@ -228,7 +249,7 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
 
 /// Adds an object given on the command line.
 pub fn addObject(in: *ElfInput, path: []const u8, bytes: []const u8) Error!void {
-    try in.load(try parseObjectFor(in.arena, path, bytes, in.arch));
+    try in.inputs.append(in.arena, .{ .object = try parseObjectFor(in.arena, path, bytes, in.arch) });
 }
 
 /// Adds an archive, whose members load when they define a name the
@@ -237,21 +258,35 @@ pub fn addObject(in: *ElfInput, path: []const u8, bytes: []const u8) Error!void 
 /// upstream's linker sees libc++, libc++abi, libunwind and
 /// libc_nonshared.a (`shared_libs`).
 pub fn addArchive(in: *ElfInput, path: []const u8, bytes: []const u8, runtime: bool) Error!void {
-    try in.archives.append(in.arena, .{ .path = path, .reader = try .init(in.arena, bytes), .runtime = runtime });
+    try in.inputs.append(in.arena, .{ .archive = .{ .path = path, .reader = try .init(in.arena, bytes), .runtime = runtime } });
 }
 
-fn load(in: *ElfInput, o: Object) Error!void {
-    const index: u32 = @intCast(in.objects.items.len);
-    try in.objects.append(in.arena, o);
-    const obj = &in.objects.items[index];
+fn load(in: *ElfInput, parsed: Object, place: Place) Error!void {
+    var o = parsed;
+    o.place = place;
     // Two objects with the same contents, such as two sources that only
     // register a constructor, are two objects.
-    while ((try in.hashes.getOrPut(in.arena, obj.hash)).found_existing) obj.hash +%= 1;
-    obj.keys = try in.arena.alloc(SymbolKey, obj.shdrs.len);
-    for (obj.keys, 0..) |*k, i| {
+    while ((try in.hashes.getOrPut(in.arena, o.hash)).found_existing) o.hash +%= 1;
+    o.keys = try in.arena.alloc(SymbolKey, o.shdrs.len);
+    for (o.keys, 0..) |*k, i| {
         var buf: [64]u8 = undefined;
-        k.* = .fromName(std.mem.print(&buf, "obj:{x:0>16}:{d}", .{ obj.hash, i }) catch unreachable);
+        k.* = .fromName(std.mem.print(&buf, "obj:{x:0>16}:{d}", .{ o.hash, i }) catch unreachable);
     }
+    try in.objects.append(in.arena, o);
+    try in.define(@intCast(in.objects.items.len - 1));
+    // The first one is the next to look for.
+    var s = o.syms.len;
+    while (s > o.first_global) {
+        s -= 1;
+        const sym = o.syms[s];
+        if (sym.st_shndx == elf.SHN_UNDEF and isGlobal(sym) and sym.st_bind() != elf.STB_WEAK) try in.wanted.append(in.arena, o.symName(sym));
+    }
+}
+
+/// Enters the names of object `index` after those of the objects before it.
+fn define(in: *ElfInput, index: u32) Error!void {
+    const obj = &in.objects.items[index];
+    @memset(obj.discarded, false);
     // COMDAT: a group whose signature an earlier object kept is dropped,
     // and its symbols resolve to the kept copy by name.
     for (obj.shdrs) |sh| {
@@ -304,49 +339,97 @@ fn load(in: *ElfInput, o: Object) Error!void {
     }
 }
 
-/// Pulls the archive members that define a name the loaded objects or
-/// `wanted` (the Zig code's externs) need and nothing defines yet,
-/// repeating over all archives until nothing changes, as lld does, so that
-/// archive order and cycles do not matter. `ctx.zigExport(name)` names
-/// what the compilation itself defines, which no member replaces. Returns
-/// the index of the first object it loaded.
-pub fn pull(in: *ElfInput, wanted: []const []const u8, ctx: anytype) !usize {
+/// Loads the inputs added since the last call, and the archive members
+/// that define a name the loaded objects or `wanted` (the Zig code's
+/// externs) need and nothing defines yet, wherever the archive stands
+/// among the inputs. `ctx.zigExport(name)` names what the compilation
+/// itself defines, which no member replaces.
+///
+/// The objects' order decides that of their constructors and which weak
+/// definition or COMDAT group the link keeps. Upstream's own linker, which
+/// links programs with Zig code, puts each member at its archive's place,
+/// in the archive's order, and prefers the objects given as such to define
+/// a name. In a C-only program (`lld`) a member follows the object that
+/// first needs it, or the archive if one before it does.
+pub fn pull(in: *ElfInput, wanted: []const []const u8, ctx: anytype) !void {
     const first = in.objects.items.len;
-    for (wanted) |name| if (!in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (in.archives.items) |*ar| for (ar.reader.symbols) |sym| {
-            if (!in.undefs.contains(sym.name) or in.defs.contains(sym.name) or in.commons.contains(sym.name)) continue;
-            if (try ctx.zigExport(sym.name) != null) continue;
-            if (ar.runtime and for (in.shared_libs) |lib| {
-                if (lib.symbols.contains(sym.name)) break true;
-            } else false) continue;
-            if ((try ar.pulled.getOrPut(in.arena, sym.member)).found_existing) continue;
-            const m = try ar.reader.member(sym.member);
-            const path = try in.arena.print("{s}({s})", .{ ar.path, m.name });
-            try in.load(parseObjectFor(in.arena, path, m.bytes, in.arch) catch |err| switch (err) {
-                error.InvalidObject => {
-                    try in.errors.append(in.arena, try in.arena.print("{s}: not an {t} ELF relocatable object", .{ path, in.arch }));
-                    continue;
-                },
-                else => |e| return e,
-            });
-            changed = true;
-        };
+    for (wanted) |name| {
+        try in.undefs.put(in.arena, name, {});
+        try in.wanted.append(in.arena, name);
     }
-    return first;
+    if (in.lld) try in.loadWanted(ctx);
+    while (in.taken < in.inputs.items.len) {
+        const input: u32 = @intCast(in.taken);
+        in.taken += 1;
+        switch (in.inputs.items[input]) {
+            .object => |o| {
+                try in.load(o, .{ .input = input, .header = 0 });
+                if (in.lld) try in.loadWanted(ctx);
+            },
+            .archive => |ar| for (ar.reader.symbols) |sym| {
+                const gop = try in.members.getOrPut(in.arena, sym.name);
+                if (gop.found_existing) continue;
+                gop.value_ptr.* = .{ .input = input, .header = sym.member };
+                if (!in.undefs.contains(sym.name)) continue;
+                try in.wanted.append(in.arena, sym.name);
+                if (in.lld) try in.loadWanted(ctx);
+            },
+        }
+    }
+    try in.loadWanted(ctx);
+    if (in.lld or in.objects.items.len == first or in.errors.items.len != 0) return;
+    const before = struct {
+        fn f(_: void, a: Object, b: Object) bool {
+            return if (a.place.input != b.place.input) a.place.input < b.place.input else a.place.header < b.place.header;
+        }
+    }.f;
+    if (std.sort.isSorted(Object, in.objects.items, {}, before)) return;
+    std.mem.sortUnstable(Object, in.objects.items, {}, before);
+    in.defs.clearRetainingCapacity();
+    in.visibility.clearRetainingCapacity();
+    in.commons.clearRetainingCapacity();
+    in.groups.clearRetainingCapacity();
+    for (0..in.objects.items.len) |i| try in.define(@intCast(i));
 }
 
-/// The names objects `first..` reference that neither the objects nor
-/// COMMON define, for the caller to request from compiler_rt.
-pub fn undefinedSince(in: *const ElfInput, first: usize, out: *std.ArrayList([]const u8), gpa: Allocator) Allocator.Error!void {
-    for (in.objects.items[first..]) |*o| for (o.syms[o.first_global..]) |sym| {
-        if (sym.st_shndx != elf.SHN_UNDEF) continue;
-        const name = o.symName(sym);
+/// Loads the archive members that define `wanted`, each followed by those
+/// that it needs.
+fn loadWanted(in: *ElfInput, ctx: anytype) !void {
+    while (in.wanted.pop()) |name| {
         if (in.defs.contains(name) or in.commons.contains(name)) continue;
-        try out.append(gpa, name);
-    };
+        const place = in.members.get(name) orelse continue;
+        if (try ctx.zigExport(name) != null) continue;
+        const ar = &in.inputs.items[place.input].archive;
+        if (ar.runtime and for (in.shared_libs) |lib| {
+            if (lib.symbols.contains(name)) break true;
+        } else false) continue;
+        if ((try in.pulled.getOrPut(in.arena, place)).found_existing) continue;
+        const m = try ar.reader.member(place.header);
+        const path = try in.arena.print("{s}({s})", .{ ar.path, m.name });
+        try in.load(parseObjectFor(in.arena, path, m.bytes, in.arch) catch |err| switch (err) {
+            error.InvalidObject => {
+                try in.errors.append(in.arena, try in.arena.print("{s}: not an {t} ELF relocatable object", .{ path, in.arch }));
+                continue;
+            },
+            else => |e| return e,
+        }, place);
+    }
+}
+
+/// The names that the objects loaded since the last call reference and
+/// that neither the objects nor COMMON define, for the caller to request
+/// from compiler_rt.
+pub fn takeUndefined(in: *ElfInput, out: *std.ArrayList([]const u8), gpa: Allocator) Allocator.Error!void {
+    for (in.objects.items) |*o| {
+        if (o.listed) continue;
+        o.listed = true;
+        for (o.syms[o.first_global..]) |sym| {
+            if (sym.st_shndx != elf.SHN_UNDEF) continue;
+            const name = o.symName(sym);
+            if (in.defs.contains(name) or in.commons.contains(name)) continue;
+            try out.append(gpa, name);
+        }
+    }
 }
 
 /// Where a name the objects define resolves: an atom key and an offset in
@@ -742,6 +825,99 @@ fn decompress(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const u8 {
         else => return null,
     }
     return if (out.end == out.buffer.len) out.buffer else null;
+}
+
+// Random inputs, each object with a name of its own that others reference,
+// against a direct reading of what upstream's two linkers do.
+test "the order of objects and archive members" {
+    const n = 9;
+    const names = [n][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i" };
+    const Ctx = struct {
+        const Self = @This();
+
+        pub fn zigExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+    };
+    const Model = struct {
+        const Self = @This();
+
+        /// The names each object references, and its archive (0: none).
+        refs: [n][2]u8,
+        archive: [n]u8,
+        order: std.ArrayList(u8) = .empty,
+        /// The archive members seen so far.
+        seen: [n]bool = @splat(false),
+
+        fn has(m: *const Self, i: u8) bool {
+            return std.mem.findScalar(u8, m.order.items, i) != null;
+        }
+        fn add(m: *Self, gpa: Allocator, i: u8) !void {
+            if (m.has(i)) return;
+            try m.order.append(gpa, i);
+            for (m.refs[i]) |r| if (m.seen[r]) try m.add(gpa, r);
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (0..200) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var m: Model = .{ .refs = undefined, .archive = undefined };
+        // Objects 0 to 8 stand in that order, neighbors in one archive.
+        for (&m.refs, &m.archive, 0..) |*r, *a, i| {
+            for (r) |*x| x.* = random.uintLessThan(u8, n);
+            a.* = if (random.uintLessThan(u8, 3) == 0) 0 else if (i > 0 and m.archive[i - 1] != 0 and random.boolean()) m.archive[i - 1] else @intCast(i + 1);
+        }
+        for ([_]bool{ false, true }) |lld| {
+            var in: ElfInput = .init(arena);
+            in.lld = lld;
+            var members: std.ArrayList(Archive.Input) = .empty;
+            for (names, m.refs, m.archive, 0..) |name, refs, archive, i| {
+                const targets = [2]SymbolKey{ .fromName(names[refs[0]]), .fromName(names[refs[1]]) };
+                const atom: Atom = .{ .key = .fromName(name), .name = name, .section = .data, .alignment = .@"8", .bytes = &@as([16]u8, @splat(0)), .targets = &targets, .relocs = &.{ .init(0, .x86_64_abs64, 0, 0), .init(8, .x86_64_abs64, 1, 0) }, .zero_fill = 0, .unwind = .none };
+                var imports: std.ArrayList(ElfObject.Import) = .empty;
+                for (refs, 0..) |r, k| if (r != i and (k == 0 or r != refs[0])) try imports.append(arena, .{ .key = .fromName(names[r]), .name = names[r] });
+                const bytes = try ElfObject.emit(arena, testing.io, &.{atom}, .{ .entry = null }, .{ .exports = &.{ .{ .key = atom.key, .name = name }, .{ .key = atom.key, .name = "weak", .weak = true } }, .imports = imports.items });
+                if (archive == 0) {
+                    try in.addObject(name, bytes);
+                    continue;
+                }
+                try members.append(arena, .{ .name = name, .bytes = bytes });
+                if (i + 1 < n and m.archive[i + 1] == archive) continue;
+                try in.addArchive("", try Archive.build(arena, members.items), false);
+                members.clearRetainingCapacity();
+            }
+            try in.pull(&.{"e"}, Ctx{});
+
+            // LLD reads the inputs once: what an object references and an
+            // archive before it has follows the object.
+            m.order = .empty;
+            m.seen = @splat(!lld);
+            var wanted: [n]bool = @splat(false);
+            for (m.archive, 0..) |archive, i| {
+                m.seen[i] = archive != 0;
+                for (m.order.items) |o| for (m.refs[o]) |r| {
+                    wanted[r] = true;
+                };
+                if (archive == 0 or i == 4 or wanted[i]) try m.add(arena, @intCast(i));
+            }
+            if (!lld) {
+                // Upstream's own keeps what the objects reach where it is.
+                for (0..n) |_| for (0..m.order.items.len) |k| {
+                    for (m.refs[m.order.items[k]]) |r| if (!m.has(r)) try m.order.append(arena, r);
+                };
+                std.mem.sortUnstable(u8, m.order.items, {}, std.sort.asc(u8));
+            }
+            try testing.expectEqual(0, in.errors.items.len);
+            try testing.expectEqual(m.order.items.len, in.objects.items.len);
+            for (m.order.items, in.objects.items) |i, o| try testing.expect(std.mem.containsAtLeast(u8, o.path, 1, names[i]));
+            try testing.expectEqual(0, in.defs.get("weak").?.object);
+        }
+    }
 }
 
 test decompress {

@@ -93,7 +93,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, pins:
     emit.enableInlining(inline_ir.budget, false);
     var link_inputs: ElfInput = .init(arena);
     link_inputs.arch = if (target.arch() == .aarch64) .aarch64 else .x86_64;
-    var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    var macho_inputs: MachOInput = .init(arena);
     const target_inputs: Emit.Inputs = if (target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     emit.has_inputs = opts.inputs.len != 0;
     try emit.startPool(null, false);
