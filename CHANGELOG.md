@@ -11,6 +11,7 @@ Changes a user of bs notices, newest first, in the
 - A value of an enum with one tag, or of another type with one possible value, is comptime-known also when it comes out of an optional, an error union, a slice or a block, so that `if (parse(s)) |tag| @field(x, @tagName(tag)) = true;` compiles.
 - A generic function is called through a constant pointer of another function type, as in `const f: *const fn (anytype) anyerror!void = g; try f(1);` for a `g` that returns `error{A}!void`. bs said that the function must be comptime-known.
 - `-z max-page-size=<size>` (`link_z_max_page_size` in a build script) works for any power of two from 4 KiB to 2 MiB, also `16384` as Android needs. bs took only 4096.
+- A build script can run `zig libc` and `zig targets` through `b.graph.zig_exe`. bs called them unknown commands.
 
 ## [0.2.3] - 2026-12-26
 
