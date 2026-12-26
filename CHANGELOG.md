@@ -81,9 +81,8 @@ Changes a user of bs notices, newest first, in the
 - On aarch64, a call of a `callconv(.{ .aarch64_preserve_none = .{} })` function keeps the caller's floats in d8 to d15, which C's such functions write. One that returns a struct of over 16 bytes is an error; bs passed the address of the result where C does not read it.
 - An aarch64 program whose inline assembly defines a named label (`.globl name`) builds from the cache. Each build of it compiled everything again.
 - A stack trace names the inline function a frame is in also when the code after the inlined call ends the program. It named the caller, as with `callMain` in the last lines of most traces.
-- A branch on an `undefined` bool or optional goes the way it does with zig: the bool is false, and a `?u8` is not null, as larger optionals already were. Tests that set only some fields of a struct crashed with bs and passed with zig.
+- A branch on an `undefined` bool or optional goes the way it does with zig: the bool is false, and a `?u8` is not null, as larger optionals already were. `flag == false` agrees with `!flag`. Tests that set only some fields of a struct crashed with bs and passed with zig.
 - `bs build-obj`, `build-lib` and `build-exe` take the Zig library's `std.zig` as the root file, as `zig build std-docs` in Zig's source tree does. They said that `std.zig` exists in modules `root` and `std`.
-- `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 - On x86_64, a `const` that a call initializes has its type's alignment when that is over 16 bytes. Some, such as `const r = f(); if (r) |*p|` with a struct that has an `align(64)` member, were at any multiple of 16.
 - A program with an array of over a billion elements, such as `var a: [1 << 30]u8 = @splat(0)`, fails with `OutOfMemory` where bs has no memory for it. bs overwrote its own memory and crashed.
 - A constant pointer 2 GiB or more into a variable, such as `&a[1 << 31]`, is an error. bs crashed.
