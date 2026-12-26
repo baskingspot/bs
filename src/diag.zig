@@ -124,6 +124,8 @@ pub const Loc = struct {
     /// In std, `builtin`, compiler_rt or another file under the zig lib
     /// directory, rather than in a user module.
     in_lib: bool,
+    /// The zig lib directory when `path` is relative to it.
+    lib_dir: ?[]const u8 = null,
 };
 
 // ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
@@ -246,6 +248,7 @@ pub const Paths = struct {
             .main = main,
             .source_line = lc.source_line,
             .in_lib = in_lib or force_lib,
+            .lib_dir = if (in_lib) p.lib_dir else null,
         };
     }
 
@@ -769,6 +772,7 @@ fn bundleLoc(arena: Allocator, paths: Paths, bundle: std.zig.ErrorBundle, sli: s
         .main = sl.span_main,
         .source_line = if (sl.source_line != 0) bundle.nullTerminatedString(sl.source_line) else "",
         .in_lib = in_lib,
+        .lib_dir = if (in_lib) paths.lib_dir else null,
     };
 }
 
@@ -851,9 +855,33 @@ pub fn toBundle(wip: *std.zig.ErrorBundle.Wip, diags: []const Diagnostic, ref_li
     }
 }
 
+test "the build runner gets the whole path of a std file" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths: Paths = .{ .lib_dir = "/z/lib", .cwd = "/p", .io = testing.io };
+    const source = "const x = 1;";
+    var wip: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer wip.deinit();
+    try toBundle(&wip, &.{.{
+        .loc = try paths.loc(arena, "src/a.zig", source, 6, 6, 7, false),
+        .msg = "no",
+        .notes = &.{.{ .loc = try paths.loc(arena, "/z/lib/std/std.zig", source, 6, 6, 7, false), .msg = "declared here" }},
+    }}, null);
+    var bundle = try wip.toOwnedBundle("");
+    defer bundle.deinit(gpa);
+    const e = bundle.getErrorMessage(bundle.getMessages()[0]);
+    const note = bundle.getErrorMessage(bundle.getNotes(bundle.getMessages()[0])[0]);
+    try testing.expectEqualStrings("src/a.zig", bundle.nullTerminatedString(bundle.getSourceLocation(e.src_loc).src_path));
+    try testing.expectEqualStrings("/z/lib/std/std.zig", bundle.nullTerminatedString(bundle.getSourceLocation(note.src_loc).src_path));
+}
+
 fn bundleSrcLoc(wip: *std.zig.ErrorBundle.Wip, l: Loc, reference_trace_len: u32) !std.zig.ErrorBundle.SourceLocationIndex {
     return wip.addSourceLocation(.{
-        .src_path = try wip.addString(l.path),
+        // As upstream, a file of the lib directory by its whole path, which
+        // whoever reads the runner's output can open.
+        .src_path = if (l.lib_dir) |dir| try wip.printString("{s}/{s}", .{ dir, l.path }) else try wip.addString(l.path),
         .line = l.line -| 1,
         .column = l.col -| 1,
         .span_start = l.start,
