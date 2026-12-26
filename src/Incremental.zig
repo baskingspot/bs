@@ -3321,7 +3321,11 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         // link's own atoms list the exports and tests.
         if (!refs_eql and n.tag == .namespace and !onlyComptimeRootsDiffer(m, m.nodeRefs(f), refs_buf.items, n_prev, new_tags))
             return inc.lazyFallback("exports or tests changed", .{});
-        if (!refs_eql or m.node(f).result_hash != n.result_hash) w.* = true;
+        // Its declaration may be new or have no counterpart in the last
+        // build's ZIR: left without an instruction, it would be a seed of
+        // every later edit of the file.
+        const placed = n.source.inst == Manifest.Source.no_inst or rp.instNow(f) != null;
+        if (!refs_eql or !placed or m.node(f).result_hash != n.result_hash) w.* = true;
     }
     // A function generated again that a unit left green exports
     // (`Replay.greenNode`): its atom's name would be the declaration's,
@@ -3612,7 +3616,10 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     }
     var written: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer written.deinit(gpa);
-    for (final, write) |f, w| if (w and f < n_prev) written.set(f);
+    for (nodes, final, write) |n, f, w| if (w and f < n_prev) {
+        written.set(f);
+        try rp.noteInst(f, n.source);
+    };
     // The others' flags, and the sources and lines in changed inputs.
     var check_it = check.iterator(.{});
     while (check_it.next()) |i| if (!written.isSet(i)) try setFlags(rp, &d, @intCast(i), &live, &reached, &in_graph);
@@ -3623,10 +3630,9 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     for (rp.changed_nodes.items) |i| {
         if (i >= n_prev) continue;
         const src = m.source(i);
-        if (src.inst == Manifest.Source.no_inst) continue;
-        const inst = rp.mapInst(src.input, @fromBackingInt(src.inst));
+        const inst = rp.instNow(i);
         const new_inst: u32 = if (inst) |x| @backingInt(x) else Manifest.Source.no_inst;
-        if (inst != null and (hasRef(m, i, .link_section) or isTestRoot(m, i))) try in_order.append(gpa, .{ src.input, src.inst, new_inst });
+        if (inst != null and src.inst != Manifest.Source.no_inst and (hasRef(m, i, .link_section) or isTestRoot(m, i))) try in_order.append(gpa, .{ src.input, src.inst, new_inst });
         if (new_inst != src.inst and !written.isSet(i)) try d.setSource(i, .{ .input = src.input, .inst = new_inst });
     }
     std.mem.sortUnstable([3]u32, in_order.items, {}, struct {
@@ -3957,7 +3963,7 @@ fn rewriteKept(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, i: u32, final
     var line: ?u32 = null;
     var moved_inst = false;
     if (refresh and src.input != Manifest.Source.no_input and rp.maps.maps.contains(src.input)) blk: {
-        const inst = rp.decl_insts.get(i) orelse rp.mapInst(src.input, @fromBackingInt(src.inst)) orelse break :blk;
+        const inst = rp.instNow(i) orelse break :blk;
         const file = rp.fileOf(src.input) orelse break :blk;
         const zir = &rp.zcu.file(file).zir;
         if (zir.instructions.items(.tag)[@backingInt(inst)] != .declaration) break :blk;
@@ -4090,7 +4096,9 @@ fn sameSubject(m: *const Manifest, enc: *const results.Encoder, old: []const u32
 /// build has anew under the same hash, though the edit left its old
 /// instruction without a counterpart (a struct with a field more, and the
 /// functions in it), is at its new one: nodes this build writes name the
-/// manifest's item for it. An item written already stays as it is.
+/// manifest's item for it. So is one that an earlier edit took away and that
+/// is back, also in an input that did not change since. An item written
+/// already stays as it is.
 fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *const std.bit_set.Dynamic) !void {
     if (changed.count() == 0) return;
     const gpa = inc.gpa;
@@ -4107,8 +4115,10 @@ fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *cons
         changed: *const std.bit_set.Dynamic,
         const Self = @This();
         pub fn map(c: Self, input: u32, inst: u32, hash: Hash) Allocator.Error!?u32 {
-            if (input >= c.changed.bit_length or !c.changed.isSet(input)) return null;
-            if (c.rp.mapInst(input, @fromBackingInt(inst))) |x| return @backingInt(x);
+            if (inst != Manifest.Source.no_inst) {
+                if (input >= c.changed.bit_length or !c.changed.isSet(input)) return null;
+                if (c.rp.mapInst(input, @fromBackingInt(inst))) |x| return @backingInt(x);
+            }
             const ip = &c.rp.zcu.ip;
             const v = try ip.indexOfHash(hash) orelse return Manifest.Source.no_inst;
             if (ip.containerType(v)) |t| return @backingInt(t.zir_inst);

@@ -554,14 +554,18 @@ test "tests of a file no longer imported" {
     }.check);
 }
 
-// Tests run in their order in the file. A lazy build kept the old one.
+// Tests run in their order in the file. A lazy build kept the old one, and
+// kept it still when the edit gave the file's struct a field, which leaves
+// its declarations without counterparts.
 test "edit that swaps two tests" {
     try with(struct {
         fn check(p: *Project) !void {
             const counts = "    n += 1;\n";
             const first = "    if (n != 0) return error.Second;\n";
-            for ([_][4][]const u8{ .{ "b", counts, "a", first }, .{ "a", first, "b", counts } }, [_]u8{ 1, 0 }) |tests, code| {
-                try p.write("t.zig", try p.arena.print("var n: u32 = 0;\ntest \"{s}\" {{\n{s}}}\ntest \"{s}\" {{\n{s}}}\n", .{ tests[0], tests[1], tests[2], tests[3] }));
+            const a_last = [4][]const u8{ "b", counts, "a", first };
+            const a_first = [4][]const u8{ "a", first, "b", counts };
+            for ([_][4][]const u8{ a_last, a_first, a_last }, [_]u8{ 1, 0, 1 }, [_][]const u8{ "", "", "x: u8," }) |tests, code, field| {
+                try p.write("t.zig", try p.arena.print("{s}\nvar n: u32 = 0;\ntest \"{s}\" {{\n{s}}}\ntest \"{s}\" {{\n{s}}}\n", .{ field, tests[0], tests[1], tests[2], tests[3] }));
                 const result = try p.result("t.zig", .{ .command = .@"test" });
                 try testing.expectEqual(std.process.Child.Term{ .exited = code }, result.term);
             }
@@ -1305,6 +1309,34 @@ test "edit that inlines a cached body reading a slice a type captures" {
     }.check);
 }
 
+// The cache recorded that `g` was gone, and not where it is when it came
+// back with a build that did not need it. The function that calls it since
+// was analyzed again by every build after an edit, of any file.
+test "a function that came back is not analyzed again by every build" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const options: Project.Options = .{ .verify = false, .donors = false };
+            const program = "const c = @import(\"c.zig\");\npub fn main() u8 {{\n    return f();\n}}\nnoinline fn f() u8 {{\n    return if (c.on) @This().g() else 1;\n}}\n{s}";
+            const steps = [_]struct { on: bool, g: []const u8 }{
+                .{ .on = true, .g = "noinline fn g() u8 {\n    return h();\n}\nnoinline fn h() u8 {\n    return 2;\n}\n" },
+                .{ .on = false, .g = "" },
+                .{ .on = false, .g = "noinline fn g() u8 {\n    return 3;\n}\n" },
+                .{ .on = true, .g = "noinline fn g() u8 {\n    return 3;\n}\n" },
+            };
+            try p.write("other.zig", "");
+            for (steps, [_]u8{ 2, 1, 1, 3 }) |step, code| {
+                try p.write("m.zig", try p.arena.print(program, .{step.g}));
+                try p.write("c.zig", try p.arena.print("pub const other = @import(\"other.zig\");\npub const on = {};\n", .{step.on}));
+                try p.expectExit("m.zig", options, code);
+            }
+            try p.write("other.zig", "const unused = 1;\n");
+            try p.expectExit("m.zig", options, 3);
+            const redone = p.redone orelse return error.NotReplayed;
+            try testing.expectEqual(0, redone.len);
+        }
+    }.check);
+}
+
 // Functions that state one `linksection` are placed in source order, which an
 // edit that analyzes none of them again can change.
 test "edits that move functions of a section" {
@@ -1315,7 +1347,7 @@ test "edits that move functions of a section" {
             const main = "pub fn main() u8 {\n    return a() + b();\n}\n";
             for ([_]bool{ false, true }) |eager| {
                 const options: Project.Options = .{ .eager = eager, .donors = false, .local = if (eager) "eager" else "lazy" };
-                for ([_][]const u8{ a ++ b ++ main, "\n" ++ a ++ b ++ main, b ++ a ++ main }, 0..) |program, n| {
+                for ([_][]const u8{ a ++ b ++ main, "\n" ++ a ++ b ++ main, b ++ a ++ main, "x: u8,\n" ++ a ++ b ++ main, "x: u8,\ny: u8,\n" ++ b ++ a ++ main }, 0..) |program, n| {
                     try p.write("m.zig", program);
                     try p.expectFull("m.zig", options, if (n == 0) "no manifest" else "replayed");
                 }

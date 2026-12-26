@@ -30,6 +30,8 @@ Changes a user of bs notices, newest first, in the
 - `@round`, `@floor`, `@ceil` and `@trunc` pass a vector result type to their operand, so that `const v: @Vector(2, f32) = @round(.{ 1.5, 2.5 });` compiles. So does the address of a tuple's length, `&t.len`.
 - `@errorFromInt(undefined)` and a switch item that is a packed union with an undefined field are compile errors, as zig's are.
 - After you delete a file that the program no longer imports or embeds, builds with nothing changed are instant again. Each one checked the sources and linked the program again.
+- An edit that both moves tests and gives the file's struct a field (`x: u8,` at the top level) runs the tests in their new order. They ran in the order from before the edit, and functions in one `linksection` kept their old order too.
+- After you take a function away and put it back, later builds no longer compile the functions that call it each time.
 
 ## [0.2.2] - 2026-12-25
 

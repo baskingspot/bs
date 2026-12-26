@@ -5696,10 +5696,15 @@ records only what changed, and links from the manifest.
   if the instruction is gone. Items carry their length beside their tag
   for this. It refreshes the lines of green functions that are, or that
   inline a function, in a changed input (`refreshDebug`; the walk makes
-  the inlined callees' declarations). A function loaded green whose
-  recorded declaration does not map, as in a container whose fields
-  changed (which maps none of its declarations), takes its line from its
-  declaration now (`Replay.decl_insts`). Node flags record what is linked:
+  the inlined callees' declarations). An instruction may have no
+  counterpart though its declaration is there: a container whose fields
+  changed maps none of its declarations, and a declaration that came back
+  was recorded as gone. The build that finds such a node green notes where
+  it is now (`Replay.noteInst`), and records that, its lines, and its place
+  among the tests and the functions of a `linksection`. Until 2026-12-26 it
+  recorded "gone" again: two tests swapped by an edit that also gave the
+  file's struct a field ran in their old order, and the callers of a
+  function that came back were analyzed again by every build. Node flags record what is linked:
   `unlinked` for nodes with atoms that the walk and this build's nodes do
   not reach. `stale` marks nodes an edit reached that the build left
   undecided, which the next lazy build seeds again. The build that left
