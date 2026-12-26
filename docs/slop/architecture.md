@@ -3850,23 +3850,20 @@ value model:
   `Symbols.aliases`, parallel to `Options.aliases`. A link without
   aliases does no extra work.
 
-### Mach-O object and archive inputs (aarch64-macos; designed 2026-11-04, for review)
+### Mach-O object and archive inputs
 
-The ELF design above, for `zig cc -target aarch64-macos -c` objects and
-Darwin archives linked into bs's aarch64-macos executables. Facts below
-are from clang 22's objects (`zig cc`, Debug: ubsan on, DWARF 4) and
-from upstream's link of a Zig main with such an object.
-
-**Reader.** `src/link/MachOInput.zig`, with ElfInput's shape and
+The objects of `zig cc -target aarch64-macos -c` and
+Darwin archives link into bs's aarch64-macos executables and dylibs.
+`src/link/MachOInput.zig` has ElfInput's shape and
 entry points (`addObject`, `addArchive`, `pull`, `lookup`, `convert`
-returning atoms, values, local symbols and input sections), so Emit's
-resolution order and the cache's link-only inputs carry over unchanged:
-Zig exports, then objects, then compiler_rt, then libSystem's imports.
-The writer stays in MachO.zig; the Mac thread's dylib output
-(milestone 8) touches the writer's dylib parts, and the two meet only
-at `MachO.link`'s entry and `Options`.
+returning atoms, values, local symbols and unwind records), so Emit's
+resolution order and the cache's link-only inputs are the same:
+Zig exports, then objects, then compiler_rt, then the dylibs' and
+libSystem's imports. Emit's `inputs` is a union of an `ElfInput`
+and a `MachOInput`, picked by the target. Every name
+nothing defines is a libSystem import, as ld64 binds it.
 - MH_OBJECT, CPU_TYPE_ARM64 only; a universal (fat) file contributes
-  its arm64 slice. `Archive.Reader` gains Darwin's format: BSD `#1/<n>`
+  its arm64 slice. `Archive.Reader` reads Darwin's format: BSD `#1/<n>`
   long names and a `__.SYMDEF` / `__.SYMDEF SORTED` / `__.SYMDEF_64`
   symbol table (`zig ar` and upstream's static libraries write it).
 - Names: Darwin's leading underscore is stripped on reading, since
@@ -3876,18 +3873,22 @@ at `MachO.link`'s entry and `Options`.
   symbols; `MachO.symbolName` spells both.
 
 **Sections to atoms.** One atom per section, keyed as ELF's, except
-where noted. bs does not dead-strip, so MH_SUBSECTIONS_VIA_SYMBOLS
-splits only what must be split.
+where noted. bs does not dead-strip, so it splits only what must be split.
+C++ on Mach-O keeps weak inline functions in `__text` (no COMDAT
+sections), so whole-section atoms keep one copy per object; the
+first definition wins and the others are dead code. Splitting
+sections at their symbols (MH_SUBSECTIONS_VIA_SYMBOLS) would drop
+them, if output size ever matters.
 - `__TEXT,__text` and other S_ATTR_PURE_INSTRUCTIONS → `.text`;
-  `__TEXT,__const`, `__DATA,__const` → `.rodata` (the writer already
+  `__TEXT,__const`, `__DATA,__const` → `.rodata` (the writer
   moves atoms with absolute addresses to `__DATA_CONST`); `__DATA,__data`
   → `.data`; S_ZEROFILL → `.bss`.
 - S_CSTRING_LITERALS (`__cstring`) and S_4/8/16BYTE_LITERALS:
   content-addressed pieces, as ELF's merged sections, so equal strings
   merge across objects.
-- S_MOD_INIT_FUNC_POINTERS (`__mod_init_func`) → `.init_array`; the
-  writer gains `__DATA_CONST,__mod_init_func` (8-byte pointers, chained
-  rebases), which dyld runs. S_MOD_TERM_FUNC_POINTERS is an error, as
+- S_MOD_INIT_FUNC_POINTERS (`__mod_init_func`) → `.init_array`, which the
+  writer puts in `__DATA_CONST,__mod_init_func` (8-byte pointers, chained
+  rebases) for dyld to run. S_MOD_TERM_FUNC_POINTERS is an error, as
   ld64's.
 - Thread-locals: S_THREAD_LOCAL_REGULAR/ZEROFILL (`__thread_data`,
   `__thread_bss`) → `.tdata`/`.tbss`, split at their symbols
@@ -3896,12 +3897,14 @@ splits only what must be split.
   `__thread_vars`: thunk → `__tlv_bootstrap`, key, init → `_x$tlv$init`)
   are not copied: a descriptor's symbol (`_x`) resolves to its init
   atom, and the TLVP relocations to it become `aarch64_tlvp_*`, so C's
-  and Zig's thread-locals share the writer's descriptors.
+  and Zig's thread-locals share the writer's descriptors. The atom is named
+  after its descriptor's symbol, since the writer puts the atom's symbol at
+  its own descriptor, as ld64 does.
 - Dropped: `__DWARF` (see debug info), `__LD,__compact_unwind` (read
   into unwind records, see unwind), `__LLVM`, `__llvm_addrsig`,
   `__apple_*` accelerator tables. `__TEXT,__eh_frame` is copied (see
   unwind).
-- Objective-C (decided 2026-11-05). The sections libobjc finds by name
+- Objective-C. The sections libobjc finds by name
   (`__objc_classlist`, `__objc_nlclslist`, `__objc_catlist`,
   `__objc_nlcatlist`, `__objc_protolist`, `__objc_imageinfo`,
   `__objc_selrefs`, `__objc_classrefs`, `__objc_superrefs`,
@@ -3937,7 +3940,7 @@ offset into the target section's atom is `address - section.addr`).
 `ARM64_RELOC_ADDEND` carries the addend of the PAGE21, PAGEOFF12 or
 BRANCH26 after it; UNSIGNED keeps its addend in the field.
 - UNSIGNED, 8 bytes → `aarch64_abs64` (a chained rebase, or a bind for
-  an import); 4 bytes → an error until something needs it.
+  an import); 4 bytes is an error.
 - BRANCH26 → `aarch64_branch26` (an import goes to its stub, as
   bs's own calls do); PAGE21/PAGEOFF12 → `aarch64_page21`/
   `aarch64_pageoff12`; GOT_LOAD_PAGE21/PAGEOFF12 →
@@ -3961,7 +3964,7 @@ BRANCH26 after it; UNSIGNED keeps its addend in the field.
 - C reaches libSystem data through the GOT (`___stderrp`), and calls it
   through stubs; a direct PAGE21 to an import is an error, as ld64's.
 
-**Unwind (stage A2).** zig cc's Debug functions mostly use DWARF mode
+**Unwind.** zig cc's Debug functions mostly use DWARF mode
 (compact encoding 0x03000000), and Objective-C `@try` and C++ `try`
 need their LSDAs, so `__eh_frame` is needed, unlike for bs's own frames.
 libunwind looks a pc up in `__unwind_info` first and treats an entry
@@ -4009,88 +4012,62 @@ executable, which has no `__unwind_info`.
   the count pass uses the bare mode, which takes the same branches, so
   both passes count the same entries. Without records the pages are
   as before.
-- Checked on the Mac: an Objective-C `@throw` caught by `@catch` in the
-  same C function returns, as upstream's (exit 3), stripped and not;
-  with `-lc++`, a C++ program that throws through libc++'s helpers and
-  rethrows prints and returns what upstream's does.
-
-**Debug info (stage A3; decided 2026-11-04: rewrite into the dSYM).**
+**Debug info.** The link drops the objects' `__DWARF`, so C frames unwind
+and show their symbols without lines. If they get lines, bs rewrites their
+DWARF into the dSYM (decided, not built).
 A Mach-O object's DWARF has no relocations for offsets into its own
 debug sections (DW_FORM_strp, the abbreviation offset, DW_AT_stmt_list,
 range and location offsets are relative to the object's sections; only
 addresses are relocated), so it cannot be concatenated as ELF's is.
-Two ways to give C frames lines were compared:
-- *Debug map.* ld64's way, and upstream's: the executable's symbol
-  table gets N_SO/N_OSO/N_FUN stabs naming each C object, and
-  debuggers read the DWARF from the objects at run time. std.debug
-  (MachOFile.zig, `load` and `getDwarfForAddress`) follows N_OSO only
-  when no dSYM sits next to the executable, so bs's own DWARF would
-  move into a sidecar object with a symbol per function (std.debug's
-  `loadOFile` rejects a whole object over one duplicate name), and
-  every build with C inputs would write that second container. The
-  link copies no C DWARF at all. But lines then need the objects at
-  their recorded paths when the program runs: bs's C records live in
-  the cache, which trims entries unused for 5 days, a copied or
-  installed executable loses them, and lldb skips an object whose
-  mtime moved.
-- *Rewrite into the dSYM.* Each input unit is copied after bs's own
+Two ways were compared:
+- *Rewrite into the dSYM* (chosen). Each input unit is copied after bs's own
   units with its section-offset fields rebased, which needs a DIE walk
   over its abbreviations to find them (strp, sec_offset, ref_addr,
   line_strp; DWARF 5 adds str_offsets tables and the line header's
-  forms). The walk produces sites to patch, which are applied as
-  relocations against the output's debug section starts, so the copy
-  is ELF stage B's input-section copy, and the sites can be cached per
-  object with the link-only inputs. Measured with a prototype walker
-  (ReleaseFast) over SQLite's amalgamation built with `zig cc -target
-  aarch64-macos -g`: 443 KB of __debug_info, 20,867 sites, 0.35 ms per
-  walk (1.26 GB/s); its __debug_line (2.9 MB) and __debug_str (96 KB)
-  are copied unchanged. The walk costs less than copying the bytes.
-Choice: the rewrite. The output stays self-contained like ELF's (the
-executable and its dSYM, nothing in the cache), builds without inputs
-keep their byte-identical dSYM, there is one DWARF container, and the
-link stays dominated by copying. Its risk is a form or vendor attribute
-the walker does not know; such a unit is dropped from the dSYM (its
-frames keep their symbols, without lines) rather than failing the link.
-Until A3, C frames unwind (stage A2) and show their symbols without
-lines. `__apple_*` accelerator tables are dropped either way.
+  forms). A prototype walked SQLite's amalgamation (443 KB of
+  __debug_info, 20,867 sites) in 0.35 ms, less than copying the bytes. The
+  output stays self-contained like ELF's, and there is one DWARF container.
+  A unit with a form the walker does not know would be dropped rather than
+  fail the link.
+- *Debug map*, ld64's and upstream's way (rejected): N_SO/N_OSO/N_FUN stabs
+  name each C object, and
+  debuggers read the DWARF from the objects at run time. std.debug follows
+  N_OSO only
+  when no dSYM sits next to the executable, so bs's own DWARF would
+  move into a sidecar object with a symbol per function, and lines would
+  need the objects at
+  their recorded paths when the program runs. bs's C records live in
+  the cache, which trims entries unused for 5 days, a copied or
+  installed executable loses them, and lldb skips an object whose
+  mtime moved.
 
-**Stages.**
-1. A1: objects and archives, sections, symbols, relocations, cstrings,
-   thread-locals, init funcs; C calling libSystem and Zig and back.
-   Tests on the Mac satellite, compared with upstream's link of the
-   same objects: test/link_input's lib.c-style objects built for
-   aarch64-macos, an archive, a constructor, a thread-local, a panic
-   in a callback.
-2. A2: unwind, as above, with C++ exceptions (with the C thread's
-   libc++ for the target).
-3. A3: debug info into the dSYM.
-The input code is verifiable in the orb up to the link (objects come
-from `zig cc -target aarch64-macos`, and upstream links them for
-comparison); running needs the Mac.
-
-**A1 so far (2026-11-04).** `Archive.Reader` reads Darwin archives;
-`MachOInput` converts objects as above; MachO.zig gains
-`__DATA_CONST,__mod_init_func` and `Options.local_symbols`. A C-only
-program (a main and test/link_input-style lib.c: a constructor, a
-thread-local, cstrings, a table of pointers, printf and strlen) links
-through them in the orb. Emit and the command line take the inputs once
-the aarch64 backend is on main. The unit tests read real inputs:
-build.zig's `addTestInputs` has upstream's Clang compile
+**Tests.** build.zig's `addMachOInputs` has upstream's Clang compile
 test/link_input/macho_*.c for aarch64-macos and `zig ar
 --format=darwin` archive two of them, and Archive.zig's and
-MachOInput.zig's tests embed the results (BSD names, the `__.SYMDEF`
-table, a constructor, a static function, and GOT loads of a symbol 4
-bytes into another member's data atom). The test module adds those
-imports, so bs itself does not depend on them. Differences from the
-design above:
-- A thread-local template's atom is named after its descriptor's
-  symbol (`_x`, not `_x$tlv$init`), since the writer puts the atom's
-  symbol at its own descriptor, as ld64 does.
-- C++ on Mach-O keeps weak inline functions in `__text` (no COMDAT
-  sections), so whole-section atoms keep one copy per object; the
-  first definition wins and the others are dead code. Splitting
-  sections at their symbols (MH_SUBSECTIONS_VIA_SYMBOLS) would drop
-  them, when output size matters.
+MachOInput.zig's tests embed the results, so they run on Linux too. The
+test module adds those imports; bs itself does not depend on them.
+
+**C sources** on
+aarch64-macos compile through upstream's Clang with upstream's flags
+(`CSource.Options.macos`: the `aarch64-macos` triple and bs's CPU,
+`-mmacos-version-min`, `-fPIE -fPIC`, libSystem's headers from
+`any-darwin-any`, libc always on; for the native target the SDK's, as
+"C interop" says). A C `main` with no Zig entry is the
+executable's entry, through an alias when it sits inside its section's
+atom. translate-c takes aarch64-macos too (the same query, headers and
+`link_libc`).
+
+**Objects, libraries and dylibs.**
+- `src/link/MachOObject.zig` writes MH_OBJECT for `build-obj` and
+  static libraries from the same Atoms as an executable (its header
+  comment has the sections, symbols and relocations). Objects carry no
+  DWARF, so Zig frames in a library linked from them have symbols
+  but no lines. `build-obj` with C sources or objects merges them
+  (`MachOMerge`, see "Relocatable links").
+- `Archive.writeDarwin` writes the static library as upstream's
+  `build-lib` does: a `__.SYMDEF` index (every external symbol that is
+  defined or COMMON, private externals too) and `#1/<n>` member names padded
+  so that every member's contents start 8-aligned, which ld64 requires.
 
 **Wired in (2026-11-05).** Emit's `inputs` is a union of an `ElfInput`
 and a `MachOInput`, picked by the target, so `pullInputs`, the
@@ -4140,7 +4117,7 @@ The other direction, bs's own relocatable output, is new:
   trie; each gets an LC_LOAD_DYLIB after libSystem's, an import binds to
   the first one exporting its name (two-level ordinal), else to
   libSystem, and `-rpath` directories become LC_RPATHs.
-- Frameworks and SDK libraries (decided 2026-11-05). On a macOS host
+- Frameworks and SDK libraries. On a macOS host
   with a native target, the library and framework search paths are the
   SDK's (`CSource.darwinSdk`, the C thread's cached `xcrun` answer):
   `<sdk>/usr/lib` and `<sdk>/System/Library/Frameworks`, plus
@@ -4168,10 +4145,9 @@ The other direction, bs's own relocatable output, is new:
   line's, then the implicit libraries' in first-use order (upstream
   sorts), and libSystem's current version stays 1.0.0.
   `-weak_framework` is refused.
-`build-obj` with C sources or objects merges them (`MachOMerge`, see
-"Relocatable links"), and `-lc++` links libc++ and libc++abi.
+- `-lc++` links libc++ and libc++abi.
 
-### compiler_rt (decided 2026-11-02)
+### compiler_rt
 
 - Upstream compiles all of `lib/compiler_rt.zig` as a separate compilation
   and links it into every binary (about 5,400 symbols even in a no-std
@@ -4190,9 +4166,7 @@ The other direction, bs's own relocatable output, is new:
   `Zcu.analyzeAll` resolves a request, `Frontend.loadFile` loads the
   helper's file and the files it reaches that are not loaded yet, with the
   same work queue, and numbers them after the loaded ones. A program that
-  calls no helper loads none of compiler_rt (measured before std was
-  always loaded: a std-free hello took 2 files instead of 701; 0.6 ms
-  cold instead of 180–190 ms, 0.3–0.5 ms warm instead of 5.6–5.8 ms). AstGen errors in files loaded this way are
+  calls no helper loads none of compiler_rt. AstGen errors in files loaded this way are
   reported with Sema's (`Frontend.late_errors`). CodeGen calls a helper
   through `Emit.requestCompilerRt(file, name)`, which returns the stable key
   of the helper's function unit, `compiler_rt:compiler_rt/<file>:<name>`;
@@ -4253,16 +4227,16 @@ The other direction, bs's own relocatable output, is new:
   compiler_rt sees `is_test = true`; it reads it only in declarations bs
   does not analyze (exports, its panic handler) and in `@setRuntimeSafety`
   arguments, which bs ignores there.
-- `@memmove` calls `memmove` (since 2026-12-25; `CodeGen.memCall`): the
+- `@memmove` calls `memmove` (`CodeGen.memCall`): the
   program's, libc's or libSystem's, or compiler_rt's. It stays inline only
   when volatile, after `@disableIntrinsics()` and in `-fno-builtin`
   modules. The inline code is `rep movsb` on x86_64, which copies a byte at
   a time when the memory overlaps, and on aarch64 a byte loop when it goes
-  backward. Moving 4 KB up by 8 bytes went from 1263 to 59 ns on x86_64 and
-  from 916 to 92 ns on an M-series Mac; 13 bytes from 70 to 5 ns on x86_64.
-- In a program that defines its own `memcpy` or `memset` in Zig (since
-  2026-11-14; `Emit.own_mem`), and in an object or static library, where
-  another object may define them (since 2026-12-25), a runtime-length `@memcpy` (a slice
+  backward: moving 4 KB up by 8 bytes takes 1263 ns inline and 59 ns by the
+  call on x86_64, and 916 and 92 ns on an M-series Mac.
+- In a program that defines its own `memcpy` or `memset` in Zig
+  (`Emit.own_mem`), and in an object or static library, where
+  another object may define them, a runtime-length `@memcpy` (a slice
   destination, not volatile), and on aarch64 a byte
   `@memset`, calls that function, as upstream's code does
   (`CodeGen.memCall`): a direct `bl` or `call` the link binds to the
@@ -4276,12 +4250,12 @@ The other direction, bs's own relocatable output, is new:
   the inline lowering everywhere (owner, 2026-11-14): calling compiler_rt's
   or libSystem's functions for every copy, as upstream does, cost fmt
   13% and hash 8% on x86_64 and fmt 39%, sieve 15% on the Mac for 1% of
-  `.text`. A length threshold for the call (256 bytes, tried 2026-12-25)
+  `.text`. A length threshold for the call (256 bytes)
   still cost sieve 13% and hash 7% on the Mac.
   - *Deciding it before analysis.* CodeGen runs while Sema does, so the
     set is fixed per compilation, and the store keys and donors mix it in
     (`Incremental.setOwnMem`) and the manifest records it (`own_mem`,
-    ZAPMAN19): a manifest of another set does not replay. The guess is
+    (`own_mem`): a manifest of another set does not replay. The guess is
     the last build's manifest, else `Emit.predictOwnMem`: an `export`
     declaration of the name, or the name as a string literal, in a file
     outside the zig lib directory. After analysis `Emit.ownMemDefined`
@@ -4290,14 +4264,9 @@ The other direction, bs's own relocatable output, is new:
     edit build does not run the exports it keeps, so a program with a
     nonempty set replays eagerly (`beginReplay`). Exports from C sources,
     objects or global assembly do not count.
-  - *Cost*, measured 2026-11-14 against 5e12f2c: bench/runtime, which
-    defines none, has byte-identical `.text` on x86_64-linux and
-    identical disassembly on aarch64-macos; compile and run times within
-    noise (±2.5% on x86_64, ±1.2% on the Mac). A program that exports
-    `memcpy` (`export fn memcpy`): a cold build 263 → 277 ms; with a
-    computed export name the guess misses and the cold build takes two,
-    219 → 438 ms; an edit build 16 → 114 ms (eager instead of lazy). The
-    ZIR scan only runs without a manifest.
+  - *Cost*: a program that exports `memcpy` by a computed name misses the
+    guess, and its cold build runs twice. Its edit builds are eager (114 ms
+    against 16 ms lazy).
 - Otherwise `@memcpy` and `@memset` are inlined by CodeGen,
   not calls. On x86_64 a copy of known size (a struct copy, or `@memcpy` into
   a `*[N]T`) is straight 16-byte moves up to 256 bytes, a loop of 64-byte
@@ -4309,7 +4278,7 @@ The other direction, bs's own relocatable output, is new:
   of 32-byte `ldp`/`stp` blocks above 128 bytes, and runtime-length ones
   a loop of 8-byte words and a loop of bytes.
 - On x86_64-linux the link swaps in LLVM's code for these functions
-  (`RtCode.zig`, 2026-12-24), as upstream builds compiler_rt in ReleaseFast
+  (`RtCode.zig`), as upstream builds compiler_rt in ReleaseFast
   for a Debug program too (`compilerRtOptMode`). Upstream zig compiles
   compiler_rt when bs is built (`rtCode` in build.zig, 3 s), and bs carries
   the object (369 KB). It is for the baseline CPU, without a red zone, so
@@ -4330,44 +4299,31 @@ The other direction, bs's own relocatable output, is new:
     compiler_rt's sources, and the parts of std they compute with, with the
     hashes from when bs was built. `<global cache>/bs/o/<hash>/rt` has their
     stats, so a build reads none of them.
-  - *Cost and gain* (4-core orb, 2026-12-24): per call in ns, bs's code
+  - *Gain*: per call in ns, bs's code
     and LLVM's: `@exp` f32 16.9 and 10.3, `@sin` f32 14.5 and 3.5, `@log`
-    f32 8.8 and 5.4, `@cos` f64 10.3 and 6.1. An edit build of a program
-    that calls these takes 24.8 ms; when each function was a cached object
-    of bs's own LLVM step (until 2026-12-24), it took 24.2 ms.
+    f32 8.8 and 5.4, `@cos` f64 10.3 and 6.1.
   - *Debug info.* The whole blob is at the function's declaration line, and
     unwinds by its frame pointer. A crash in `memcpy` names `memcpy`, not
     the line in it.
 - Consequence: bs binaries contain only the compiler_rt symbols they use.
   Code that calls compiler_rt or `memcpy` by name gets them through the same
   lazy reference, so it still links.
-- x86_64's runtime-length `@memcpy` dispatch is about 120 bytes at each
-  site (1335 in std's test binary), most of the copy lowering's .text growth
-  (std's test binary +305 KB, +1.4%; the zig workload +363 KB, +0.8%).
-  An out-of-line routine, one content-addressed .text atom per output
-  that each site calls (rsi, rdi, rcx in; rax and xmm0 clobbered; no
-  frame), was measured and parked. Runtime copies through it, known
-  sizes inline: std +151 KB, zig +93 KB. Everything from 257 bytes
-  through it, with a 64-byte loop up to 1 KB for runtime lengths too:
-  std +17 KB, zig +16 KB. Ir without capture tied (zigsema −3.44%
-  inline, −3.46% and −3.37%; zls within 0.05 points) and wall was within
-  noise; the routine cost known-size copies 1–2 ns (257 bytes 2.9 →
-  5.1 ns) and tiny runtime ones 0.2–0.6 ns, and saved runtime copies of
-  64 bytes to 1 KB 3–6 ns (257 bytes 11.4 → 5.6). The blocker is
+- Rejected: an out-of-line routine for x86_64's runtime-length `@memcpy`
+  (rsi, rdi, rcx in; rax and xmm0 clobbered; no frame), whose inline
+  dispatch is about 120 bytes at each
+  site (1335 in std's test binary). It saves 154 KB of std's tests and
+  270 KB of zig, with compile and run time within noise. The blocker is
   unwinding: on x86_64 std's unwinder ends the trace at a pc without an
   FDE (frame-pointer unwinding is unsafe there), so a fault in the
   routine, such as a copy from a bad slice, would lose its caller. The
   linkers write FDEs only for debug entries, so the routine would need a
   frameless `Atom.Unwind` kind and a debug entry carried with its content
-  atom through the cache (`Replay` drops content atoms' debug entries,
-  `knowsDebugPaths` wants a real file, and `Emit.mergeOut` skips a
-  deduplicated content atom without its entry), a linker and cache
+  atom through the cache, a linker and cache
   change for a size-only win.
 
-## The on-disk cache (milestone 6, designed now)
+## The on-disk cache
 
-Decided (2026-11-02): a Go-style content-addressed cache at declaration
-granularity.
+bs has a Go-style content-addressed cache at declaration granularity.
 
 - **Unit cache key** = hash(bs version, target and options, the unit's
   stable key, its declaration's `src_hash`, and for instantiations the stable
@@ -4390,9 +4346,10 @@ granularity.
 - **First builds reuse other projects' graphs.** Entries live in a global
   cache directory shared across projects, so std's functions compiled for
   one project are reused by the next, the way Go reuses compiled std
-  packages. As built (2026-11-03, "First builds: donors" below), a first
+  packages. A first
   build does not look units up one by one: it replays a whole manifest
-  that another compilation published, a donor, as an edit build in which
+  that another compilation published, a donor ("First builds: donors" below),
+  as an edit build in which
   the donor's other files are changed inputs, and the replay's red-green
   decides what is reused. The store's entries only deduplicate Atoms.
 - **Storage.** Two layers, split by who reads them:
@@ -4401,24 +4358,17 @@ granularity.
     and lookups binary-search the mapped indexes of all packs. Concurrent
     bs processes need no locks to write, and old packs are removed by age.
     Only a project's first build and units re-analyzed after an edit touch
-    it. (Go's one file per entry was measured and rejected, below.)
-  - The project's local cache holds the manifest and a pack: one file with
-    every Atom the last build linked. A rebuild maps the pack, appends the
-    Atoms it regenerated, and links from it, so the link reads one file.
-    When a lazy build folds the manifest's log, it rewrites the pack's own
-    records if their dead bytes exceed the live ones (`compactOwn`); a full
-    or eager build, whose atoms are all in store packs, names a new empty
-    pack.
-  - Measured on the orb (2026-11-02, warm page cache): reading 30k 2 KB files
-    took 70–84 ms; mapping and touching one 60 MB file took 2–3 ms. One file
-    per entry is fine for occasional lookups and too slow for every link.
+    it.
+  - The project's local cache holds the manifest and a pack: the Atoms that
+    edits regenerated, next to hard links to the store packs that hold the
+    rest. The link reads these mappings in place.
   - Not per-module packs: a build reads a slice of many modules, a std pack
     would mix entries from every project on the machine, and concurrent
     builds appending to it would need cross-process locking.
 - InternPool contents are rebuilt lazily on a warm build: only units that
   must be re-analyzed load the types and values they reference.
 
-### Storage layer (`src/cache.zig`, `src/cache/`; built 2026-11-02)
+### Storage layer (`src/cache.zig`, `src/cache/`)
 
 The storage layer knows keys, hashes, dependency edges, and Atoms, not
 Sema: nodes carry an opaque `tag`. `src/Incremental.zig` connects it to a
@@ -4435,15 +4385,17 @@ compilation (see "Integration" below).
     <32 hex>.zsp  base packs: hard links to the store packs holding the last build's Atoms
     manifest      base: mapped, pointer-free, replaced whole
     manifest.log  one checksummed record per build since the base
-    pack          every Atom the last build linked, append-only
-    inputs        instead of all the above, for a -fPIC or aarch64-macos build,
-                  which the cache does not take: the files the last successful
+    pack          the Atoms that edits regenerated, append-only
+    output        the inode, size and ctime the last link left the output with
+    inputs        instead of all the above, for a build the cache does not take
+                  (`Job.cacheable`: pic, or an aarch64-macos object or library):
+                  the files the last successful
                   build read, its link inputs and output, with stats and content
                   hashes; a build that finds them unchanged compiles nothing
                   (`InputsRecord`, compilation.zig), unless BS_CACHE_VERIFY asks for a build
 ```
 
-- **Atom records** (`cache/atoms.zig`): 16-byte aligned, a 64-byte header,
+- **Atom records** (`cache/atoms.zig`): 16-byte aligned, a header,
   then targets, relocations, an optional debug header, then bytes and
   debug strings (no symbol name: the manifest keeps those, "Type
   names"). `check` validates a record once (lengths within it,
@@ -4455,7 +4407,7 @@ compilation (see "Integration" below).
   them in place through `Pack.LinkAtoms` (below).
 - **Store** (`cache/Store.zig`): `record` lays out a build's new entries
   and writes them in place, from several threads, as one pack
-  (`beginPack`, `PackWriter.writeAt`, `commitPack`): a 48-byte header, the
+  (`beginPack`, `PackWriter.writeAt`, `commitPack`): a header, the
   entries (`Header{atoms_len, result_hash}`, then atom records), then the
   keys sorted, their locations, and a 257-entry fan-out table on the
   keys' top byte. A build's entries are never in memory at once: a batch
@@ -4473,8 +4425,8 @@ compilation (see "Integration" below).
   position of the newest of them; an entry is dropped where an unmerged
   pack newer than the entry's own holds the same key, so lookups still
   find every key's newest copy. Large packs are never rewritten to merge
-  small ones: an earlier policy merged the cheapest run of adjacent packs,
-  which could include a 555 MB pack, and the rewrite cost its size again
+  small ones: merging the cheapest run of adjacent packs
+  could include a 555 MB pack, and the rewrite cost its size again
   in writes and, while compilation directories still linked the old
   inode, in disk. A pack records its last use in its mtime (refreshed at
   most hourly) and is deleted after 5 days unused, and while the packs
@@ -4482,7 +4434,7 @@ compilation (see "Integration" below).
   deleted down to three quarters of it; a hit in a pack older than 2.5
   days is written again by the build's `commitPack`, so live entries move to
   young packs and one used entry does not keep an old pack alive.
-- **Manifest** (`cache/Manifest.zig`): nodes (80 bytes: key, result hash,
+- **Manifest** (`cache/Manifest.zig`): nodes (key, result hash,
   `src_hash`, ranges into the edge, reverse-edge, and atom-reference
   arrays, `tag`), an open-addressing key table, edges, reverse edges, atom
   references, input stat records (path, size, ctime, inode, content hash,
@@ -4498,20 +4450,13 @@ compilation (see "Integration" below).
   edges stay until the next base, so a walk may re-check a unit that no
   longer depends on the edit, never miss one. Applying a record adds a
   node's reverse edges and references only where its previous state
-  (base or earlier record) lacked them (`addReverse`). Until 2026-11-06
-  each record added all of them again, so a function edited N times put
-  itself N times in each dependency's list, and every build's `open`
-  (twice per lazy build: setup and the link) paid for all N: on the zig
-  workload, one-line Sema.zig edits grew the edit build ~2 ms per edit
-  (link stage 123 → 162 ms, whole build 347 → 447 ms over 50 edits)
-  until the fold at a quarter of the base, ~150 edits in. Now the link
-  stage holds at 124–128 ms; what still grows is reading and checksumming
-  the log itself (the gather 17 → 26 ms over 50 edits, ~0.2 ms per
-  edit), which the fold bounds.
+  (base or earlier record) lacked them (`addReverse`), so a function edited N
+  times is not N times in each dependency's list. What grows with the log is
+  reading and checksumming it, ~0.2 ms per edit, which the fold bounds.
 - **Symbol numbering** (in the manifest, for `Elf.Options.symbols`): a
   table from every key a live atom defines or references (error-code keys
-  and the entry included) to a dense number (24-byte slots, about 80%
-  full, so ~30 bytes per key; only an edit's new keys are looked up in it),
+  and the entry included) to a dense number (only an edit's new keys are
+  looked up in it),
   a `NumberedAtom` (own number, start of its target run) per atom
   reference, the target numbers (one run per atom, a node's runs
   contiguous in its atoms' order), each error's number, and the entry's.
@@ -4558,92 +4503,56 @@ compilation (see "Integration" below).
   them are not bounds-checked on each access. Records are host-endian (both
   targets are little-endian).
 
-Measured with `zig build bench-cache` (ReleaseFast, 4-core orb, warm page
-cache; the orb varies ±40% run to run) on a synthetic compilation of 30k
-units plus 30k other nodes, 300k edges, 600 inputs, 2000 error names, and
-100,000 Atoms with distinct keys (22 MiB of code and data, 650k
-relocations): manifest 14.9 MiB, pack 55 MiB.
+`zig build bench-cache` measures the layer on a synthetic compilation of 30k
+units, 100,000 Atoms and 300k edges (ReleaseFast, 4-core orb, warm page
+cache): a no-edit check takes 0.3 to 0.6 ms, a relink 8 to 10 ms, an edit's
+storage work 0.1 ms, a dependents walk over all nodes 2 to 2.5 ms, and
+writing a new base 41 to 71 ms. The relink is the linker's own cost, not the
+cache's.
 
-| Step | Time |
-|---|---|
-| No-edit rebuild: lock, map manifest, stat 600 inputs | 0.29–0.57 ms |
-| Open manifest with 15 log records, gather link input | 0.96–1.05 ms |
-| Edit storage work: append one unit's Atoms, log record | 0.1 ms |
-| Dependents walk over 29,978 nodes (no early cutoff) | 1.9–2.5 ms |
-| Relink, numbered: map, `Elf.emitInput` reading 100,000 records in place | 8.0–10.5 ms (gather 0.01; 10.2–11.7 decoding first) |
-| Relink with 15 log records (gather 1.0–1.2, log runs as `targets_tail`) | 8.5–9.5 ms (11.0–12.9 decoding first) |
-| Relink by keys, as before numbering | 11.2–14.2 ms (15.5–17.2 decoding first) |
-| Relink, numbered, after compaction (packed in link order) | 8.0–8.7 ms (10.4–11.8 decoding first) |
-| Cold save: pack append, manifest base | 80–120 ms, 70–107 ms (numbering the keys 47–74 of it) |
-| Fold log into a new base (renumbers) | 41–71 ms |
-| Compaction, 164 → 55 MiB; manifest renumbered after it | 156–230 ms; 41–54 ms |
-| Store, first build: 30k entries (56 MiB) on 4 threads, linked / copied into the store | 44–49 / 140–154 ms |
-| Store hit, per entry, with 1 / 8 / 64 packs | 0.6 / 0.7 / 1.1 µs |
-| Store miss, per key, with 1 / 8 / 64 packs | 0.06 / 0.2 / 1.0 µs |
-| Store open with 1 / 8 / 64 packs | 0.02 / 0.08 / 0.5 ms |
-| Store trim scan of 8 packs; of 64 with a merge of 57 | 0.14 ms; 95–109 ms |
-| Store, 4 concurrent builds each writing 30k entries | 163–203 ms |
+Rejected, with that benchmark:
+- One store file per entry, like Go's. Creating
+  a file costs ~25–30 µs on ext4 whichever way it is placed, so a first
+  build's 30k puts took 650–740 ms
+  on one thread and 215–390 ms on four, where a pack takes 44–49 ms; reading
+  30k files for a link took 70–84 ms, one mapped file 2–3 ms.
+- A first build writing its Atoms twice, to the store and to
+  the project's pack (83 ms of append on top of a 42 ms store commit), and
+  project packs naming store packs, which would depend
+  on files other builds merge and delete. Hard-linked base packs avoid both.
+- Decoding the records into `[]Atom` before the link: 4.2–4.7 ms at 100k
+  atoms. Reading them in place costs the linker's passes 1.5–2 ms.
+- Relinking by keys rather than the manifest's numbers: 3 to 4 ms more.
+- Faulting the packs in before the link with
+  `MADV_POPULATE_READ` in 4 MiB chunks on every core, as the linker
+  populates its output: 0.6–0.8 ms slower. File read faults are already
+  cheap (fault-around maps 16 pages each) and spread over the linker's
+  threads. The output's case differs: a fresh page's first write fault zeroes
+  it and can flush every CPU's TLB.
 
-The no-edit target (10 ms beyond process start) holds with room to spare.
-An edit rebuild's storage cost is the walk plus the relink, and the relink
-is `Elf.emit`, the linker's own cost, not the cache's.
-
-Rejected (measured 2026-11-02): one store file per entry, like Go's. Creating
-a file costs ~25–30 µs on this ext4 orb whichever way it is placed (O_TMPFILE
-and link, or create and rename), so a first build's 30k puts took 650–740 ms
-on one thread and 215–390 ms on four, four concurrent builds 1.4–1.9 s (the
-journal serializes them), a lookup 2.8–3.6 µs (open, read, close), and a trim
-scan of 60k entries 65–77 ms. Packs need one file per build.
-
-Also rejected: a first build writing its Atoms twice, to the store and to
-the project's pack (83 ms of pack append on top of the 42 ms store commit
-in `bench-cache`), and project packs naming store packs, which would depend
-on files other builds merge and delete. With hard-linked base packs the
-commit (written into the compilation's directory, then linked into the
-store) takes 42 ms, the relink reads it as fast as an own pack with
-byte-identical output, and the cross-file-system fallback (store on tmpfs)
-takes 136 ms.
-
-Decoding before the link (replaced 2026-11-03; the "decoding first"
-numbers above are from the same session): `Pack.decodeAll` built `[]Atom`
-and `[]Atom.Debug` on 4 threads, 4.2–4.7 ms at 100k atoms, and a log's
-target runs were joined into one array. Reading records in place moves
-their page faults and header reads into the linker's passes (emit +1.5–2
-ms) and removes the decode.
-
-Also rejected: faulting the packs in before the link with
-`MADV_POPULATE_READ` in 4 MiB chunks on every core, as the linker
-populates its output. The relink got 0.6–0.8 ms slower (8.6–9.8 against
-8.0–8.9 ms in one session): populating a 68 MiB page-cached file takes 0.9–1.2 ms on 4
-threads, the same as touching each page, and file read faults are already
-cheap (fault-around maps 16 pages each) and spread over the linker's
-threads. The output's case differs: a fresh page's first write fault zeroes
-it and can flush every CPU's TLB.
-
-### Integration (`src/Incremental.zig`; built 2026-11-02)
+### Integration (`src/Incremental.zig`)
 
 - **Compilation key**: the bs binary's identity (inode, size, mtime, ctime), the
   target, the working directory, the zig lib directory,
   and the command line. The store seed, part of every store key, is the
-  binary's identity and the target only, so store entries are shared
+  binary's identity, the target and `Emit.own_mem` only, so store entries are
+  shared
   across projects.
 - **No-edit builds** (`relinkIfUnchanged`, before the frontend): lock the
   compilation, map the manifest, stat its inputs (every file the frontend
   loaded, with content hashes and the racy-ctime rule); if none changed,
   link the records in place from the packs (`Pack.LinkAtoms`) with the manifest's
   numbered symbols, entry, and error codes. Frontend, Sema, and CodeGen do not run. A
-  conformance unit loading 562 files (std in test mode): 0.64–0.9 ms in
-  bs (0.4–0.6 of it the stats), 2 ms wall, against 14–19 ms for a full build.
-  Every input is statted, the zig lib directory's too, since 2026-12-23
-  (owner: people edit std). Skipping the default one saved a cached compile
+  unit loading 562 files takes under 1 ms in
+  bs, against 14–19 ms for a full build.
+  Every input is statted, the zig lib directory's too
+  (owner: people edit std). Skipping that directory would save a cached compile
   step of libvaxis's example 700 of its 860 stats.
-  The generated 24.5k-atom program below relinks in 5.2–7.6 ms (5.3 ms
-  steady), against 7.4–9.5 (7.9 steady) when it decoded first.
   If the output still has the inode, size, and ctime the last link left
   it with (the compilation directory's `output` file, written after each
   successful link and deleted before each link starts), the build does
   not link at all and leaves the output untouched, so a `zig build`
-  runner neither copies nor rehashes it: hello takes 0.8 ms in the cache.
+  runner neither copies nor rehashes it.
   `bs run` (`renew_output`) still renews its program's mtime, which
   trimming reads as its last use.
 - **Recording** (`startRecord` once Emit has its atoms, alongside the
@@ -4680,69 +4589,42 @@ it and can flush every CPU's TLB.
   owners, not of the order units were analyzed or loaded in, so a build
   that loads units from the cache (a donor's first build, an eager edit
   build) links the bytes a full build does, given the same error codes.
-  The exports and imports are sorted by name for the same reason; until
-  2026-12-24 only an object's were, and an executable's .symtab listed
-  them as analysis found them.
+  The exports and imports are sorted by name for the same reason.
   Sorting by symbol key rather than by the manifest's node key costs no
-  keying (2026-11-03). A relink then reproduces the fresh build byte for
+  keying. A relink then reproduces the fresh build byte for
   byte for any alignments; the test in `src/Emit.zig` mixes alignments,
   duplicate constants, and a unit whose atoms are split.
-- **Cost of recording**: on a generated std-free program of 20k functions
-  and 5k globals (24.5k atoms, 68.6k nodes, 196k edges; 0.7 s to build),
-  the build waits 65–80 ms for `record` after the link (wall 665–720 ms,
-  against 725–777 ms and 109–129 ms of `record` when it ran after the link
-  on one thread). The link is only ~10 ms of that overlap; the rest is
-  `record` using the other cores: the graph 39–47 (collecting items
-  11–15, keys and hashes on every core 9–13), lookups 2, then the manifest
-  30–37 while the store writes. On x86_64/binary.zig (128.7k atoms, 256k
-  nodes, a 282 MB binary) the wait after the link is 230–420 ms against
-  1.09–1.26 s, and peak RSS 975–980 MB against 1.33 GB (837 MB without the
-  cache). Before, on one thread: the graph 45–49, store puts 20–21, commit
-  20–22, manifest 30–33 (nodes and symbols 16–17, write 14–17). Numbering
-  the symbols is 4–6 ms of the manifest's share (the nodes loop takes
-  13 ms without it). The graph took 116–125 ms before each unit's and
-  dependee's node was memoized (its key string was rendered and hashed
-  once per edge), the maps hashed their small keys with a multiply instead
-  of byte-wise Wyhash, edges and atoms went to two flat arrays grouped by
-  counting sort instead of two lists per node, and atom contents were
-  hashed with Wyhash instead of SipHash. 630 nodes take 1.3–1.9 ms.
-- **Recording on every core** (2026-12-24): the record holds a build
+- **Recording on every core**: the record holds a build
   after its link, so what can run side by side does. `Graph.makeNodes`
   makes every node first; `Recorder.group` then gives each node its range
-  of one array and fills the ranges in chunks (it was a serial
-  counting sort of (node, dependency) pairs), dropping repeats by the
+  of one array and fills the ranges in chunks, dropping repeats by the
   place of each target's last edge. The edges stay in the order the unit
   read them, so nothing sorts them. `Graph.collect` finds a unit's or
   dependee's place in arrays indexed by declaration and by InternPool
-  item (`Recorder.Table`), not in hash maps. The nodes' references and
+  item (`Recorder.Table`), not in hash maps, and memoizes each node, whose
+  key string would otherwise be rendered and hashed once per edge. The
+  nodes' references and
   type names are encoded beside the store lookups, and
   `Manifest.Builder` fills the symbol table, the reverse edges, the
-  reverse references and the node table at once. The manifest holds
-  the same graph as before, its nodes in another order.
-- **Memory of recording** (2026-11-04, the `zig` workload, ReleaseFast,
-  peak RSS): analysis ends near 990 MB and `BS_CACHE=off` peaks at
-  1.04 GB. Recording peaked at 1.46 GB with an empty store and 1.68 GB
-  with a warm one: the store lookup read every node's entry header through
-  the pack mappings, which kept 230 MB of pack pages resident, and the
-  graph's tables and the words the manifest had copied lived until the
-  record ended, through the manifest's write. Now `Store.peek` reads the
-  headers with `pread` (lookups 38 → 93 ms on a warm store, all 135k
-  atoms' nodes hits; an empty store finds no key and reads nothing),
-  `Recorder.prepare` frees `collect`'s item maps, `makeNodes`
+  reverse references and the node table at once. For a 282 MB binary (128.7k
+  atoms, 256k nodes) the wait after the link was 230–420 ms, against
+  1.09–1.26 s on one thread after the link.
+- **Memory of recording.** `Store.peek` reads entry headers with `pread`:
+  through the mappings it kept 230 MB of pack pages resident on the `zig`
+  workload. `Recorder.prepare` frees `collect`'s item maps, `makeNodes`
   frees the pairs and item arrays `group` consumed, and `freeTables`
-  frees the rest but the nodes before the manifest is written: 1.32 GB
-  empty, 1.33 GB warm. Build time is unchanged within noise (empty store
-  10.94 → 10.91 s, warm store without a donor 10.85 → 10.95 s, median of
-  5). What remains above analysis is the graph's nodes and per-item info
-  (about 150 MB) and the manifest builder (about 105 MB, the 134 MB
-  manifest's sections), which the store's writer and the write need.
+  frees the rest but the nodes before the manifest is written. Recording
+  then peaks at 1.32 GB there, against 1.04 GB with `BS_CACHE=off`. The rest
+  is the graph's nodes and per-item info
+  (about 150 MB) and the manifest builder (about 105 MB), which the store's
+  writer and the write need.
 - **Error codes**: the last build's names are assigned first
   (`seedErrors`), so codes stay stable across builds.
 - **Prediction check** (`BS_CACHE_CHECK=1`): compares a build's nodes with
   the last manifest. The seeds are the nodes whose `src_hash` changed and
   the source-computed nodes whose result changed; every node whose result
   changed must be reachable from them over the last manifest's reverse
-  edges. This is the set an edit build will re-analyze.
+  edges. This is the set an edit build re-analyzes.
 - `BS_CACHE_TIMING=1` prints the cache's time; `BS_CACHE=off` disables
   it.
 - **Size limits and trimming**. `BS_CACHE_MAX_SIZE` (bytes, or a number
@@ -4753,8 +4635,7 @@ it and can flush every CPU's TLB.
   `bs run` and of builds outside a project, whose local cache is the
   global one), `bs run`'s programs and the tools in `bs/o` (the
   translate-c and build runner executables, one per bs identity, and
-  the C++ runtime libraries) a quarter. Before, each had the whole limit,
-  and the tools none: an orb's global cache reached 5.8 GB against 4 GB.
+  the C++ runtime libraries) a quarter.
   Every build applies the global limits when they are due (a stat each
   otherwise, `Incremental.maintainGlobal`): the compilation directories
   at most once a minute, the store at least every 10 minutes. Past it, the least recently used go, down to three
@@ -4781,10 +4662,7 @@ it and can flush every CPU's TLB.
   ranks tools a day later than their last use (`tool_bias_ns`), since
   rebuilding one takes tens of seconds. Programs and translation records,
   which have no lock, are kept over the limit while used within the last
-  hour (`in_use_grace_ns`). Before this (2026-11-04), a concurrent build's
-  maintenance deleted libc++abi.a and libunwind.a between another build's
-  check and its read: tools were never renewed, so they ranked as old as
-  their first build. `bs
+  hour (`in_use_grace_ns`). `bs
   test` deletes its binary (`bs/tmp`) once it ran; ones a killed build
   left go after a day. A store pack that a compilation directory
   links keeps its space until the directory goes, which is why the local
@@ -4796,36 +4674,20 @@ it and can flush every CPU's TLB.
   4-core orb, overlapping the manifest's 8 ms). Directories unused for 5
   days go regardless. The cache can pass the limit only by the packs of
   builds still in flight (and by directories in use, which are never
-  deleted). Measured with conformance runs by successive bs builds (a
-  new identity each, `-j 16`), sampling `du` every second: with the
-  default 4G, six runs peak at 3.85 GB (before, when the scan ran before
-  the build's own pack was written: 4.47 GB after six); with 1G and two
-  such runs at a time, three rounds peak at 1.01 GB (before: 1.50 GB). A
-  limit below the working set cannot hold: two x86_64 units in use at
-  once are 1.1 GB. The global cache's ZIR is
+  deleted). A
+  limit below the working set cannot hold. The global cache's ZIR is
   trimmed and evicted with the store's packs (the Frontend section); a
   local cache's ZIR (written only when the global cache cannot be opened)
   is kept to the sources its index names (one version per path) plus a
   day of edits (`Frontend.trimCaches`, daily, also beside the store
   work), which also deletes both caches' stale temporary files.
-- **Why the cache grew without bound** (measured 2026-11-03): a
-  conformance run with an empty cache writes 696 MB that stays (653 MB in
-  114 compilation directories, of which the x86_64 unit's are a 555 MB
-  store pack and a 79 MB manifest; 56 MB of ZIR), and bs writes 1.36 GB
-  in all with the test binaries. A warm run writes 0 bytes to the cache.
-  But the store seed and compilation keys include bs's own identity,
-  so every rebuilt bs writes everything again under new names, and
-  nothing was deleted for 5 days: 650 MB per rebuild-and-run, about 40 GB
-  over a few days of compiler work. Merges could rewrite the large pack
-  (above), and the old compilation directories' hard links kept merged and
-  trimmed packs' space in use.
-- **Caches that still filled disks after the limit landed** (42–43 GB,
-  with 1.1 and 2.3 GB packs in compilation directories, linked up to 27
-  times): every one of those builds ran a bs built from a tree without
-  the limit (bases 775ce0b and 08a7029, before 7c31921). The 2.3 GB packs
-  were store merges of several bs builds' x86_64 packs, which the limit
-  now bounds, and their many links were directories pinning a big pack
-  for a few entries, which re-putting entries (above) now prevents.
+- **Why the limit matters for bs's own development.** The store seed and
+  compilation keys include bs's own identity,
+  so every rebuilt bs writes everything again under new names: 650 MB per
+  rebuild and conformance run. Compilation directories' hard links keep
+  merged and trimmed packs' space in use, so packs of 8 MiB and more are
+  linked only by a build that uses at least half of one (`min_pinned_pack`).
+  Entries used from a larger pack otherwise go into the build's new store pack.
 - **Writes that fail** (a full disk, say) cost reuse, not the build: a
   cache that cannot be opened is skipped with a warning; a recording that
   fails is discarded with a warning, as a damaged pack falls back; a ZIR
@@ -4834,20 +4696,16 @@ it and can flush every CPU's TLB.
 - **Reuse means identical records**: `record` reuses a store entry when
   its result hash, counts, and atom-record length match, and the hash it
   compares covers everything a record holds (symbol key, debug file,
-  name, and base line; records keep no symbol names since 2026-11-04),
-  not only the contents. Until 2026-11-03 it
-  covered contents and line numbers only, so an entry written by another
-  compilation whose atoms had other names was reused, the manifest's atom
-  references took this build's lengths, and the next relink failed its
-  record check and rebuilt from scratch: the conformance x86_64 unit (204k
-  atoms) took 15 s on every warm run instead of 0.5 s. `BS_CACHE_TIMING`
-  now says why a build does not relink.
+  and base line), not only the contents. Otherwise an entry written by
+  another
+  compilation whose atoms differ would be reused, the manifest's atom
+  references would take this build's lengths, and the next relink would fail
+  its record check. `BS_CACHE_TIMING`
+  says why a build does not relink.
 - **Touched but unchanged inputs**: when inputs' stats changed but their
   contents' hashes did not (a touch, a checkout, or an input too new to
   trust when recorded), the build still relinks, and their new stats go
-  into the manifest's log (not past the fold size). Before, that was a
-  full rebuild and a full manifest rewrite.
-- Not yet: re-analyzing only the predicted units after an edit (designed
+  into the manifest's log (not past the fold size).
   below); recording comptime side effects.
 
 ### Edit builds: replaying cached results (designed 2026-11-03, for review)
