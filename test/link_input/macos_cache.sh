@@ -156,13 +156,20 @@ __attribute__((noinline)) int before(int x) { return x * 2; }
 int main(void) { printf("c main %d\n", before(21)); return 0; }
 C
 "$zig" cc -O2 -c cmain.c -o cmain.o
-args="build-exe -lc cmain.o"
+echo 'pub const _start = {};' >cmain.zig
+args="build-exe -lc cmain.zig cmain.o"
 build "no manifest" "c main 42"
 rm -rf main main.dSYM
 build "no input changed; relinked" "c main 42"
 subst 's/x \* 2/x * 3/' cmain.c
 "$zig" cc -O2 -c cmain.c -o cmain.o
 build "1 link inputs changed and nothing else; relinked" "c main 63"
+# Without Zig code, libSystem's names come before compiler_rt's, which a
+# relink does not know.
+args="build-exe -lc cmain.o"
+build "no manifest" "c main 63"
+rm -rf main main.dSYM
+build "not relinking: plain C on aarch64-macos binds libSystem first" "c main 63"
 
 # `--force_undefined` names Darwin's symbols: it keeps a Zig export and
 # pulls an archive member.
