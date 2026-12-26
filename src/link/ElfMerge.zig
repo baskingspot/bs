@@ -286,7 +286,8 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
     // Relocations, renumbered and moved.
     for (objects, 0..) |*o, oi| {
         for (o.shdrs, 0..) |sh, ri| {
-            if (sh.sh_type == elf.SHT_REL or sh.sh_type == ElfInput.sht_crel) return unsupported("{s}: section '{s}' has relocations that are not RELA", arena, diag, .{ o.path, o.sectionName(ri) });
+            const dropped = sh.sh_info < o.shdrs.len and place[oi][sh.sh_info] == unmapped;
+            if ((sh.sh_type == elf.SHT_REL or sh.sh_type == ElfInput.sht_crel) and !dropped) return unsupported("{s}: section '{s}' has relocations that are not RELA", arena, diag, .{ o.path, o.sectionName(ri) });
             if (sh.sh_type != elf.SHT_RELA) continue;
             const target = sh.sh_info;
             if (place[oi][target] == unmapped) continue;
@@ -550,10 +551,12 @@ fn write(
 /// Whether input section `sh` is content the output keeps.
 fn isContent(sh: elf.Elf64_Shdr) bool {
     return switch (sh.sh_type) {
-        elf.SHT_NULL, elf.SHT_SYMTAB, elf.SHT_STRTAB, elf.SHT_RELA, elf.SHT_REL, elf.SHT_GROUP, elf.SHT_SYMTAB_SHNDX => false,
+        elf.SHT_NULL, elf.SHT_SYMTAB, elf.SHT_STRTAB, elf.SHT_RELA, elf.SHT_REL, ElfInput.sht_crel, elf.SHT_GROUP, elf.SHT_SYMTAB_SHNDX => false,
         // Symbol indices for identical-code folding, which a merge would
         // have to renumber.
         elf.SHT_LLVM_ADDRSIG => false,
+        // Hints for ordering functions, by symbol index too.
+        ElfInput.sht_llvm_call_graph_profile => false,
         else => true,
     };
 }
@@ -734,6 +737,13 @@ test "relocations other than RELA are an error" {
         }
         var diag: []const u8 = "";
         try testing.expectError(error.UnsupportedObject, merge(arena, arena, &.{.{ .path = "every.o", .bytes = bytes }}, .x86_64, &diag));
+        // Those of a call graph profile go with it.
+        for (o.shdrs) |sh| {
+            if (sh.sh_type == t) std.mem.writeInt(u32, bytes[at + sh.sh_info * @sizeOf(elf.Elf64_Shdr) + 4 ..][0..4], ElfInput.sht_llvm_call_graph_profile, .little);
+        }
+        const merged = try merge(arena, arena, &.{.{ .path = "every.o", .bytes = bytes }}, .x86_64, &diag);
+        const m = try ElfInput.parseObject(arena, "merged.o", @alignCast(merged));
+        for (m.shdrs) |sh| try testing.expect(sh.sh_type != t and sh.sh_type != ElfInput.sht_llvm_call_graph_profile);
     }
 }
 

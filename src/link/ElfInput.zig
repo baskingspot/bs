@@ -739,6 +739,7 @@ pub const r_none = 0;
 
 /// Clang's `-Wa,--crel`.
 pub const sht_crel = 0x40000014;
+pub const sht_llvm_call_graph_profile = 0x6fff4c09;
 
 const PlacedAtom = struct { key: SymbolKey, name: []const u8 };
 
