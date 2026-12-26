@@ -6711,11 +6711,12 @@ equal upstream's for the same CPU.
   roots compiler_rt and ubsan_rt as any executable with C does, and
   caches like one. When no C source's object references a `__ubsan_*`
   handler (none has `-fsanitize-c=full`, or its code has nothing UBSan
-  checks, such as calls to `sin` and `cos`) and there are no object
-  inputs, nothing reports through a panic handler (`compilation.plainC`: the
+  checks, such as calls to `sin` and `cos`) and no object or archive
+  input names one, nothing reports through a panic handler (`compilation.plainC`: the
   build waits for the C objects, ELF or Mach-O, before analysis to read
   their undefined symbols, as upstream's archive of ubsan_rt is pulled
-  only by a reference). On aarch64-macos such plain C roots neither
+  only by a reference). When an edit makes an object call one, the relink
+  finds the handler undefined and leaves the link to a build. On aarch64-macos such plain C roots neither
   ubsan_rt nor ssp either (libSystem has `__stack_chk_fail`): hello
   is 33 KB instead of 1.29 MB. Its names bind to libSystem before compiler_rt
   as glibc's

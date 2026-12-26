@@ -335,3 +335,43 @@ test "a macOS image names only symbols that something in its link defines" {
         }
     }.check);
 }
+
+test "objects alone link ubsan_rt when one calls it, also after an edit" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            // The handler names itself, so that the image shows it.
+            try p.write("lib/ubsan_rt.zig",
+                \\export fn __ubsan_handle_builtin_unreachable(at: *volatile []const u8) void {
+                \\    at.* = "the handler";
+                \\}
+            );
+            const object = try p.at("a.o");
+            const archive = try p.at("liba.a");
+            for ([_]struct { core.options.Command, []const []const u8 }{
+                .{ .build_exe, &.{object} },
+                .{ .build_exe, &.{ archive, "--force_undefined", "_start" } },
+                .{ .build_lib, &.{ object, "-dynamic" } },
+            }) |case| {
+                const command, const args = case;
+                const flags = [_][]const u8{ "-target", "x86_64-linux" };
+                var linker = try listen(p, command, try std.mem.concat(p.arena, []const u8, &.{ args, &flags }));
+                for ([_]bool{ false, true }) |calls| {
+                    try p.write("a.zig", try p.arena.print(
+                        \\pub const panic = @import("std").debug.no_panic;
+                        \\extern fn __ubsan_handle_builtin_unreachable(*volatile []const u8) void;
+                        \\var at: []const u8 = "";
+                        \\export fn _start() void {{ {s} }}
+                    , .{if (calls) "__ubsan_handle_builtin_unreachable(&at);" else ""}));
+                    for ([_]core.options.Command{ .build_obj, .build_lib }, [_][]const u8{ object, archive }) |make, out| {
+                        var compiler = try listen(p, make, &(.{ try p.at("a.zig"), try p.arena.print("-femit-bin={s}", .{out}) } ++ flags));
+                        try expectNoErrors(try compiler.update(.none));
+                    }
+                    const reply = try linker.update(.none);
+                    try expectNoErrors(reply);
+                    const image = try Dir.cwd().readFileAlloc(p.threaded.io(), reply.output.?.bin.?, p.arena, .limited(1 << 24));
+                    try testing.expectEqual(calls, std.mem.find(u8, image, "the handler") != null);
+                }
+            }
+        }
+    }.check);
+}

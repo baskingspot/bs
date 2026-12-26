@@ -438,7 +438,7 @@ pub const Job = struct {
         i.lld = job.opts.c_root;
         i.rdynamic = job.opts.rdynamic;
         i.force_undefined = job.opts.force_undefined;
-        i.libc_first = job.opts.c_root and job.opts.link_inputs.len == 0;
+        i.libc_first = job.opts.c_root;
         if (job.opts.link_libc and !job.opts.pic) {
             i.glibc_version = job.opts.glibc_version;
             i.glibc_lib_dir = job.zig_lib_dir;
@@ -957,13 +957,13 @@ fn linksRuntime(opts: *const options.Options) bool {
 
 /// Whether the build is C only (`Options.c_root`) and nothing in it calls
 /// ubsan_rt: no C source's object references a `__ubsan_*` handler, which
-/// only `-fsanitize-c=full` emits, and there are no object or archive
-/// inputs, which may. Upstream links ubsan_rt, an archive member, only
+/// only `-fsanitize-c=full` emits, and no object or archive input names
+/// one. Upstream links ubsan_rt, an archive member, only
 /// when something references it, and its compiler_rt (an archive after
 /// libc, of one member) only for names libc lacks. Waits for the C
 /// objects of a build with `-fsanitize-c=full` sources.
-fn plainC(arena: Allocator, opts: *const options.Options, c_batch: ?*CSource.Batch) !bool {
-    if (!opts.c_root or opts.link_inputs.len != 0) return false;
+fn plainC(arena: Allocator, io: Io, opts: *const options.Options, c_batch: ?*CSource.Batch) !bool {
+    if (!opts.c_root or try inputsCallUbsan(arena, io, opts.link_inputs)) return false;
     for (opts.c_sources) |s| {
         if (s.flags.sanitizeC() == .full) break;
     } else return true;
@@ -1065,9 +1065,9 @@ fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Fron
         // upstream's, and calls the libc's `__stack_chk_fail`; glibc
         // before 2.4 lacks it, and upstream's then comes from compiler_rt.
         // Objects alone need them only for what UBSan calls.
-        .c_runtimes = (!opts.objects_only or try inputsCallUbsan(arena, io, opts.link_inputs)) and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libunwind) and
+        .c_runtimes = !(opts.objects_only and plain) and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libunwind) and
             !(plain and (opts.bs_target == .aarch64_macos or opts.glibc_version != null and opts.glibc_version.?.order(.{ .major = 2, .minor = 4, .patch = 0 }) != .lt)),
-        .ubsan_rt = opts.sanitize_c_full,
+        .ubsan_rt = opts.sanitize_c_full and !plain,
         .zigc = linksMusl(opts),
     };
 }
@@ -1107,7 +1107,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     };
 
     const is_test = opts.command.isTest();
-    const plain = try plainC(arena, &opts, c_batch);
+    const plain = try plainC(arena, init.io, &opts, c_batch);
     const fe_node = prog.start("Load Sources", 0);
     var fe: Frontend = try .init(init.gpa, init.io, job.zig_lib_dir, try frontendOptions(arena, init.io, job, plain));
     defer fe.deinit();

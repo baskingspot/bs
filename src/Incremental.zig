@@ -198,10 +198,10 @@ force_undefined: []const []const u8,
 /// `--entry`: the entry point's name (`Emit.entry_name`), which an object
 /// may define.
 entry_name: ?[]const u8 = null,
-/// An executable that may resolve libc's names before compiler_rt's
-/// (`Emit.libc_first`): C sources alone, with no object inputs, a
-/// superset of `compilation.plainC`'s. An aarch64-macos relink with objects
-/// leaves it to a build, as it would need libSystem's exports.
+/// An executable of C only (`options.Options.c_root`), which resolves libc's
+/// names before compiler_rt's (`Emit.libc_first`) unless something in it
+/// calls ubsan_rt (`compilation.plainC`). An aarch64-macos relink leaves
+/// such a one to a build, as it would need libSystem's exports.
 libc_first: bool,
 /// Whether a build that does not relink renews the output's mtime, as a
 /// relink would: `bs run`'s programs are trimmed by it.
@@ -1246,17 +1246,19 @@ fn linkWithObjects(
     const Objects = @TypeOf(objects.*);
     const macho = Objects == MachOInput;
     var places = places_in;
-    // Plain C resolves libc's names before compiler_rt's from libSystem's
-    // exports (`Emit.libc_first`), which the relink does not load.
-    if (macho and inc.libc_first) return inc.noLink("plain C on aarch64-macos binds libSystem first", .{});
+    var calls_ubsan = false;
     for (inc.link_objects, 0..) |path, n| {
         const bytes = try inc.mapInput(arena, maps, path, true) orelse return null;
+        if (macho and inc.libc_first) calls_ubsan = calls_ubsan or std.mem.find(u8, bytes, "__ubsan_") != null;
         const is_archive = std.mem.startsWith(u8, bytes, "!<arch>\n") or std.mem.startsWith(u8, bytes, "!<thin>\n");
         (if (!is_archive) objects.addObject(path, bytes) else if (macho) objects.addArchive(path, bytes) else objects.addArchive(path, bytes, n >= inc.link_runtime_from)) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => return inc.noLink("{s}: {t}", .{ path, err }),
         };
     }
+    // Plain C resolves libc's names before compiler_rt's from libSystem's
+    // exports (`Emit.libc_first`), which the relink does not load.
+    if (macho and inc.libc_first and !calls_ubsan) return inc.noLink("plain C on aarch64-macos binds libSystem first", .{});
     // How `Emit.InputResolver` resolves what the objects leave undefined,
     // from the manifest.
     const Resolver = struct {
