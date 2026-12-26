@@ -7211,3 +7211,20 @@ pub const case_5744 = .{ struct {
         return read(&t.len);
     }
 }.start, 3 };
+/// An inline prong over a long range, whose values the branch quota bounds
+/// at run time; a comptime-known operand makes one prong.
+pub const case_5800 = .{ struct {
+    noinline fn hundreds(x: u16) u16 {
+        @setEvalBranchQuota(6000);
+        return switch (x) {
+            inline 0...4999 => |v| if (v % 100 == 0) comptime v / 100 else 0,
+            else => 0,
+        };
+    }
+    pub fn start() usize {
+        const known = switch (@as(u32, 1 << 30)) {
+            inline 0...0xffff_ffff => |v| [v >> 28]u8,
+        };
+        return hundreds(4200) + hundreds(4201) + @sizeOf(known);
+    }
+}.start, 46 };

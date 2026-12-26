@@ -62,6 +62,8 @@ Changes a user of bs notices, newest first, in the
 - On macOS, two objects with the same contents, such as two copies of one that only registers a constructor, both take part in the link. bs dropped the second one's constructor.
 - Variables with a large alignment have it. In a static program, bs misplaced one aligned past 2 MiB, and in a shared library one aligned past 4 KiB, depending on where the loader put the library. Several zeroed variables aligned past 4 MiB no longer stop the build with `AlignmentTooLarge`.
 - A switch prong that captures a `u8` or an `i8` field, as in `.a, .b => |v|`, is a compile error at the capture, as zig's is, also when the union is comptime-known.
+- An inline switch prong takes a range of more than 4,096 values, as in `inline 0...4999 => |v|`. The branch quota bounds it, as in zig.
+- `comptime switch (x)` of a run-time `x` is a compile error also when one prong takes every value.
 
 ## [0.2.2] - 2026-12-25
 

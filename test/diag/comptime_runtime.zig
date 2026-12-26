@@ -17,7 +17,22 @@ fn init(n: u32) void {
     _ = s;
 }
 
+fn everyProng() void {
+    comptime switch (cond) {
+        true, false => {},
+    };
+}
+
+fn switchLoop() void {
+    sw: switch (@as(comptime_int, 3)) {
+        0 => {},
+        else => |x| continue :sw x - 1,
+    }
+}
+
 pub fn main() void {
+    everyProng();
+    switchLoop();
     _ = branch();
     loop();
     init(1);
@@ -27,13 +42,21 @@ pub fn main() void {
 // comptime_runtime.zig:4:15: error[comptime-only]: value with comptime-only type 'comptime_int' depends on runtime control flow
 //   | const x = if (cond) 1 else 2;
 //   note comptime_runtime.zig:4:19: runtime control flow here
-//   ref: main comptime_runtime.zig:21:15 (+3 std frames)
+//   ref: main comptime_runtime.zig:36:15 (+3 std frames)
 // comptime_runtime.zig:10:24: error[comptime-var-escape]: cannot store to comptime variable in non-inline loop
 //   | while (i < 3) : (i += 1) {}
 //   note comptime_runtime.zig:10:5: non-inline loop here
-//   ref: main comptime_runtime.zig:22:9 (+3 std frames)
+//   ref: main comptime_runtime.zig:37:9 (+3 std frames)
 // comptime_runtime.zig:16:35: error[comptime-required]: unable to resolve comptime value
 //   | const s: S = .{ .T = u8, .n = n };
 //   note comptime_runtime.zig:16:35: value stored to a comptime variable must be comptime-known
-//   ref: main comptime_runtime.zig:23:9 (+3 std frames)
-// 3 errors
+//   ref: main comptime_runtime.zig:38:9 (+3 std frames)
+// comptime_runtime.zig:21:22: error[comptime-required]: unable to resolve comptime value
+//   | comptime switch (cond) {
+//   note comptime_runtime.zig:21:22: 'comptime' keyword forces comptime evaluation
+//   ref: main comptime_runtime.zig:34:15 (+3 std frames)
+// comptime_runtime.zig:27:17: error[comptime-only]: operand of switch loop has comptime-only type 'comptime_int'
+//   | sw: switch (@as(comptime_int, 3)) {
+//   note comptime_runtime.zig:27:17: switch loops are evaluated at runtime outside of comptime scopes
+//   ref: main comptime_runtime.zig:35:15 (+3 std frames)
+// 5 errors

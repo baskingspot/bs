@@ -18564,45 +18564,40 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
         }
         else_case = null;
     };
-    {
-        // Split inline prongs into one prong per item.
+    // Otherwise only the operand's values make prongs (`matchingProng`).
+    if (!parent.is_comptime and (sb.has_continue or sema.resolveValue(cond) == null)) {
+        // Split inline prongs into one prong per item. Each after the first
+        // counts as a backward branch, as upstream, when analyzed, not each
+        // time the code runs, so not in a body lowered for the comptime
+        // evaluator, which leaves a long range to the walker.
         var expanded: std.ArrayList(SwitchCase) = .empty;
+        var first = true;
         for (cases.items) |c| {
-            if (!c.is_inline or (c.items.len == 1 and c.ranges.len == 0)) {
+            if (!c.is_inline) {
                 try expanded.append(sema.arena, c);
                 continue;
             }
-            for (c.items) |item| {
-                var one = c;
+            var one = c;
+            one.ranges = &.{};
+            for (c.items, 0..) |item, k| {
+                if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .item) else src);
+                first = false;
                 one.items = try sema.arena.dupe(Index, &.{item});
-                one.ranges = &.{};
                 try expanded.append(sema.arena, one);
             }
-            for (c.ranges) |r| {
-                const lo = sema.ip.intValue(i64, r[0]) orelse return sema.failUnsupported(parent, src, "large inline switch ranges");
-                const hi = sema.ip.intValue(i64, r[1]) orelse return sema.failUnsupported(parent, src, "large inline switch ranges");
-                if (hi - lo >= 1 << 12) return sema.failUnsupported(parent, src, "large inline switch ranges");
-                var x = lo;
-                while (x <= hi) : (x += 1) {
-                    var one = c;
-                    one.items = try sema.arena.dupe(Index, &.{try sema.intValue(operand_ty, x)});
-                    one.ranges = &.{};
+            for (c.ranges, 0..) |r, k| {
+                var v = r[0];
+                while (true) : (v = try sema.nextInt(operand_ty, v)) {
+                    if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .range) else src);
+                    if (expanded.items.len >= 1 << 12) try sema.bcRefuse();
+                    first = false;
+                    one.items = try sema.arena.dupe(Index, &.{v});
                     try expanded.append(sema.arena, one);
+                    if (v == r[1]) break;
                 }
             }
         }
         cases = expanded;
-    }
-    if (sema.resolveValue(cond) == null) {
-        // Each inline prong after the first counts as a backward branch,
-        // as upstream.
-        // Counted when analyzing, not each time the code runs, so not in
-        // a body lowered for the comptime evaluator.
-        var first = true;
-        for (cases.items) |c| if (c.is_inline) {
-            if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, src);
-            first = false;
-        };
     }
     const under_case = under_prong orelse else_case;
     if (sb.has_continue) return sema.switchLoop(parent, src, inst, operand, operand_ptr, cases.items, under_case, capture_inst);
@@ -18610,16 +18605,14 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
     // Comptime-known operand: analyze only the matching prong.
     if (sema.resolveValue(cond)) |v| {
         if (sema.isUndef(v)) return sema.fail(parent, src, "use of undefined value here causes illegal behavior", .{});
-        const chosen = for (cases.items) |c| {
-            if (try sema.switchCaseMatches(c, v)) break c;
-        } else under_case orelse return sema.fail(parent, src, "switch must handle all possibilities", .{});
+        const chosen = try sema.matchingProng(cases.items, v) orelse under_case orelse return sema.fail(parent, src, "switch must handle all possibilities", .{});
         if (parent.is_comptime) {
             try sema.bindSwitchCaptures(parent, src, chosen, operand, capture_inst);
             return sema.resolveInlineBody(parent, chosen.body, inst);
         }
         return sema.switchProngsRuntime(parent, src, inst, cond, operand, &.{chosen}, null, capture_inst);
     }
-    if (parent.is_comptime and !parent.discards_runtime) return sema.failRuntimeOperand(parent, src.operandSrc(0));
+    if (parent.is_comptime) return sema.failRuntimeOperand(parent, src.operandSrc(0));
     return sema.switchProngsRuntime(parent, src, inst, cond, operand, cases.items, under_case, capture_inst);
 }
 
@@ -18751,6 +18744,27 @@ fn validateSwitchItem(sema: *Sema, block: *Block, seen: *SwitchSeen, src: Src, f
     try seen.ranges.insert(sema.gpa, lo, .{ .first = first, .last = end, .src = src });
 }
 
+/// The prong of `cases` that `v` takes: of an inline one, the prong of `v`.
+fn matchingProng(sema: *Sema, cases: []const SwitchCase, v: Index) !?SwitchCase {
+    for (cases) |c| if (try sema.switchCaseMatches(c, v)) {
+        if (!c.is_inline) return c;
+        var one = c;
+        one.items = try sema.arena.dupe(Index, &.{v});
+        one.ranges = &.{};
+        return one;
+    };
+    return null;
+}
+
+/// The value after `v`, which is not the last one of int type `ty`.
+fn nextInt(sema: *Sema, ty: Index, v: Index) !Index {
+    var space: [2]std.math.big.Limb = undefined;
+    const x = sema.ip.intToBig(v, &space);
+    var next: std.math.big.int.Mutable = .init(try sema.arena.alloc(std.math.big.Limb, x.limbs.len + 1), 0);
+    next.addScalar(x, 1);
+    return sema.bigToValue(ty, next.toConst());
+}
+
 fn switchCaseMatches(sema: *Sema, c: SwitchCase, v: Index) !bool {
     for (c.items) |item| if (item == v) return true;
     for (c.ranges) |r| {
@@ -18862,9 +18876,7 @@ fn switchLoop(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, opera
             if (is_ref) setPtr(cases, &else_case, cur_slot);
             const cond = try sema.switchCond(parent, src, cur);
             const v = sema.resolveValue(cond) orelse return sema.failRuntimeOperand(parent, src.operandSrc(0));
-            const chosen = for (cases) |c| {
-                if (try sema.switchCaseMatches(c, v)) break c;
-            } else else_case orelse return sema.fail(parent, src, "switch must handle all possibilities", .{});
+            const chosen = try sema.matchingProng(cases, v) orelse else_case orelse return sema.fail(parent, src, "switch must handle all possibilities", .{});
             try sema.bindSwitchCaptures(parent, src, chosen, cur, capture_inst);
             const result = sema.analyzeInlineBody(parent, chosen.body, inst) catch |err| switch (err) {
                 error.ComptimeBreak => {
@@ -18882,7 +18894,14 @@ fn switchLoop(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, opera
         }
     }
     try sema.requireRuntime(parent, src);
-    if ((try sema.isComptimeOnlyResolved(parent, src, operand_ty))) return sema.failUnsupported(parent, src, "runtime labeled switches on comptime-only types");
+    if ((try sema.isComptimeOnlyResolved(parent, src, operand_ty))) {
+        const op_src = src.operandSrc(0);
+        const err = sema.fail(parent, op_src, "operand of switch loop has comptime-only type '{f}'", .{sema.fmtType(operand_ty)});
+        const span = op_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
+        try sema.zcu.addNote(sema.file, span, "switch loops are evaluated at runtime outside of comptime scopes", .{});
+        try sema.explainWhyComptime(sema.file, span, operand_ty);
+        return err;
+    }
     try sema.resolveLayout(parent, src, operand_ty);
     const block_inst = try sema.reserveInst();
     const loop_inst = try sema.reserveInst();
