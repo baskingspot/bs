@@ -34,6 +34,7 @@ Changes a user of bs notices, newest first, in the
 - An edit that both moves tests and gives the file's struct a field (`x: u8,` at the top level) runs the tests in their new order. They ran in the order from before the edit, and functions in one `linksection` kept their old order too.
 - After you take a function away and put it back, later builds no longer compile the functions that call it each time.
 - An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
+- bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
 
 ## [0.2.2] - 2026-12-25
 

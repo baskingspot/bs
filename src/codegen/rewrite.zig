@@ -7,7 +7,8 @@
 //! replaced by an operand or a constant in every later use; it keeps its
 //! place in the IR, and the dead-code pass drops it once nothing uses it.
 //! A `cond_br` whose condition became constant is left for `Ssa.build`,
-//! which builds only the taken body.
+//! which builds only the taken body; the other becomes one `unreach`, as
+//! its operands were not rewritten.
 //!
 //! Inlining makes most of the opportunities: a callee's parameters become
 //! the caller's constants. Runs on the Sema thread, which may intern.
@@ -264,7 +265,8 @@ const Walker = struct {
                 const else_body = ir.bodySlice(x.end + then_body.len, x.data.else_body_len);
                 if (constBool(data.pl_op.operand)) |c| {
                     w.stats.branches += 1;
-                    return w.body(if (c) then_body else else_body);
+                    try w.body(if (c) then_body else else_body);
+                    return dropBody(ir, x.end, data.pl_op.payload, c);
                 }
                 try w.body(then_body);
                 try w.body(else_body);
@@ -278,6 +280,26 @@ const Walker = struct {
                 w.info[@backingInt(inst)].subst = r;
                 w.stats.folds += 1;
             },
+        }
+    }
+
+    /// Leaves one `unreach` of the side of a `cond_br` that `taken` says
+    /// does not run. The walk skips that side, so its operands may still
+    /// be instructions that scalar replacement took out of the function,
+    /// and no later pass may read them. Its last instruction becomes the
+    /// `unreach`: no other has it as an operand.
+    fn dropBody(ir: *Ir, end: usize, payload: u32, taken: bool) void {
+        const extra = @constCast(ir.extra);
+        const then_len = extra[payload];
+        const else_len = extra[payload + 1];
+        const from, const len = if (taken) .{ end + then_len, else_len } else .{ end, then_len };
+        extra[from] = extra[from + len - 1];
+        ir.instructions.items(.tag)[extra[from]] = .unreach;
+        if (taken) {
+            extra[payload + 1] = 1;
+        } else {
+            @memmove(extra[end + 1 ..][0..else_len], extra[end + then_len ..][0..else_len]);
+            extra[payload] = 1;
         }
     }
 

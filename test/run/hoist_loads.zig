@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
+//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
 //! Loop-invariant loads (docs/slop/architecture.md, "Forwarding"): a load
 //! whose memory no write in the loop may reach moves before the loop and
 //! reads the same value; one that a write, a call, or an aliasing store
@@ -119,6 +119,19 @@ noinline fn neverRuns(p: *const Tok, n: usize) usize {
     return sum;
 }
 
+const Pair = struct { a: u8, b: u32 };
+
+/// The compiler finds that the condition is false after it has put the
+/// fields of `s` in locals of their own: no load comes out of the side
+/// that never runs.
+noinline fn neverTrue(p: *const Pair, n: usize) u32 {
+    var s = p.*;
+    var sum = s.b;
+    for (0..n) |i| sum +%= if (i != i) s.b else 3;
+    s.a = 1;
+    return sum + s.b + s.a;
+}
+
 fn main() callconv(.c) noreturn {
     var t: Tok = .{ .buf = "banana", .index = 1, .count = 0 };
     rt.printInt(@intFromBool(scan(&t) == 3 + 1));
@@ -152,5 +165,7 @@ fn main() callconv(.c) noreturn {
 
     var u: Tok = .{ .buf = "aaaa", .index = 0, .count = 0 };
     rt.printInt(@intFromBool(scan(&u) == 4));
+
+    rt.printInt(@intFromBool(neverTrue(&.{ .a = 0, .b = 5 }, 4) == 5 + 4 * 3 + 5 + 1));
     rt.exit(0);
 }
