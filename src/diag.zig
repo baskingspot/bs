@@ -926,7 +926,13 @@ pub fn render(w: *Writer, diags: []const Diagnostic, format: Format) Writer.Erro
         .json => {
             for (diags) |d| try renderJson(w, d);
             for (diags) |d| if (d.log.len != 0) {
-                try std.json.Stringify.value(.{ .compile_log = d.log }, .{}, w);
+                var jw: std.json.Stringify = .{ .writer = w };
+                try jw.beginObject();
+                try jw.objectField("compile_log");
+                try jw.beginArray();
+                for (d.log) |l| try jw.write(JsonText{ .bytes = l });
+                try jw.endArray();
+                try jw.endObject();
                 try w.writeByte('\n');
             };
             try w.print("{{\"summary\":{{\"errors\":{d}}}}}\n", .{diags.len});
@@ -1016,104 +1022,153 @@ fn formatEdit(data: FixEdit, w: *Writer) Writer.Error!void {
 }
 
 /// The primary source line without its indentation, cut to a window around
-/// the column when it is long; null when there is nothing to show.
+/// the column when it is long, of whole characters; null when there is
+/// nothing to show.
 fn sourceExcerpt(l: Loc) ?[]const u8 {
     var line = std.mem.trimEnd(u8, l.source_line, "\r");
     const col0 = @min(l.col -| 1, line.len);
     if (line.len > max_source_line) {
         const start = col0 -| max_source_line / 2;
-        line = line[start..@min(line.len, start + max_source_line)];
+        line = line[charStart(line, start)..charStart(line, @min(line.len, start + max_source_line))];
     }
     line = std.mem.trim(u8, line, " \t");
     return if (line.len == 0) null else line;
 }
 
+/// How many frames of each kind JSON lists.
+const max_json_frames = 64;
+
+/// Where the character of UTF-8 `text` that byte `at` is in starts.
+fn charStart(text: []const u8, at: usize) usize {
+    var i = at;
+    while (i > 0 and i < text.len and at - i < 3 and text[i] & 0xc0 == 0x80) i -= 1;
+    return i;
+}
+
 fn renderJson(w: *Writer, d: Diagnostic) Writer.Error!void {
-    const JsonNote = struct { file: ?[]const u8 = null, line: ?u32 = null, col: ?u32 = null, span: ?[2]u32 = null, msg: []const u8, count: ?u32 = null, src: ?[]const u8 = null };
-    const JsonCall = struct { file: []const u8, line: u32, col: u32, kind: CallKind, count: ?u32 = null };
-    const JsonRef = struct { @"fn": []const u8, file: ?[]const u8 = null, line: ?u32 = null, col: ?u32 = null };
-    var refs_buf: [64]JsonRef = undefined;
-    var n_refs: usize = 0;
-    for (d.refs) |r| {
-        if (n_refs == refs_buf.len) break;
-        refs_buf[n_refs] = .{ .@"fn" = r.name };
-        if (r.loc) |l| {
-            refs_buf[n_refs].file = l.path;
-            refs_buf[n_refs].line = l.line;
-            refs_buf[n_refs].col = l.col;
-        }
-        n_refs += 1;
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    if (d.code != .unclassified) try jsonField(&jw, "code", d.code);
+    if (d.rule) |r| try jsonField(&jw, "rule", r);
+    if (d.loc) |l| {
+        try jsonPlace(&jw, l);
+        try jsonField(&jw, "span", .{ l.start, l.end });
     }
-    var notes_buf: [64]JsonNote = undefined;
-    var calls_buf: [64]JsonCall = undefined;
-    var n_notes: usize = 0;
+    try jsonField(&jw, "msg", JsonText{ .bytes = d.msg });
+    if (d.count > 1) try jsonField(&jw, "count", d.count);
+    if (d.loc) |l| if (sourceExcerpt(l)) |src| try jsonField(&jw, "src", JsonText{ .bytes = src });
     var n_calls: usize = 0;
-    for (d.notes) |n| {
-        if (n.call) |kind| {
-            const l = n.loc orelse continue;
-            if (n_calls == calls_buf.len) continue;
-            calls_buf[n_calls] = .{ .file = l.path, .line = l.line, .col = l.col, .kind = kind, .count = if (n.count > 1) n.count else null };
-            n_calls += 1;
-        } else if (n_notes < notes_buf.len) {
-            notes_buf[n_notes] = .{ .msg = n.msg, .count = if (n.count > 1) n.count else null };
+    for (d.notes) |n| n_calls += @intFromBool(n.call != null);
+    if (n_calls != d.notes.len) {
+        try jw.objectField("notes");
+        try jw.beginArray();
+        for (d.notes) |n| if (n.call == null) {
+            try jw.beginObject();
             if (n.loc) |l| {
-                notes_buf[n_notes].file = l.path;
-                notes_buf[n_notes].line = l.line;
-                notes_buf[n_notes].col = l.col;
-                notes_buf[n_notes].span = .{ l.start, l.end };
-                if (n.decl) notes_buf[n_notes].src = sourceExcerpt(l);
+                try jsonPlace(&jw, l);
+                try jsonField(&jw, "span", .{ l.start, l.end });
             }
-            n_notes += 1;
+            try jsonField(&jw, "msg", JsonText{ .bytes = n.msg });
+            if (n.count > 1) try jsonField(&jw, "count", n.count);
+            if (n.decl) if (n.loc) |l| if (sourceExcerpt(l)) |src| try jsonField(&jw, "src", JsonText{ .bytes = src });
+            try jw.endObject();
+        };
+        try jw.endArray();
+    }
+    if (d.candidates.len != 0) try jsonField(&jw, "candidates", d.candidates);
+    if (d.hint) |h| try jsonField(&jw, "hint", JsonText{ .bytes = h });
+    if (d.fixes.len != 0) {
+        try jw.objectField("fixes");
+        try jw.beginArray();
+        for (d.fixes) |f| {
+            try jw.beginObject();
+            try jsonField(&jw, "applicability", f.applicability);
+            try jw.objectField("edits");
+            try jw.beginArray();
+            for (f.edits) |e| try jw.write(.{ .file = JsonText{ .bytes = e.path }, .span = .{ e.start, e.end }, .text = JsonText{ .bytes = e.text } });
+            try jw.endArray();
+            try jw.endObject();
         }
+        try jw.endArray();
     }
-    const JsonEdit = struct { file: []const u8, span: [2]u32, text: []const u8 };
-    const JsonFix = struct { applicability: Applicability, edits: []const JsonEdit };
-    var fixes_buf: [8]JsonFix = undefined;
-    var edits_buf: [16]JsonEdit = undefined;
-    var n_fixes: usize = 0;
-    var n_edits: usize = 0;
-    for (d.fixes) |f| {
-        if (n_fixes == fixes_buf.len or n_edits + f.edits.len > edits_buf.len) break;
-        for (f.edits, edits_buf[n_edits..][0..f.edits.len]) |e, *je| je.* = .{ .file = e.path, .span = .{ e.start, e.end }, .text = e.text };
-        fixes_buf[n_fixes] = .{ .applicability = f.applicability, .edits = edits_buf[n_edits..][0..f.edits.len] };
-        n_fixes += 1;
-        n_edits += f.edits.len;
+    if (n_calls != 0) {
+        try jw.objectField("calls");
+        try jw.beginArray();
+        var left: usize = max_json_frames;
+        for (d.notes) |n| {
+            const kind = n.call orelse continue;
+            const l = n.loc orelse continue;
+            if (left == 0) break;
+            left -= 1;
+            try jw.beginObject();
+            try jsonPlace(&jw, l);
+            try jsonField(&jw, "kind", kind);
+            if (n.count > 1) try jsonField(&jw, "count", n.count);
+            try jw.endObject();
+        }
+        try jw.endArray();
     }
-    const obj: struct {
-        code: ?Code,
-        rule: ?[]const u8,
-        file: ?[]const u8 = null,
-        line: ?u32 = null,
-        col: ?u32 = null,
-        span: ?[2]u32 = null,
-        msg: []const u8,
-        count: ?u32,
-        src: ?[]const u8 = null,
-        notes: ?[]const JsonNote,
-        candidates: ?[]const []const u8,
-        hint: ?[]const u8,
-        fixes: ?[]const JsonFix,
-        calls: ?[]const JsonCall,
-        ref: ?[]const JsonRef,
-    } = .{
-        .code = if (d.code == .unclassified) null else d.code,
-        .rule = d.rule,
-        .file = if (d.loc) |l| l.path else null,
-        .line = if (d.loc) |l| l.line else null,
-        .col = if (d.loc) |l| l.col else null,
-        .span = if (d.loc) |l| .{ l.start, l.end } else null,
-        .msg = d.msg,
-        .count = if (d.count > 1) d.count else null,
-        .src = if (d.loc) |l| sourceExcerpt(l) else null,
-        .notes = if (n_notes != 0) notes_buf[0..n_notes] else null,
-        .candidates = if (d.candidates.len != 0) d.candidates else null,
-        .hint = d.hint,
-        .fixes = if (n_fixes != 0) fixes_buf[0..n_fixes] else null,
-        .calls = if (n_calls != 0) calls_buf[0..n_calls] else null,
-        .ref = if (n_refs != 0) refs_buf[0..n_refs] else null,
-    };
-    try std.json.Stringify.value(obj, .{ .emit_null_optional_fields = false }, w);
+    if (d.refs.len != 0) {
+        try jw.objectField("ref");
+        try jw.beginArray();
+        for (d.refs[0..@min(d.refs.len, max_json_frames)]) |r| {
+            try jw.beginObject();
+            try jsonField(&jw, "fn", JsonText{ .bytes = r.name });
+            if (r.loc) |l| try jsonPlace(&jw, l);
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+    try jw.endObject();
     try w.writeByte('\n');
+}
+
+fn jsonField(jw: *std.json.Stringify, name: []const u8, value: anytype) Writer.Error!void {
+    try jw.objectField(name);
+    try jw.write(value);
+}
+
+fn jsonPlace(jw: *std.json.Stringify, l: Loc) Writer.Error!void {
+    try jsonField(jw, "file", JsonText{ .bytes = l.path });
+    try jsonField(jw, "line", l.line);
+    try jsonField(jw, "col", l.col);
+}
+
+/// Text that need not be UTF-8, as a string of a program or a file's name:
+/// std writes such bytes as an array of numbers, this as U+FFFD.
+const JsonText = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(t: JsonText, jw: *std.json.Stringify) Writer.Error!void {
+        try jw.beginWriteRaw();
+        try jw.writer.writeByte('"');
+        var i: usize = 0;
+        while (i < t.bytes.len) {
+            const rest = t.bytes[i..];
+            const char = rest[0..@min(rest.len, std.unicode.utf8ByteSequenceLength(rest[0]) catch 1)];
+            const valid = std.unicode.utf8ValidateSlice(char);
+            try std.json.Stringify.encodeJsonStringChars(if (valid) char else "\u{fffd}", .{}, jw.writer);
+            i += if (valid) char.len else 1;
+        }
+        try jw.writer.writeByte('"');
+        jw.endWriteRaw();
+    }
+};
+
+test "JSON has every note, and only valid UTF-8" {
+    const gpa = testing.allocator;
+    // Longer than the excerpt, whose ends are inside characters.
+    const line: [150][2]u8 = @splat("é".*);
+    const loc: Loc = .{ .path = "a.zig", .line = 1, .col = 152, .start = 151, .end = 152, .main = 151, .source_line = @ptrCast(&line), .in_lib = false };
+    const notes: [100]Note = @splat(.{ .loc = loc, .msg = "note" });
+    var w: Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try render(&w.writer, &.{.{ .loc = loc, .msg = "a\xff\"\xc3", .notes = &notes }}, .json);
+    const parsed = try std.json.parseFromSlice(struct { msg: []const u8, src: []const u8, notes: []const struct { msg: []const u8 } }, gpa, w.written()[0..std.mem.findScalar(u8, w.written(), '\n').?], .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a\u{fffd}\"\u{fffd}", parsed.value.msg);
+    try testing.expectEqualStrings(@ptrCast(line[0..80]), parsed.value.src);
+    try testing.expectEqual(notes.len, parsed.value.notes.len);
 }
 
 // ---------------------------------------------------------------------------
