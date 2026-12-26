@@ -1236,6 +1236,14 @@ pub fn sync(emit: *Emit, zcu: *Zcu) !void {
     if (emit.inputs) |in| switch (in) {
         inline else => |p| try emit.pullInputs(p),
     };
+    if (!emit.obj or emit.shared or emit.check) {
+        defer emit.owner = .link;
+        for (zcu.rt_externs.items) |x| {
+            emit.owner = .{ .unit = x.unit };
+            _ = try emit.requestCompilerRtExport(zcu.ip.stringSlice(x.name));
+        }
+    }
+    zcu.rt_externs.clearRetainingCapacity();
     for (emit.rt_pending.keys()) |key| _ = try zcu.requestCompilerRtKey(key);
     emit.rt_pending.clearRetainingCapacity();
 }

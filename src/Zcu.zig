@@ -172,6 +172,9 @@ embed_files: std.array_hash_map.String(EmbedFile),
 /// declaration; `analyzeAll` resolves each to its declaration (`.none`
 /// until then) and queues a function's body.
 rt_helpers: std.array_hash_map.String(InternPool.NavIndex),
+/// The compiler_rt exports that units made comptime-known externs of since
+/// the sink's last `sync`, which requests them (`noteExtern`).
+rt_externs: std.ArrayList(RtExtern),
 /// `bs test`: collect the main module's tests into `builtin.test_functions`.
 is_test: bool,
 /// `-fsingle-threaded`: `threadlocal` variables are ordinary globals, as
@@ -644,6 +647,7 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .global_asm = .empty,
         .embed_files = .empty,
         .rt_helpers = .empty,
+        .rt_externs = .empty,
         .is_test = false,
         .single_threaded = false,
         .backend = .stage2_x86_64,
@@ -719,6 +723,7 @@ pub fn deinit(zcu: *Zcu) void {
     zcu.global_asm.deinit(gpa);
     zcu.embed_files.deinit(gpa);
     zcu.rt_helpers.deinit(gpa);
+    zcu.rt_externs.deinit(gpa);
     zcu.test_functions.deinit(gpa);
     zcu.placed_navs.deinit(gpa);
     zcu.errors.deinit(gpa);
@@ -1950,6 +1955,16 @@ pub fn requestCompilerRtKey(zcu: *Zcu, key: []const u8) ![]const u8 {
         gop.value_ptr.* = .none;
     }
     return gop.key_ptr.*;
+}
+
+pub const RtExtern = struct { unit: AnalUnit, name: InternPool.String };
+
+/// Unit `unit` made a comptime-known extern of symbol `name`. Data can hold
+/// its address, and is lowered only once analysis is done, too late to
+/// request the compiler_rt function that may define it.
+pub fn noteExtern(zcu: *Zcu, unit: AnalUnit, name: InternPool.String) !void {
+    if (compilerRtExport(zcu.ip.stringSlice(name)) == null) return;
+    try zcu.rt_externs.append(zcu.gpa, .{ .unit = unit, .name = name });
 }
 
 pub const RtExport = struct { file: []const u8, decl: []const u8 };

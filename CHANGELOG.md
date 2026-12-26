@@ -28,6 +28,7 @@ Changes a user of bs notices, newest first, in the
 - C sources of a native build are compiled for the host's CPU, as with zig, so that files with AVX2 or other instructions past x86-64-v2 build. bs's own code and `builtin.cpu` still leave those out.
 - Functions with inferred error sets that call each other compile when one of the sets is `anyerror`, as with zig. bs reported a dependency loop.
 - A pointer to memory compares with an address from an integer at comptime, as in `handle != RTLD_NEXT`, and is never equal to it, as with zig. bs could do that only for address 0.
+- Data can hold the address of a compiler_rt function that no code calls, as in `export const anchor: *const anyopaque = @extern(*const anyopaque, .{ .name = "__sinx" });`. Linking stopped at `UndefinedSymbol`.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

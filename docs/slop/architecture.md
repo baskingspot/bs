@@ -4214,6 +4214,10 @@ atom. translate-c takes aarch64-macos too (the same query, headers and
   `resolveCompilerRt` walks; its variables `__cpu_model` and
   `__cpu_features2` are lowered as declarations' data (`Emit.finish`)
   and reached from their requesters as a function is.
+  Data that holds an extern's address is lowered once analysis is done,
+  too late to request a function, so the unit that makes a comptime-known
+  extern of a name compiler_rt exports has it requested at the next sync
+  (`Zcu.noteExtern`), as an `rt` reference that a replay makes again.
   aarch64-macos exports the same set but for three x86 names
   (`__gnu_h2f_ieee`, `__gnu_f2h_ieee`, `__zig_probe_stack`), which its
   objects do not call.

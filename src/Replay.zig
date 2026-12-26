@@ -1115,6 +1115,9 @@ fn resolveRefs(r: *Replay, g: Green, is_func: bool) !?[]Ref {
         },
         // `Zcu.ensureStructLayout` queues the defaults again.
         .analyze, .exports, .quota, .root, .defaults => {},
+        // Any unit's: an extern it made asked for it (`Zcu.noteExtern`).
+        .rt => try out.append(r.gpa, .{ .other = ref }),
+        // Data is lowered again, which makes its others.
         else => if (is_func) try out.append(r.gpa, .{ .other = ref }),
     };
     const result = try out.toOwnedSlice(r.gpa);
@@ -1637,7 +1640,9 @@ pub fn settle(r: *Replay) !bool {
         }
     }
     r.undecoded.shrinkRetainingCapacity(kept);
-    if (emit.navs_done != before or r.walking()) return true;
+    // An extern resolved here still has its compiler_rt function to
+    // request (`Emit.sync`).
+    if (emit.navs_done != before or r.walking() or r.zcu.rt_externs.items.len != 0) return true;
     for (r.undecoded.items) |n| r.die(n);
     r.undecoded.clearRetainingCapacity();
     return false;

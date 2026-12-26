@@ -1286,6 +1286,7 @@ pub fn analyzeNavVal(zcu: *Zcu, nav_index: InternPool.NavIndex) CompileError!voi
         else
             try sema.undefValue(decl_ty);
         nav.ty = decl_ty;
+        try sema.zcu.noteExtern(sema.owner, nav.name);
         try sema.resolveLayoutIfIdle(&block, src, decl_ty);
         if (Type.class(sema.ip, decl_ty) != .@"fn")
             try sema.checkExtern(&block, src.varTy(), decl_ty, .other, "extern variable cannot have type '{f}'", .{FmtType{ .ip = sema.ip, .ty = decl_ty, .decl_note = false }});
@@ -7422,6 +7423,7 @@ fn externVarPtr(sema: *Sema, ptr_ty: Index, name: InternPool.String, site: Inter
     const opt = Type.class(ip, ptr_ty) == .optional;
     const pt = if (opt) Type.childType(ip, ptr_ty) else ptr_ty;
     const v = try sema.intern(.{ .extern_var = .{ .name = name, .ty = Type.ptrInfo(ip, pt).child, .site = site } });
+    try sema.zcu.noteExtern(sema.owner, name);
     const ptr = try sema.intern(.{ .ptr = .{ .ty = pt, .base = .{ .uav = .{ .val = v, .orig_ty = pt } } } });
     if (!opt) return .fromInterned(ptr);
     return .fromInterned(try sema.intern(.{ .opt = .{ .ty = ptr_ty, .val = ptr } }));
@@ -7529,7 +7531,9 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     // compiles). A weak symbol's is null at run time if the link leaves it
     // undefined, so runtime code tests it (`weakExternOpt`).
     if (!pcrel and !is_tls and Type.class(ip, Type.ptrInfo(ip, ptr_ty).child) == .@"fn") {
-        const f = try sema.intern(.{ .extern_func = .{ .name = try sema.getString(name), .ty = Type.ptrInfo(ip, ptr_ty).child, .is_weak = is_weak } });
+        const f_name = try sema.getString(name);
+        const f = try sema.intern(.{ .extern_func = .{ .name = f_name, .ty = Type.ptrInfo(ip, ptr_ty).child, .is_weak = is_weak } });
+        try sema.zcu.noteExtern(sema.owner, f_name);
         const ptr: Ref = .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = f, .orig_ty = ptr_ty } } } }));
         return if (ty == ptr_ty) ptr else sema.coerce(block, ty, ptr, src);
     }
