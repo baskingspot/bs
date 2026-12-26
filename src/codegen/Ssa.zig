@@ -1199,8 +1199,17 @@ fn shareTies(f: *Ssa, ir: *const Ir, w: Inst.Index, v: Inst.Index, start: u32) v
         if (!f.storeShares(ir, @fromBackingInt(u), v, (def[x] - 2) / 2)) break;
         // `u` holds the register when `x` reads its other operands (a
         // call's arguments, with `u` its callee), so none may share it.
+        // The value of an overflow operation that writes its fields
+        // (`Fate.pair`) is computed from the operation's operands.
+        var op: Inst.Index = @fromBackingInt(x);
+        if (ir.instructions.items(.tag)[x] == .struct_field_val) {
+            const from = ir.extraData(Ir.StructField, ir.instructions.items(.data)[x].ty_pl.payload).data.operand;
+            if (from.toIndex()) |o| if (fate[@backingInt(o)] == .pair) {
+                op = o;
+            };
+        }
         var c: SharedReads = .{ .f = f, .ir = ir, .v = v, .tie = u };
-        forEachOperand(ir, @fromBackingInt(x), &c);
+        forEachOperand(ir, op, &c);
         if (c.other) break;
         share[u] = @backingInt(v);
         crosses[@backingInt(v)] = crosses[@backingInt(v)] or crosses[u];
@@ -1252,8 +1261,8 @@ fn storeShares(f: *const Ssa, ir: *const Ir, w: Inst.Index, v: Inst.Index, store
     return true;
 }
 
-/// Whether terminator `term` reads a load that shares promoted variable
-/// `v`'s register.
+/// Whether terminator `term` reads promoted variable `v`'s register
+/// (`SharedReads`).
 fn termReadsShared(f: *const Ssa, ir: *const Ir, term: Term, v: Inst.Index) bool {
     const data = ir.instructions.items(.data)[@backingInt(term.inst)];
     var c: SharedReads = .{ .f = f, .ir = ir, .v = v, .tie = no_tie };
@@ -1267,8 +1276,11 @@ fn termReadsShared(f: *const Ssa, ir: *const Ir, term: Term, v: Inst.Index) bool
     return c.other;
 }
 
-/// For `forEachOperand`: finds operands that are loads sharing promoted
-/// variable `v`'s register, other than `tie`.
+/// For `forEachOperand`: finds operands other than `tie` that are read from
+/// promoted variable `v`'s register: loads that share it, and values
+/// without a register, which their users compute from such loads: an
+/// address or part of a slice folded into them (`want_fold`), and a
+/// condition fused into its branch (`Fate.fused`).
 const SharedReads = struct {
     f: *const Ssa,
     ir: *const Ir,
@@ -1278,13 +1290,18 @@ const SharedReads = struct {
 
     fn use(c: *SharedReads, ref: Inst.Ref) void {
         const l = @backingInt(ref.toIndex() orelse return);
+        if (l == c.tie or c.other) return;
         // A forwarded load reads the value stored (`Live.fwd`), which may
         // be a load sharing the register: `temp.b` of `const temp = gcd`
         // reads `gcd.b`'s register.
-        const fwd = c.f.live.items(.fwd)[l];
+        const live = c.f.live.slice();
+        const fwd = live.items(.fwd)[l];
         const r = if (fwd != no_tie and c.ir.instructions.items(.tag)[l] == .load) fwd else l;
-        if (c.f.live.items(.share)[r] != @backingInt(c.v)) return;
-        if (l != c.tie) c.other = true;
+        if (live.items(.share)[r] == @backingInt(c.v)) {
+            c.other = true;
+        } else if (live.items(.reg)[r] == want_fold or live.items(.fate)[r] == .fused) {
+            forEachOperand(c.ir, @fromBackingInt(r), c);
+        }
     }
 };
 
