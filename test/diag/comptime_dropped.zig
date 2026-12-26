@@ -41,6 +41,7 @@ export fn literal() void {
         _ = S{ .a = x };
     }
 }
+var vec: @Vector(4, u8) = .{ 1, 2, 3, 4 };
 // Upstream drops these.
 export fn dropped() void {
     comptime {
@@ -49,6 +50,8 @@ export fn dropped() void {
         _ = @min(x, 3);
         _ = .{x};
         _ = [_]u8{x};
+        _ = @as(u0, @intCast(x));
+        _ = @shuffle(u8, vec, undefined, [2]i32{ 0, 1 });
     }
 }
 pub fn main() void {}

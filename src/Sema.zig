@@ -20198,6 +20198,8 @@ fn analyzeIntCast(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operand:
         if (!sema.intFits(v, dest_ty)) return sema.failIntRange(block, sema.callArgSrc(src, false, 0), dest_ty, v);
         return .fromInterned(try sema.retypeInt(v, dest_ty));
     }
+    // `u0` has one value, which a comptime block needs no run time for.
+    if (block.is_comptime) if (try sema.onePossibleValue(dest_ty)) |v| return .fromInterned(v);
     try sema.requireRuntime(block, src);
     if (dest_ty == .comptime_int_type) return sema.fail(block, sema.callArgSrc(src, false, 0), "unable to cast runtime value to 'comptime_int'", .{});
     if (dest_ty == src_ty) return operand;
@@ -25331,7 +25333,7 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
         const payload = try sema.addExtra(Ir.Shuffle{ .a = a, .b = b_op, .mask = mask.toInterned().? });
         return sema.addInst(block, .{ .tag = .shuffle, .data = .{ .ty_pl = .{ .ty = res_ty, .payload = payload } } });
     }
-    return sema.aggregate(block, src, res_ty, elems);
+    return sema.initAggregate(block, src, res_ty, elems);
 }
 
 // ---------------------------------------------------------------------------
