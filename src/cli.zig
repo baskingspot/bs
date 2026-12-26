@@ -121,13 +121,18 @@ pub fn run(init_std: std.process.Init) !void {
         if (opts.optimize != .debug) try refuse(init, &opts, try arena.print("bs builds only Debug, and '{s}' asks for a release build", .{why}));
     }
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
-    if (opts.listen) return protocol.serve(init, args, opts);
+    if (opts.listen and !opts.show_builtin) return protocol.serve(init, args, opts);
     if (opts.unsupported) |msg| {
         diag.printDiagnostics(init.io, &.{.{ .code = .unsupported, .loc = null, .msg = msg }}, opts.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
         std.process.exit(1);
     }
 
     const job: compilation.Job = try .init(init, args, opts);
+    if (opts.show_builtin) {
+        const path = try Io.Dir.path.join(arena, &.{ job.builtin_dir, "builtin.zig" });
+        const source = try Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);
+        return Io.File.stdout().writeStreamingAll(init.io, source);
+    }
     // The command line that describes the compilation: `bs run`'s
     // arguments after `--` are the program's.
     // As upstream's, `bs run` and `bs test` put a binary without a path in

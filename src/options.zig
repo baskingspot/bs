@@ -83,6 +83,9 @@ pub const Options = struct {
     /// Print the typed IR of every analyzed function to stdout
     /// (`--debug-dump-ir`, for bs's own tests and debugging).
     dump_ir: bool = false,
+    /// `--show-builtin`: print the source of `@import("builtin")` and compile
+    /// nothing.
+    show_builtin: bool = false,
     /// `--stack`: the main thread's stack size in bytes, which std's start
     /// code sets from PT_GNU_STACK; upstream's default is 16 MiB.
     stack_size: u64 = 16 * 1024 * 1024,
@@ -712,6 +715,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.error_format = std.meta.stringToEnum(diag.Format, v) orelse diag.fatal("invalid --error-format '{s}': expected 'text' or 'json'", .{v});
         } else if (std.mem.eql(u8, arg, "--debug-dump-ir")) {
             opts.dump_ir = true;
+        } else if (std.mem.eql(u8, arg, "--show-builtin")) {
+            opts.show_builtin = true;
         } else if (std.mem.eql(u8, arg, "--stack")) {
             const v = nextArg(args, &i, arg);
             opts.stack_size = std.fmt.parseUnsigned(u64, v, 0) catch diag.fatal("invalid stack size: '{s}'", .{v});
@@ -898,6 +903,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // position-independent, as their builtin says; musl does not. bs
     // links executables itself, non-PIE.
     if (opts.link_libc and !opts.musl and (command.isObj() or command == .build_lib)) opts.pic = true;
+    // As upstream: it needs no root file.
+    if (opts.show_builtin and root == null) {
+        root = "builtin.zig";
+        positional_root = true;
+    }
     // C sources without any module: a library or executable of C only, as
     // upstream's; so are object inputs alone.
     const positional_c = root == null and !rootless_root and !command.isTest() and (c_files.items.len != 0 or link_inputs.items.len != 0);
