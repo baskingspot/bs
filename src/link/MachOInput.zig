@@ -24,6 +24,7 @@ const ElfDynamic = @import("ElfDynamic.zig");
 const ElfInput = @import("ElfInput.zig");
 const MachO = @import("MachO.zig");
 const raw_mark = MachO.raw_mark;
+const MachOMerge = @import("MachOMerge.zig");
 const MachOObject = @import("MachOObject.zig");
 
 const MachOInput = @This();
@@ -1473,7 +1474,18 @@ test "damaged Mach-O objects" {
             ElfInput.damage(random, bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]]);
         }
         const len = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else bytes.len;
-        linked += @intFromBool(try Link.f(arena_state.allocator(), bytes[0..len]));
+        const links = try Link.f(arena_state.allocator(), bytes[0..len]);
+        linked += @intFromBool(links);
+        // `build-obj` of the object is an error, or an object that links too.
+        var diag: []const u8 = "";
+        const both: []const MachOMerge.Input = &.{ .{ .path = "every.o", .bytes = bytes[0..len] }, .{ .path = "again.o", .bytes = bytes[0..len] } };
+        const merged = MachOMerge.merge(arena_state.allocator(), arena_state.allocator(), both[0 .. 1 + seed % 2], &diag) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try testing.expect(diag.len != 0);
+            continue;
+        };
+        const again = try Link.f(arena_state.allocator(), merged);
+        if (seed % 2 == 0) try testing.expect(again or !links);
     }
     // Most damage is found, and some leaves another object.
     try testing.expect(linked > seeds / 20 and linked < seeds);

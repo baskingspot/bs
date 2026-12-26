@@ -121,6 +121,10 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]c
                     if (std.mem.eql(u8, seen, raw)) break;
                 } else try linker_options.append(arena, raw),
                 @backingInt(macho.LC.DYSYMTAB) => {
+                    if (size < @sizeOf(macho.dysymtab_command)) {
+                        diag.* = try arena.print("{s}: a damaged load command", .{o.path});
+                        return error.InvalidObject;
+                    }
                     const d = std.mem.bytesToValue(macho.dysymtab_command, raw[0..@sizeOf(macho.dysymtab_command)]);
                     if (d.nindirectsyms != 0) {
                         diag.* = try arena.print("{s}: an object with indirect symbols, which bs does not merge", .{o.path});
@@ -162,7 +166,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]c
             }
             os.hdr.@"align" = @max(os.hdr.@"align", s.@"align");
             if (std.mem.eql(u8, std.mem.sliceTo(&s.sectname, 0), "__objc_imageinfo")) {
-                if (s.size != 8 or s.nreloc != 0) {
+                if (o.sectionBytes(si).len != 8 or s.nreloc != 0) {
                     diag.* = try arena.print("{s}: section '__objc_imageinfo' is not 8 bytes of image info", .{o.path});
                     return error.UnsupportedObject;
                 }

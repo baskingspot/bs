@@ -17,11 +17,11 @@
 //!   local symbols (not section symbols, which become the output
 //!   section's, with the piece's offset in the relocation's addend), then
 //!   the globals, one per name in first-seen order: a strong definition
-//!   over a weak one over COMMON (the largest) over references; two strong
+//!   over COMMON (the largest) over a weak one over references; two strong
 //!   definitions are an error; a reference is weak only if every
 //!   reference is; the most restrictive visibility wins.
-//! - .eh_frame: each input's records without zero terminators, and
-//!   without the FDEs of dropped sections.
+//! - .eh_frame: each input's records up to its zero terminator, as a link
+//!   reads them, without the FDEs of dropped sections.
 //! - Relocations against a dropped section's symbols from a debug section
 //!   become relocations to nothing (value 0); from an allocated one, an
 //!   error.
@@ -171,7 +171,13 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             p.*[si] = gop.value_ptr.*;
             b.*[si] = out.size;
             try out.pieces.append(arena, .{ .object = @intCast(oi), .section = @intCast(si), .bytes = if (sh.sh_type == elf.SHT_NOBITS) &.{} else bytes, .offset = out.size });
-            out.size += if (sh.sh_type == elf.SHT_NOBITS) sh.sh_size else bytes.len;
+            const size = if (sh.sh_type == elf.SHT_NOBITS) sh.sh_size else bytes.len;
+            out.size += size;
+            if (!is_eh and o.rela_of[si] != 0) {
+                for (std.mem.bytesAsSlice(elf.Elf64_Rela, o.sectionBytes(o.rela_of[si]))) |r| {
+                    if (r.r_offset >= size and r.r_type() != ElfInput.r_none) return invalid(arena, diag, o, "relocation past the end of its section");
+                }
+            }
         }
     }
 
@@ -193,7 +199,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             const bind = sym.st_bind();
             const shndx = sym.st_shndx;
             const in_section = shndx != elf.SHN_UNDEF and shndx < elf.SHN_LORESERVE;
-            if (s < o.first_global or (bind != elf.STB_GLOBAL and bind != elf.STB_WEAK and bind != elf.STB_GNU_UNIQUE)) {
+            if (s < o.first_global) {
                 // Section symbols map through `relocTarget`.
                 if (sym.st_type() == elf.STT_SECTION) continue;
                 if (in_section and place[oi][shndx] == unmapped) continue;
@@ -201,7 +207,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 out.st_name = try addString(arena, &strtab, o.rawName(sym));
                 if (in_section) {
                     out.st_shndx = @intCast(sectionIndex(kept_groups.items.len, place[oi][shndx]));
-                    out.st_value += base[oi][shndx];
+                    out.st_value +%= base[oi][shndx];
                 }
                 sm.*[s] = @intCast(1 + outs.items.len + locals.items.len);
                 try locals.append(arena, out);
@@ -252,7 +258,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
             g.sym.st_info = sym.st_info;
             g.sym.st_size = sym.st_size;
             g.sym.st_shndx = if (in_section) @intCast(sectionIndex(kept_groups.items.len, place[oi][shndx])) else shndx;
-            g.sym.st_value = sym.st_value + if (in_section) base[oi][shndx] else 0;
+            g.sym.st_value = sym.st_value +% if (in_section) base[oi][shndx] else 0;
         }
     }
     const first_global: u32 = @intCast(1 + outs.items.len + locals.items.len);
@@ -270,13 +276,13 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
     // Relocations, renumbered and moved.
     for (objects, 0..) |*o, oi| {
         for (o.shdrs, 0..) |sh, ri| {
-            if (sh.sh_type == elf.SHT_REL) return unsupported("{s}: SHT_REL relocations", arena, diag, .{o.path});
+            if (sh.sh_type == elf.SHT_REL or sh.sh_type == ElfInput.sht_crel) return unsupported("{s}: section '{s}' has relocations that are not RELA", arena, diag, .{ o.path, o.sectionName(ri) });
             if (sh.sh_type != elf.SHT_RELA) continue;
             const target = sh.sh_info;
-            if (target >= o.shdrs.len or place[oi][target] == unmapped) continue;
+            if (place[oi][target] == unmapped) continue;
             const out = &outs.items[place[oi][target]];
             const alloc = out.flags & elf.SHF_ALLOC != 0;
-            const relas = std.mem.bytesAsSlice(elf.Elf64_Rela, o.bytes[@intCast(o.shdrs[ri].sh_offset)..][0..@intCast(o.shdrs[ri].sh_size)]);
+            const relas = std.mem.bytesAsSlice(elf.Elf64_Rela, o.sectionBytes(ri));
             try out.relas.ensureUnusedCapacity(arena, relas.len);
             for (relas) |r| {
                 var offset = r.r_offset;
@@ -284,7 +290,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 var addend = r.r_addend;
                 var sym: u32 = 0;
                 const s = r.r_sym();
-                if (s >= o.syms.len) return invalid(arena, diag, o, "relocation against a symbol that does not exist");
+                if (s >= o.syms.len) return invalid(arena, diag, o, try arena.print("relocation against symbol {d} of section '{s}', which does not exist", .{ s, o.sectionName(target) }));
                 if (s != 0) {
                     const isym = o.syms[s];
                     const mapped = sym_map[oi][s];
@@ -294,7 +300,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                         sym = mapped;
                     } else if (isym.st_type() == elf.STT_SECTION and isym.st_shndx < o.shdrs.len and place[oi][isym.st_shndx] != unmapped) {
                         sym = 1 + place[oi][isym.st_shndx];
-                        addend += @intCast(base[oi][isym.st_shndx]);
+                        addend +%= @bitCast(isym.st_value +% base[oi][isym.st_shndx]);
                     } else if (!alloc) {
                         // A dropped section's: nothing.
                         addend = 0;
@@ -542,7 +548,7 @@ fn isContent(sh: elf.Elf64_Shdr) bool {
     };
 }
 
-/// An input .eh_frame without its zero terminators and the FDEs of dropped
+/// An input .eh_frame up to its zero terminator, without the FDEs of dropped
 /// sections: the kept bytes, and where kept input offsets moved.
 const EhMap = struct {
     bytes: []const u8,
@@ -550,79 +556,54 @@ const EhMap = struct {
     recs: []const EhRec,
 
     fn map(m: EhMap, offset: u64) ?u64 {
-        for (m.recs) |r| if (offset >= r.off and offset < r.off + r.len) return offset - r.off + r.to;
-        return null;
+        const r = m.recs[std.sort.binarySearch(EhRec, m.recs, offset, EhRec.order) orelse return null];
+        return offset - r.off + r.to;
     }
 };
 
-const EhRec = struct { off: u64, len: u64, to: u64 };
+const EhRec = struct {
+    off: u64,
+    len: u64,
+    to: u64,
+
+    fn order(offset: u64, r: EhRec) std.math.Order {
+        return if (offset < r.off) .lt else if (offset < r.off + r.len) .eq else .gt;
+    }
+};
 
 fn ehFrame(arena: Allocator, o: *const Object, index: u32, diag: *[]const u8) Error!EhMap {
     const bytes = o.sectionBytes(index);
-    const relas: []align(1) const elf.Elf64_Rela = if (o.rela_of[index] != 0)
-        std.mem.bytesAsSlice(elf.Elf64_Rela, o.bytes[@intCast(o.shdrs[o.rela_of[index]].sh_offset)..][0..@intCast(o.shdrs[o.rela_of[index]].sh_size)])
-    else
-        &.{};
-    const Rec = EhRec;
-    var recs: std.ArrayList(Rec) = .empty;
+    const relas = try o.sortedRelas(arena, index);
+    var ri: usize = 0;
+    var recs: std.ArrayList(EhRec) = .empty;
     var kept: std.ArrayList(u8) = .empty;
     var off: u64 = 0;
-    // Input offset of each dropped record, for CIE pointers that span them.
-    var dropped: std.ArrayList(Rec) = .empty;
     while (bytes.len - off >= 4) {
         const len = std.mem.readInt(u32, bytes[@intCast(off)..][0..4], .little);
-        if (len == 0) {
-            off += 4;
-            continue;
-        }
-        if (len == 0xffffffff or len > bytes.len - off - 4) return invalid(arena, diag, o, "malformed or 64-bit .eh_frame record");
-        const rec_len = 4 + @as(u64, len);
-        var drop = false;
-        if (len >= 8 and std.mem.readInt(u32, bytes[@intCast(off + 4)..][0..4], .little) != 0) {
+        if (len == 0) break;
+        if (len == 0xffffffff or len < 4 or len > bytes.len - off - 4) return invalid(arena, diag, o, "malformed or 64-bit .eh_frame record");
+        const rec: EhRec = .{ .off = off, .len = 4 + @as(u64, len), .to = kept.items.len };
+        off += rec.len;
+        const id = std.mem.readInt(u32, bytes[@intCast(rec.off + 4)..][0..4], .little);
+        if (id != 0) {
             // An FDE: dropped with the section its pc_begin points into.
-            for (relas) |r| if (r.r_offset == off + 8) {
-                if (r.r_sym() < o.syms.len) {
-                    const s = o.syms[r.r_sym()];
-                    if (s.st_shndx != elf.SHN_UNDEF and s.st_shndx < o.shdrs.len and o.discarded[s.st_shndx]) drop = true;
-                }
-                break;
-            };
-        }
-        if (drop) {
-            try dropped.append(arena, .{ .off = off, .len = rec_len, .to = 0 });
-        } else {
-            const to: u64 = kept.items.len;
-            try kept.appendSlice(arena, bytes[@intCast(off)..][0..@intCast(rec_len)]);
-            const id = std.mem.readInt(u32, bytes[@intCast(off + 4)..][0..4], .little);
-            if (id != 0) {
-                // The CIE pointer, minus the bytes removed between.
-                if (id > off + 4) return invalid(arena, diag, o, ".eh_frame FDE points before the section");
-                const cie = off + 4 - id;
-                var gap: u64 = 0;
-                for (dropped.items) |d| if (d.off >= cie and d.off < off) {
-                    gap += d.len;
-                };
-                // Zero terminators removed between them count too.
-                gap += zerosBetween(bytes, cie, off);
-                std.mem.writeInt(u32, kept.items[@intCast(to + 4)..][0..4], @intCast(id - gap), .little);
+            while (ri < relas.len and relas[ri].r_offset < rec.off + 8) ri += 1;
+            if (ri < relas.len and relas[ri].r_offset == rec.off + 8 and relas[ri].r_sym() < o.syms.len) {
+                const s = o.syms[relas[ri].r_sym()];
+                if (s.st_shndx != elf.SHN_UNDEF and s.st_shndx < o.shdrs.len and o.discarded[s.st_shndx]) continue;
             }
-            try recs.append(arena, .{ .off = off, .len = rec_len, .to = to });
         }
-        off += rec_len;
+        try kept.appendSlice(arena, bytes[@intCast(rec.off)..][0..@intCast(rec.len)]);
+        if (id != 0) {
+            // The CIE pointer, minus the bytes removed between.
+            const at = rec.off + 4 -% id;
+            const cie = std.sort.binarySearch(EhRec, recs.items, at, EhRec.order) orelse return invalid(arena, diag, o, ".eh_frame FDE points at no record");
+            if (recs.items[cie].off != at) return invalid(arena, diag, o, ".eh_frame FDE points at no record");
+            std.mem.writeInt(u32, kept.items[@intCast(rec.to + 4)..][0..4], @intCast(rec.to + 4 - recs.items[cie].to), .little);
+        }
+        try recs.append(arena, rec);
     }
     return .{ .bytes = kept.items, .recs = recs.items };
-}
-
-/// The bytes of zero terminators between records at `from` and `to`.
-fn zerosBetween(bytes: []const u8, from: u64, to: u64) u64 {
-    var off = from;
-    var n: u64 = 0;
-    while (off < to) {
-        const len = std.mem.readInt(u32, bytes[@intCast(off)..][0..4], .little);
-        if (len == 0) n += 4;
-        off += 4 + @as(u64, len);
-    }
-    return n;
 }
 
 fn addString(arena: Allocator, table: *std.ArrayList(u8), s: []const u8) Allocator.Error!u32 {
@@ -726,6 +707,24 @@ test "compressed sections of one name are joined uncompressed" {
         return testing.expectEqualStrings(text ++ text, m.sectionBytes(i));
     };
     return error.NoSection;
+}
+
+test "relocations other than RELA are an error" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]u32{ elf.SHT_REL, ElfInput.sht_crel }) |t| {
+        const bytes = try arena.alignedAlloc(u8, .@"8", @embedFile("elf_input_every.o").len);
+        @memcpy(bytes, @embedFile("elf_input_every.o"));
+        const o = try ElfInput.parseObject(arena, "every.o", bytes);
+        const at = @intFromPtr(o.shdrs.ptr) - @intFromPtr(bytes.ptr);
+        for (o.shdrs, 0..) |sh, i| {
+            if (sh.sh_type == elf.SHT_RELA) std.mem.writeInt(u32, bytes[at + i * @sizeOf(elf.Elf64_Shdr) + 4 ..][0..4], t, .little);
+        }
+        var diag: []const u8 = "";
+        try testing.expectError(error.UnsupportedObject, merge(arena, arena, &.{.{ .path = "every.o", .bytes = bytes }}, .x86_64, &diag));
+    }
 }
 
 fn findSymbol(arena: Allocator, bytes: []const u8, name: []const u8) !*align(1) const elf.Elf64_Sym {

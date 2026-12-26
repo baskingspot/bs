@@ -34,6 +34,7 @@ entry:
 	.size entry, .-entry
 	.globl absolute
 absolute = 0x1234
+	.reloc ., R_X86_64_NONE, once
 	.section .rodata.str1.1,"aMS",@progbits,1
 .Lname:	.asciz "name"
 	.asciz "another"

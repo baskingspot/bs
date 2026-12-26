@@ -23,6 +23,7 @@ const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
+const ElfMerge = @import("ElfMerge.zig");
 const ElfObject = @import("ElfObject.zig");
 const ElfShared = @import("ElfShared.zig");
 const MachOInput = @import("MachOInput.zig");
@@ -169,6 +170,20 @@ pub const Object = struct {
         const sh = o.shdrs[index];
         if (sh.sh_type == elf.SHT_NOBITS) return &.{};
         return o.bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size)];
+    }
+
+    /// The relocations of section `index` but `r_none`, sorted by offset.
+    pub fn sortedRelas(o: *const Object, arena: Allocator, index: usize) ![]elf.Elf64_Rela {
+        if (o.rela_of[index] == 0) return &.{};
+        const src = std.mem.bytesAsSlice(elf.Elf64_Rela, o.sectionBytes(o.rela_of[index]));
+        var relas: std.ArrayList(elf.Elf64_Rela) = try .initCapacity(arena, src.len);
+        for (src) |r| if (r.r_type() != r_none) relas.appendAssumeCapacity(r);
+        std.sort.pdq(elf.Elf64_Rela, relas.items, {}, struct {
+            fn lt(_: void, a: elf.Elf64_Rela, b: elf.Elf64_Rela) bool {
+                return a.r_offset < b.r_offset;
+            }
+        }.lt);
+        return relas.items;
     }
 };
 
@@ -716,8 +731,12 @@ pub const Converted = struct {
     named: bool,
 };
 
+/// R_X86_64_NONE and R_AARCH64_NONE: changes nothing, and may be past the
+/// end of its section.
+pub const r_none = 0;
+
 /// Clang's `-Wa,--crel`.
-const sht_crel = 0x40000014;
+pub const sht_crel = 0x40000014;
 
 const PlacedAtom = struct { key: SymbolKey, name: []const u8 };
 
@@ -1054,14 +1073,18 @@ pub fn damage(random: std.Random, field: []u8) void {
 // A damaged object is an error, or links as what it now says. Debug's safety
 // checks catch a read past a section, and the test's time an endless loop.
 test "damaged objects" {
-    const every = @embedFile("elf_input_every.o");
+    try damagedObjects(@embedFile("elf_input_every.o"), .x86_64);
+    try damagedObjects(@embedFile("elf_input_every_aarch64.o"), .aarch64);
+}
+
+fn damagedObjects(every: []const u8, arch: Atom.Unwind.Arch) !void {
     const Ctx = struct {
         const Self = @This();
         pub fn zigExport(_: Self, _: []const u8) !?SymbolKey {
             return null;
         }
-        pub fn rtExport(_: Self, name: []const u8) !?SymbolKey {
-            return if (std.mem.eql(u8, name, "external") or std.mem.eql(u8, name, "__tls_get_addr")) .fromName("once") else null;
+        pub fn rtExport(_: Self, _: []const u8) !?SymbolKey {
+            return .fromName("once");
         }
         pub fn sectionBound(_: Self, _: []const u8) !?SymbolKey {
             return null;
@@ -1078,8 +1101,9 @@ test "damaged objects" {
     };
     const Link = struct {
         /// Whether the object links.
-        fn f(arena: Allocator, bytes: []const u8) !bool {
+        fn f(arena: Allocator, bytes: []const u8, cpu: Atom.Unwind.Arch) !bool {
             var in: ElfInput = .init(arena);
+            in.arch = cpu;
             in.addObject("every.o", bytes) catch |err| return if (err == error.InvalidObject) false else err;
             try in.pull(&.{}, Ctx{});
             const c = try in.convert(Ctx{});
@@ -1090,7 +1114,7 @@ test "damaged objects" {
             for (c.atoms) |a| if (a.alignment.toByteUnits() > 1 << 16) return true;
             try atoms.appendSlice(arena, c.atoms);
             var diag: Elf.Diagnostic = .{};
-            _ = Elf.emit(arena, testing.io, atoms.items, .{ .entry = null, .threads = 1, .diag = &diag, .values = c.values, .local_symbols = c.symbols, .input_sections = c.sections }) catch |err| switch (err) {
+            _ = Elf.emit(arena, testing.io, atoms.items, .{ .arch = cpu, .entry = null, .threads = 1, .diag = &diag, .values = c.values, .local_symbols = c.symbols, .input_sections = c.sections }) catch |err| switch (err) {
                 error.RelocationOverflow, error.InvalidRelocation, error.InvalidInput, error.AlignmentTooLarge, error.OutOfMemory => return false,
                 else => return err,
             };
@@ -1099,9 +1123,9 @@ test "damaged objects" {
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expect(try Link.f(arena_state.allocator(), every));
+    try testing.expect(try Link.f(arena_state.allocator(), every, arch));
 
-    const o = try parseObject(arena_state.allocator(), "", every);
+    const o = try parseObjectFor(arena_state.allocator(), "", every, arch);
     const shoff = @intFromPtr(o.shdrs.ptr) - @intFromPtr(o.bytes.ptr);
     // Where the fields of each table are, and their sizes.
     const Table = struct { at: usize, n: usize, entry: usize, fields: []const [2]u8 };
@@ -1123,7 +1147,7 @@ test "damaged objects" {
     var linked: usize = 0;
     const seeds = 1500;
     for (0..seeds) |seed| {
-        errdefer print("seed {d}\n", .{seed});
+        errdefer print("{t} seed {d}\n", .{ arch, seed });
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
         _ = arena_state.reset(.retain_capacity);
@@ -1134,7 +1158,19 @@ test "damaged objects" {
             damage(random, bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]]);
         }
         const len = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else bytes.len;
-        linked += @intFromBool(try Link.f(arena_state.allocator(), bytes[0..len]));
+        const links = try Link.f(arena_state.allocator(), bytes[0..len], arch);
+        linked += @intFromBool(links);
+        // `build-obj` of the object is an error, or another object.
+        var diag: []const u8 = "";
+        const both: []const ElfMerge.Input = &.{ .{ .path = "every.o", .bytes = bytes[0..len] }, .{ .path = "again.o", .bytes = bytes[0..len] } };
+        const merged = ElfMerge.merge(arena_state.allocator(), arena_state.allocator(), both[0 .. 1 + seed % 2], arch, &diag) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try testing.expect(diag.len != 0);
+            if (std.mem.find(u8, diag, "FDE points at no record") != null) try testing.expect(!links);
+            continue;
+        };
+        const again = try Link.f(arena_state.allocator(), merged, arch);
+        if (seed % 2 == 0) try testing.expectEqual(links, again);
     }
     // Neither every object nor none.
     try testing.expect(linked > seeds / 10 and linked < seeds * 9 / 10);
@@ -1276,6 +1312,7 @@ fn Converter(comptime Ctx: type) type {
                 var copy: ?[]u8 = null;
                 var k: usize = 0;
                 while (k < relas.len) : (k += 1) {
+                    if (relas[k].r_type() == r_none) continue;
                     k += try c.reloc(index, relas, k, bytes, &copy);
                 }
                 if (copy) |b| bytes = b;
@@ -1343,21 +1380,6 @@ fn Converter(comptime Ctx: type) type {
             }
         }
 
-        /// The relocations of section `index`, sorted by offset.
-        fn sortedRelas(c: *Self, index: u32) ![]elf.Elf64_Rela {
-            const o = c.o;
-            if (o.rela_of[index] == 0) return &.{};
-            const src = std.mem.bytesAsSlice(elf.Elf64_Rela, o.sectionBytes(o.rela_of[index]));
-            const relas = try c.in.arena.alloc(elf.Elf64_Rela, src.len);
-            for (relas, src) |*d, r| d.* = r;
-            std.sort.pdq(elf.Elf64_Rela, relas, {}, struct {
-                fn lt(_: void, a: elf.Elf64_Rela, b: elf.Elf64_Rela) bool {
-                    return a.r_offset < b.r_offset;
-                }
-            }.lt);
-            return relas;
-        }
-
         const InputTarget = union(enum) {
             atom: Target,
             /// An input section of `sections`, and the offset in it.
@@ -1398,7 +1420,6 @@ fn Converter(comptime Ctx: type) type {
             const R = elf.R_X86_64;
             // aarch64's data relocations, as x86_64's of the same width.
             const ty: R = if (c.in.arch == .aarch64) switch (std.enums.fromInt(elf.R_AARCH64, r.r_type()) orelse return c.unsupported(index, r.r_type())) {
-                .NONE => .NONE,
                 .ABS32 => .@"32",
                 .ABS64 => .@"64",
                 .PREL32 => .PC32,
@@ -1406,7 +1427,6 @@ fn Converter(comptime Ctx: type) type {
                 else => return c.unsupported(index, r.r_type()),
             } else std.enums.fromInt(R, r.r_type()) orelse return c.unsupported(index, r.r_type());
             const wide = switch (ty) {
-                .NONE => return,
                 .@"32", .PC32, .DTPOFF32 => false,
                 .@"64", .PC64, .DTPOFF64 => true,
                 else => return c.unsupported(index, r.r_type()),
@@ -1449,7 +1469,7 @@ fn Converter(comptime Ctx: type) type {
             // A dropped function's range would end a DWARF 4 range or
             // location list as (0, 0); lld writes 1 there.
             const tombstone: u64 = @intFromBool(s.kind == .debug_ranges or s.kind == .debug_loc);
-            for (try c.sortedRelas(index)) |r| {
+            for (try c.o.sortedRelas(c.in.arena, index)) |r| {
                 if (r.r_offset >= s.bytes.len) return c.fail("{s}: relocation at offset {d} past the end of section '{s}'", .{ c.o.path, r.r_offset, c.o.sectionName(index) });
                 try c.inputReloc(index, relocs, r, r.r_offset, tombstone);
             }
@@ -1462,8 +1482,8 @@ fn Converter(comptime Ctx: type) type {
         fn ehFrame(c: *Self, index: u32, s: *Elf.InputSection, relocs: *std.ArrayList(Elf.InputReloc)) !void {
             const o = c.o;
             const bytes = s.bytes;
-            const relas = try c.sortedRelas(index);
             const arena = c.in.arena;
+            const relas = try o.sortedRelas(arena, index);
             // Each record's start and length, whether it is dropped, and
             // how many bytes before it are.
             const Rec = struct { off: usize, len: usize, drop: bool, removed: usize };
@@ -1496,20 +1516,16 @@ fn Converter(comptime Ctx: type) type {
             for (recs.items) |rec| {
                 while (ri < relas.len and relas[ri].r_offset < rec.off) ri += 1;
                 if (rec.drop) continue;
-                if (kept) |k| {
-                    const out = k[rec.off - rec.removed ..][0..rec.len];
-                    @memcpy(out, bytes[rec.off..][0..rec.len]);
-                    // An FDE's CIE pointer spans the records dropped
-                    // between them.
-                    const id = std.mem.readInt(u32, bytes[rec.off + 4 ..][0..4], .little);
-                    if (id != 0) {
-                        const cie = std.sort.binarySearch(Rec, recs.items, @as(usize, rec.off + 4) -% id, struct {
-                            fn order(at: usize, r: Rec) std.math.Order {
-                                return std.math.order(at, r.off);
-                            }
-                        }.order) orelse return c.fail("{s}: the FDE at offset {d} of .eh_frame points at no record", .{ o.path, rec.off });
-                        std.mem.writeInt(u32, out[4..8], @intCast(id - (rec.removed - recs.items[cie].removed)), .little);
-                    }
+                if (kept) |k| @memcpy(k[rec.off - rec.removed ..][0..rec.len], bytes[rec.off..][0..rec.len]);
+                const id = std.mem.readInt(u32, bytes[rec.off + 4 ..][0..4], .little);
+                if (id != 0) {
+                    const cie = std.sort.binarySearch(Rec, recs.items, @as(usize, rec.off + 4) -% id, struct {
+                        fn order(at: usize, r: Rec) std.math.Order {
+                            return std.math.order(at, r.off);
+                        }
+                    }.order) orelse return c.fail("{s}: the FDE at offset {d} of .eh_frame points at no record", .{ o.path, rec.off });
+                    // The pointer spans the records dropped between them.
+                    if (kept) |k| std.mem.writeInt(u32, k[rec.off - rec.removed + 4 ..][0..4], @intCast(id - (rec.removed - recs.items[cie].removed)), .little);
                 }
                 while (ri < relas.len and relas[ri].r_offset < rec.off + rec.len) : (ri += 1) {
                     try c.inputReloc(index, relocs, relas[ri], relas[ri].r_offset - rec.removed, 0);
@@ -2032,7 +2048,7 @@ fn Converter(comptime Ctx: type) type {
         /// register.
         fn relocA64(c: *Self, index: u32, r: elf.Elf64_Rela, bytes: []const u8, copy: *?[]u8) !void {
             const o = c.o;
-            if (r.r_offset + 4 > bytes.len) return c.fail("{s}: relocation at offset {d} past the end of section '{s}'", .{ o.path, r.r_offset, o.sectionName(index) });
+            if (r.r_offset +| 4 > bytes.len) return c.fail("{s}: relocation at offset {d} past the end of section '{s}'", .{ o.path, r.r_offset, o.sectionName(index) });
             const R = elf.R_AARCH64;
             const ty = std.enums.fromInt(R, r.r_type()) orelse return c.unsupported(index, r.r_type());
             const at: usize = @intCast(r.r_offset);
@@ -2080,7 +2096,6 @@ fn Converter(comptime Ctx: type) type {
             const kind: Atom.Reloc.Kind = switch (ty) {
                 .TLSDESC_ADD_LO12, .TLSIE_ADR_GOTTPREL_PAGE21, .TLSLE_MOVW_TPREL_G1 => .aarch64_tprel_g1,
                 .TLSDESC_CALL, .TLSIE_LD64_GOTTPREL_LO12_NC, .TLSLE_MOVW_TPREL_G0_NC => .aarch64_tprel_g0_nc,
-                .NONE => return,
                 .ABS64 => .aarch64_abs64,
                 .ABS32 => .aarch64_abs32,
                 .PREL32 => .aarch64_prel32,
