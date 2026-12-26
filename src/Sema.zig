@@ -7325,10 +7325,14 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
     } else try sema.ensureNavVal(block, src, nav_index);
     const nav = sema.ip.getNav(nav_index);
     if (nav.status == .resolved and sema.ip.keyTag(nav.val) == .func) {
-        // A constant that holds a coerced function names the declared one, of
-        // its own type, as upstream.
+        // A constant that holds a function, coerced or not, names the
+        // declared one, of its own type, as upstream: `&alias == &f`.
         const declared = try sema.declaredFunc(block, src, nav.val);
-        if (declared != nav.val) return sema.navRef(block, src, sema.ip.keyPayload(.func, declared).owner_nav);
+        const owner = sema.ip.keyPayload(.func, declared).owner_nav;
+        if (owner != nav_index) {
+            try sema.ensureNavVal(block, src, owner);
+            if (sema.ip.getNav(owner).val == declared) return sema.navRef(block, src, owner);
+        }
         if (Type.fnHasRuntimeBits(sema.ip, nav.ty)) try sema.queueFuncRef(src, nav.val);
     }
     // A referenced declaration is emitted with its type's layout (`var
@@ -7345,15 +7349,15 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
     // when it is the natural one (`&f` for `fn f() align(1)`).
     const alignment: u6 = if (nav.alignment == 0) 0 else @intCast(std.math.log2_int(u64, nav.alignment) + 1);
     const ptr_ty = try sema.ptrType(.{ .child = nav.ty, .flags = .{ .is_const = nav.is_const, .alignment = alignment } });
-    // The address of an extern variable or function is known at link time.
+    // An extern function's, as `@extern` gives it, comptime-known in runtime
+    // code too, as upstream (an array of C functions captured by an inner
+    // function), and that of a constant that holds one.
+    if (nav.status == .resolved and sema.ip.keyTag(nav.val) == .extern_func)
+        return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = nav.val, .orig_ty = ptr_ty } } } }));
+    // The address of an extern variable is known at link time.
     if (nav.linkage == .@"extern") {
         // At comptime, a pointer the link binds; the declaration is its site.
         if (block.is_comptime and !nav.is_threadlocal and isExternVar(sema.ip, nav)) return sema.externVarPtr(ptr_ty, nav.name, nav.key);
-        // An extern function's, as `@extern` gives it, comptime-known in
-        // runtime code too, as upstream (an array of C functions captured
-        // by an inner function).
-        if (sema.ip.keyTag(nav.val) == .extern_func)
-            return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = nav.val, .orig_ty = ptr_ty } } } }));
         if (block.is_comptime) return sema.fail(block, src, "unable to evaluate comptime expression: bs resolves extern symbols at link time", .{});
         return sema.addInst(block, .{ .tag = if (nav.is_threadlocal) .extern_tls else .extern_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(nav.name) } } });
     }
