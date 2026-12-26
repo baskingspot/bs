@@ -1,8 +1,8 @@
 //! exit: 0
-//! stdout: "1\n42\n"
+//! stdout: "1\n0\n0\n42\n"
 //! flags: -fstrip
 //! -fstrip: the program says it has no debug info and runs without it,
-//! as upstream's. Also from upstream's test/standalone/strip_struct_init,
+//! error traces or Valgrind requests, as upstream's. Also from upstream's test/standalone/strip_struct_init,
 //! an inline call whose return type is comptime-only returns through a
 //! comptime result location.
 const rt = @import("rt.zig");
@@ -17,7 +17,10 @@ inline fn func(value: anytype) Func(@TypeOf(value)) {
 }
 
 pub fn main() void {
-    rt.printInt(@intFromBool(@import("builtin").strip_debug_info));
+    const builtin = @import("builtin");
+    rt.printInt(@intFromBool(builtin.strip_debug_info));
+    rt.printInt(@intFromBool(builtin.have_error_return_tracing));
+    rt.printInt(@intFromBool(builtin.valgrind_support));
     const f = func(u64);
     const x: f.value = 42;
     rt.printInt(x);

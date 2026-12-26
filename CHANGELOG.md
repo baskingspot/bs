@@ -19,6 +19,10 @@ Changes a user of bs notices, newest first, in the
 - `bs build` hands a release build of a program of C only to upstream zig, as it does others. bs compiled it itself, or refused its target.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
+- Under `bs build`, the errors `dependency on libc must be explicitly specified in the build command`, for too large comptime shift amounts and for `noalias` past the 32nd parameter have zig's text. They started with `[unsupported]`, as only what bs does not support should.
+- A build for a target that bs does not support says so also when it links a system library, as with `-target x86_64-windows-gnu -lole32`. bs said that it cannot find the library.
+- `-fstrip` (`.strip = true` in a build script) also turns off error return traces and Valgrind requests, as with zig: `builtin.have_error_return_tracing` and `builtin.valgrind_support` are false unless `-ferror-tracing` or `-fvalgrind` asks for them. bs left both on. `builtin.strip_debug_info` follows each module's own `-fstrip`, where bs reported the root module's.
+- `--show-builtin` prints the source of `@import("builtin")`, which language servers and other tools read. bs did not know the option.
 
 ## [0.2.3] - 2026-12-26
 

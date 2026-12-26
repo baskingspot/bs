@@ -41,6 +41,7 @@ expect "compile lib shared debug native cached"
 
 # What a build script gets from `b.graph.zig_exe`.
 "$bs" libc | grep -q '^include_dir=' || fail "bs libc names include_dir"
+"$bs" build-exe --show-builtin | grep -q "^pub const output_mode: std.lang.OutputMode = .Exe;" || fail "--show-builtin prints builtin"
 
 # An edit, then the run and test steps: the test runner speaks the build
 # runner's protocol.

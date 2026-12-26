@@ -83,6 +83,9 @@ pub const Options = struct {
     /// Print the typed IR of every analyzed function to stdout
     /// (`--debug-dump-ir`, for bs's own tests and debugging).
     dump_ir: bool = false,
+    /// `--show-builtin`: print the source of `@import("builtin")` and compile
+    /// nothing.
+    show_builtin: bool = false,
     /// `--stack`: the main thread's stack size in bytes, which std's start
     /// code sets from PT_GNU_STACK; upstream's default is 16 MiB.
     stack_size: u64 = 16 * 1024 * 1024,
@@ -498,7 +501,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // the last one left.
     var fuzz: ?bool = null;
     var root_fuzz: ?bool = null;
-    // So are `-O`, `-ferror-tracing` and `-fvalgrind`.
+    // So are `-O`, `-ferror-tracing`, `-fvalgrind` and `-fstrip`.
     var mode: Mode = .{};
     var root_mode: Mode = .{};
     // C, as upstream's: `-I`, `-D` and the like collect in `cc_argv`, which
@@ -697,6 +700,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                     .optimize = mode.optimize,
                     .error_tracing = mode.error_tracing,
                     .valgrind = mode.valgrind,
+                    .strip = mode.strip,
                 }),
             }
             fuzz = null;
@@ -713,6 +717,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.error_format = std.meta.stringToEnum(diag.Format, v) orelse diag.fatal("invalid --error-format '{s}': expected 'text' or 'json'", .{v});
         } else if (std.mem.eql(u8, arg, "--debug-dump-ir")) {
             opts.dump_ir = true;
+        } else if (std.mem.eql(u8, arg, "--show-builtin")) {
+            opts.show_builtin = true;
         } else if (std.mem.eql(u8, arg, "--stack")) {
             const v = nextArg(args, &i, arg);
             opts.stack_size = std.fmt.parseUnsigned(u64, v, 0) catch diag.fatal("invalid stack size: '{s}'", .{v});
@@ -899,6 +905,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // position-independent, as their builtin says; musl does not. bs
     // links executables itself, non-PIE.
     if (opts.link_libc and !opts.musl and (command.isObj() or command == .build_lib)) opts.pic = true;
+    // As upstream: it needs no root file.
+    if (opts.show_builtin and root == null) {
+        root = "builtin.zig";
+        positional_root = true;
+    }
     // C sources without any module: a library or executable of C only, as
     // upstream's; so are object inputs alone.
     const positional_c = root == null and !rootless_root and !command.isTest() and (c_files.items.len != 0 or link_inputs.items.len != 0);
@@ -1081,15 +1092,15 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     if (command == .test_obj and !opts.test_no_exec and !opts.listen) diag.fatal("test-obj requires --test-no-exec", .{});
     // As upstream's `Config.resolve` and `Module.create`: error tracing and
     // Valgrind client requests are on in Debug and off in ReleaseSafe
-    // unless asked for.
+    // and with -fstrip unless asked for.
     // Of a program of C only, the mode is its C's.
     opts.optimize = root_mode.optimize orelse (if (modules.items.len == 0) mode.optimize else null) orelse .debug;
-    opts.error_tracing = root_mode.error_tracing orelse (opts.optimize == .debug);
-    opts.valgrind = root_mode.valgrind orelse (opts.optimize == .debug);
     opts.strip = root_mode.strip orelse false;
+    opts.error_tracing = root_mode.error_tracing orelse (opts.optimize == .debug and !opts.strip);
+    opts.valgrind = root_mode.valgrind orelse (opts.optimize == .debug and !opts.strip);
     const seen = try arena.alloc(bool, modules.items.len);
     @memset(seen, false);
-    const root_flags: Inherited = .{ .fuzz = opts.root_fuzz, .optimize = opts.optimize, .error_tracing = opts.error_tracing, .valgrind = opts.valgrind };
+    const root_flags: Inherited = .{ .fuzz = opts.root_fuzz, .optimize = opts.optimize, .error_tracing = opts.error_tracing, .valgrind = opts.valgrind, .strip = opts.strip };
     inheritFlags(modules.items, seen, opts.root_deps, root_flags);
     // As upstream. A module of C only, whose `--dep`s are not kept, may
     // have been the one that depends on it.
@@ -1117,6 +1128,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         const f: CSource.Flags = .{ .sanitize_c = m.sanitize_c orelse root_sanitize, .optimize = m.optimize.? };
         if (f.sanitizeC() == .full) break true;
     } else false;
+    // Such as a system library of a target that bs has no directories for.
+    if (opts.unsupported != null) opts.link_error = null;
     opts.args = args;
     return opts;
 }
@@ -1133,7 +1146,7 @@ fn dropDeps(arena: Allocator, deps: []const []const u8, names: []const []const u
     return kept.items;
 }
 
-/// A module's `-O`, `-ferror-tracing` and `-fvalgrind`, as given.
+/// A module's `-O`, `-ferror-tracing`, `-fvalgrind` and `-fstrip`, as given.
 const Mode = struct {
     optimize: ?std.lang.Optimize = null,
     error_tracing: ?bool = null,
@@ -1142,13 +1155,14 @@ const Mode = struct {
 };
 
 /// The per-module flags a module passes to those that depend on it.
-const Inherited = struct { fuzz: bool, optimize: std.lang.Optimize, error_tracing: bool, valgrind: bool };
+const Inherited = struct { fuzz: bool, optimize: std.lang.Optimize, error_tracing: bool, valgrind: bool, strip: bool };
 
 fn inherit(m: *Frontend.ModuleArg, parent: Inherited) void {
     m.fuzz = m.fuzz orelse parent.fuzz;
     m.optimize = m.optimize orelse parent.optimize;
     m.error_tracing = m.error_tracing orelse parent.error_tracing;
     m.valgrind = m.valgrind orelse parent.valgrind;
+    m.strip = m.strip orelse parent.strip;
 }
 
 /// Per-module flags (`-ffuzz`, `-O`, ...), as upstream's `Module.create`:
@@ -1163,7 +1177,7 @@ fn inheritFlags(modules: []Frontend.ModuleArg, seen: []bool, deps: []const []con
             if (s.*) break;
             s.* = true;
             inherit(m, parent);
-            inheritFlags(modules, seen, m.deps, .{ .fuzz = m.fuzz.?, .optimize = m.optimize.?, .error_tracing = m.error_tracing.?, .valgrind = m.valgrind.? });
+            inheritFlags(modules, seen, m.deps, .{ .fuzz = m.fuzz.?, .optimize = m.optimize.?, .error_tracing = m.error_tracing.?, .valgrind = m.valgrind.?, .strip = m.strip.? });
             break;
         }
     }
@@ -1507,6 +1521,32 @@ test "-x gives the language of the files after it" {
     for (want, opts.c_sources) |w, got| try testing.expectEqualDeep(w, .{ got.path, got.lang, got.lang_given });
 }
 
+test "-fstrip turns off error tracing and Valgrind requests, as upstream's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    // What `builtin` says in the root module and in one it depends on:
+    // error tracing, Valgrind, strip.
+    const Says = struct { bool, bool, bool };
+    for ([_]struct { []const []const u8, []const []const u8, Says, Says }{
+        .{ &.{}, &.{}, .{ true, true, false }, .{ true, true, false } },
+        .{ &.{"-fstrip"}, &.{}, .{ false, false, true }, .{ false, false, true } },
+        .{ &.{ "-fstrip", "-ferror-tracing" }, &.{}, .{ true, false, true }, .{ true, false, true } },
+        .{ &.{ "-fstrip", "-fvalgrind" }, &.{"-fno-valgrind"}, .{ false, true, true }, .{ false, false, true } },
+        // Only the root module's.
+        .{ &.{}, &.{"-fstrip"}, .{ true, true, false }, .{ true, true, true } },
+        .{ &.{"-fstrip"}, &.{"-fno-strip"}, .{ false, false, true }, .{ false, false, false } },
+    }) |case| {
+        const root_flags, const dep_flags, const root, const dep = case;
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, root_flags, &.{ "--dep", "d", "-Mroot=r.zig" }, dep_flags, &.{"-Md=d.zig"} });
+        const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, args);
+        try testing.expectEqual(root, Says{ opts.error_tracing, opts.valgrind, opts.strip });
+        const m = opts.modules[0];
+        try testing.expectEqual(dep, Says{ m.error_tracing.?, m.valgrind.?, m.strip.? });
+    }
+}
+
 test "the binary is named after its first module or file" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1628,6 +1668,11 @@ test "checkTarget reads the macOS versions an aarch64-macos target names" {
     setUnsupported(&wasm, "{s}", arena.allocator(), .{unsupported_flags.get("-fno-entry").?});
     checkTarget(&wasm, arena.allocator(), testing.io, "wasm32-freestanding");
     try testing.expectStringStartsWith(wasm.unsupported.?, "bs does not support the target 'wasm32-freestanding'");
+    // It also comes before a library that bs cannot find for it.
+    const env: std.process.Environ.Map = .init(arena.allocator());
+    const windows = try parseOptions(arena.allocator(), testing.io, &env, .modes, .build_exe, &.{ "a.zig", "-target", "x86_64-windows-gnu", "-lole32" });
+    try testing.expectStringStartsWith(windows.unsupported.?, "bs does not support the target 'x86_64-windows-gnu'");
+    try testing.expectEqual(null, windows.link_error);
     // The native target on a Mac: this system's version, both minimum and
     // maximum, as upstream's.
     if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
