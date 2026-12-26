@@ -1701,11 +1701,11 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
     while (i < order.items.len) : (i += 1) {
         const job = order.items[i];
         if (job.missing) |err| {
-            // As upstream, an imported file that cannot be read is an
-            // error at that file, with a note at the import.
+            // As upstream, a file that cannot be read is an error at that
+            // file, with a note at its import if it has one.
             const importer = for (order.items[0..i]) |o| {
                 if (std.mem.findScalar(*Job, o.imports, job) != null) break o;
-            } else fatalFile(job.file.display_path, err);
+            } else null;
             try fe.addMissingFile(errors, importer, job, err);
             any_missing = true;
             continue;
@@ -2108,11 +2108,13 @@ fn overlapName(fe: *const Frontend, m: Module.Index) []const u8 {
     return if (m == .root) "root" else fe.displayName(m);
 }
 
-/// Reports `job`, which `importer` imports, as a file that could not be
-/// read: upstream's error at the file, with a note at the import.
-fn addMissingFile(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: *const Job, job: *const Job, err: anyerror) !void {
-    const token = try fe.importToken(importer, job.file.module, job.file.sub_path, false);
-    try fe.addUnreadable(errors, importer, token, job.file.display_path, err);
+/// Reports `job`, which `importer` imports unless it is a root file, as a
+/// file that could not be read: upstream's error at the file, with a note at
+/// the import.
+fn addMissingFile(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: ?*const Job, job: *const Job, err: anyerror) !void {
+    const imp = importer orelse return errors.addRootErrorMessage(try unreadable(errors, job.file.display_path, err));
+    const token = try fe.importToken(imp, job.file.module, job.file.sub_path, false);
+    try fe.addUnreadable(errors, imp, token, job.file.display_path, err);
 }
 
 /// Reports the ZON file `sub_path` that `importer` imports as a file that
@@ -2126,16 +2128,21 @@ fn addMissingZon(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: *con
 
 fn addUnreadable(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: *const Job, token: ?Ast.TokenIndex, path: []const u8, err: anyerror) !void {
     const note_loc = try fe.tokenLoc(errors, importer, token);
-    try errors.addRootErrorMessage(.{
-        // As upstream, the file by its base name; its path is the location.
-        .msg = try errors.printString("unable to load \"{s}\": {t}", .{ Io.Dir.path.basename(path), err }),
-        .src_loc = try wholeFileLoc(errors, path),
-        .notes_len = 1,
-    });
+    var msg = try unreadable(errors, path, err);
+    msg.notes_len = 1;
+    try errors.addRootErrorMessage(msg);
     const notes_start = try errors.reserveNotes(1);
     // Not one statement: adding the message can move `extra`.
     const note = try errors.addErrorMessage(.{ .msg = try errors.addString("file imported here"), .src_loc = note_loc });
     errors.extra.items[notes_start] = @backingInt(note);
+}
+
+fn unreadable(errors: *std.zig.ErrorBundle.Wip, path: []const u8, err: anyerror) !std.zig.ErrorBundle.ErrorMessage {
+    // As upstream, the file by its base name; its path is the location.
+    return .{
+        .msg = try errors.printString("unable to load \"{s}\": {t}", .{ Io.Dir.path.basename(path), err }),
+        .src_loc = try wholeFileLoc(errors, path),
+    };
 }
 
 fn noteUnloaded(fe: *Frontend, mod: Module.Index, sub_path: []const u8) !void {
@@ -2207,12 +2214,8 @@ pub var start_over: ?*const fn () void = null;
 
 fn changedFile(path: []const u8, err: ?anyerror) noreturn {
     if (err == null or err.? == error.FileNotFound) if (start_over) |f| f();
-    if (err) |e| fatalFile(path, e);
+    if (err) |e| std.process.fatal("unable to load '{s}': {t}", .{ path, e });
     std.process.fatal("'{s}' changed during compilation", .{path});
-}
-
-fn fatalFile(path: []const u8, err: anyerror) noreturn {
-    std.process.fatal("unable to load '{s}': {t}", .{ path, err });
 }
 
 /// Prints `stats` to stderr (`BS_FRONTEND_TIMING=1`).

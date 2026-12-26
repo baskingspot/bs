@@ -90,6 +90,12 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
                     if (!only_check) try testing.expectEqual(step.exit, try exitCode(p, output.bin.?));
                 }
             }
+            // The root file too is an error of the update, not of the process,
+            // so that `--watch` builds the step when the file is there.
+            var missing = try listen(p, .build_exe, &.{try p.at("later.zig")});
+            const no_root = try missing.update(.none);
+            try testing.expectEqualStrings("unable to load \"later.zig\": FileNotFound", no_root.outcome.errors[0].msg);
+            try testing.expect(std.mem.find(u8, no_root.inputs, "later.zig") != null);
             // Neither cached nor written, so there is no file to name, but a
             // digest all the same.
             var listener = try listen(p, .build_obj, &.{ root, "-fno-emit-bin", "-fPIC" });

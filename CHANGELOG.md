@@ -21,6 +21,7 @@ Changes a user of bs notices, newest first, in the
 - A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) is an error too, where bs left its relocations out.
 - Link errors no longer claim to be at line 1 of the root file. `undefined symbol` is at the `extern` declaration of the symbol, and an error that no Zig code causes, such as a symbol two C files define, has no location. An undefined symbol that an object refers to has the code `undefined-symbol`, as others have.
 - Under `bs build`, errors name files of the Zig lib directory by their whole path, as zig does. They said `std/Build.zig:1:1`, which is no file in the project.
+- A root source file that does not exist is a compile error like any other, `nofile.zig:1:1: error[bad-import]: unable to load "nofile.zig": FileNotFound`, instead of one that ends bs. `bs build --watch` builds the step once the file is there, and `--error-format=json` reports it.
 
 ## [0.2.2] - 2026-12-25
 
