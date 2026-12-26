@@ -103,6 +103,12 @@ navs_by_key: std.AutoHashMapUnmanaged(Atom.SymbolKey, struct { ns: u32, i: u32 }
 navs_indexed: usize,
 /// `isChangedPath` by debug-info path, owning its keys.
 changed_paths: std.StringHashMapUnmanaged(bool),
+/// The frontend's files by display path, as many as it had loaded when
+/// `isChangedPath` last looked. The frontend owns the paths.
+files_by_path: std.StringHashMapUnmanaged(u32),
+files_indexed: u32,
+/// Scratch space of `refreshInlines`.
+debug_changed: std.ArrayList(bool),
 deps: std.ArrayList(Zcu.Dependee),
 /// A lazy edit build: green units are not loaded unless an
 /// analysis reads them, and their functions' atoms stay in the pack; the
@@ -269,6 +275,9 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         .navs_by_key = .empty,
         .navs_indexed = 0,
         .changed_paths = .empty,
+        .files_by_path = .empty,
+        .files_indexed = 0,
+        .debug_changed = .empty,
         .deps = .empty,
         .walk_stack = .empty,
         .roots = .empty,
@@ -561,6 +570,8 @@ pub fn destroy(r: *Replay) void {
     var paths = r.changed_paths.keyIterator();
     while (paths.next()) |k| gpa.free(k.*);
     r.changed_paths.deinit(gpa);
+    r.files_by_path.deinit(gpa);
+    r.debug_changed.deinit(gpa);
     r.deps.deinit(gpa);
     gpa.destroy(r);
 }
@@ -815,9 +826,14 @@ fn loadFuncFallible(r: *Replay, func: Index) !bool {
 pub fn refreshInlines(r: *Replay, d: *const Atom.Debug) !?[]const Atom.Debug.Inline {
     const zcu = r.zcu;
     var out: ?[]Atom.Debug.Inline = null;
+    // Which of the files `d` names changed: 0 is its own.
+    r.debug_changed.clearRetainingCapacity();
+    try r.debug_changed.append(r.gpa, try r.isChangedPathMemo(d.file));
+    var paths = std.mem.splitScalar(u8, d.files, 0);
+    while (paths.next()) |path| try r.debug_changed.append(r.gpa, try r.isChangedPathMemo(path));
     for (d.inlines, 0..) |in, i| {
         // A callee's declaration is in the file its inlined code is.
-        if (!try r.isChangedPathMemo(debugPath(d, in.file))) continue;
+        if (in.file < r.debug_changed.items.len and !r.debug_changed.items[in.file]) continue;
         const decl = (try r.declByKey(d.inline_callees[i])) orelse return null;
         const line = zcu.file(decl.file).zir.getDeclaration(decl.inst).src_line;
         if (line == in.base_line) continue;
@@ -848,25 +864,21 @@ fn declByKey(r: *Replay, key: Atom.SymbolKey) !?struct { file: u32, inst: Zir.In
 
 fn isChangedPathMemo(r: *Replay, path: []const u8) !bool {
     if (r.changed_paths.get(path)) |c| return c;
-    const c = r.isChangedPath(path);
+    const c = try r.isChangedPath(path);
     try r.changed_paths.put(r.gpa, try r.gpa.dupe(u8, path), c);
     return c;
-}
-
-/// Path `file` of the files debug info `d` names: 0 is its own.
-fn debugPath(d: *const Atom.Debug, file: u32) []const u8 {
-    if (file == 0) return d.file;
-    var it = std.mem.splitScalar(u8, d.files, 0);
-    for (1..file) |_| _ = it.next();
-    return it.next() orelse "";
 }
 
 /// Whether the file with display path `path` changed, or is unknown. A
 /// file the frontend has not loaded (compiler_rt's load on demand) is the
 /// last build's input at that path, whose contents `create` checked.
-fn isChangedPath(r: *Replay, path: []const u8) bool {
+fn isChangedPath(r: *Replay, path: []const u8) !bool {
     const fe = r.zcu.fe;
-    for (fe.files.items, 0..) |*f, i| if (std.mem.eql(u8, f.display_path, path)) return r.isChangedFile(@intCast(i));
+    while (r.files_indexed < fe.files.items.len) : (r.files_indexed += 1) {
+        const gop = try r.files_by_path.getOrPut(r.gpa, fe.files.items[r.files_indexed].display_path);
+        if (!gop.found_existing) gop.value_ptr.* = r.files_indexed;
+    }
+    if (r.files_by_path.get(path)) |file| return r.isChangedFile(file);
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(r.gpa);
     for (fe.modules.items) |*mod| {
