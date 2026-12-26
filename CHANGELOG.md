@@ -33,6 +33,7 @@ Changes a user of bs notices, newest first, in the
 - Functions with inferred error sets that call each other compile when one of the sets is `anyerror`, as with zig. bs reported a dependency loop.
 - A pointer to memory compares with an address from an integer at comptime, as in `handle != RTLD_NEXT`, and is never equal to it, as with zig. bs could do that only for address 0.
 - Data can hold the address of a compiler_rt function that no code calls, as in `export const anchor: *const anyopaque = @extern(*const anyopaque, .{ .name = "__sinx" });`. Linking stopped at `UndefinedSymbol`.
+- An error in the return type of a generic function called at comptime or inline has zig's note for the call, `generic function instantiated here`. bs said `called at comptime here`, which build scripts that check error text (`expect_errors`) do not match.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

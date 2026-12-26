@@ -22598,7 +22598,7 @@ fn inlineCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []Ref, h
     // instead failed arithmetic on it.
     // With an inferred error set, the result's error set is what the
     // returns produce (see `analyzeRet`).
-    const ret_ty = try sema.calleeRetTy(&ct_block, func, null);
+    const ret_ty = try sema.calleeRetTy(&ct_block, func, .{ .file = saved.file, .src = src });
     try sema.declareDependency(.{ .func_body = func });
 
     var merges: Block.Merges = .{ .block_inst = try sema.reserveInst() };
@@ -22852,7 +22852,7 @@ fn walkComptimeCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []
     const arg_refs = try sema.arena.alloc(Ref, args.len);
     for (args, arg_refs) |a, *r| r.* = .fromInterned(a);
     try sema.mapCalleeParams(&callee_block, caller, src, func, arg_refs, false);
-    var inlining: Block.Inlining = .{ .func = func, .ret_ty = try sema.calleeRetTy(&callee_block, func, null), .args = args };
+    var inlining: Block.Inlining = .{ .func = func, .ret_ty = try sema.calleeRetTy(&callee_block, func, .{ .file = saved.file, .src = src }), .args = args };
     callee_block.inlining = &inlining;
     const fn_info = sema.code.getFnInfo(ip.keyPayload(.func, func).zir_inst);
     sema.analyzeBodyInner(&callee_block, fn_info.body) catch |err| switch (err) {

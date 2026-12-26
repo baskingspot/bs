@@ -888,8 +888,13 @@ pub fn checkExportCollisions(zcu: *Zcu) !void {
 }
 
 /// Adds a call-site frame of the comptime or inline call chain to the most
-/// recent error.
+/// recent error. A call whose signature failed has its frame, `.generic`, already.
 pub fn addCallFrame(zcu: *Zcu, file_index: u32, span: Ast.Span, kind: diag.CallKind) !void {
+    const notes = zcu.errors.items[zcu.errors.items.len - 1].notes;
+    if (notes.len != 0) {
+        const last = notes[notes.len - 1];
+        if (last.call == .generic and last.file == file_index and last.span.main == span.main) return;
+    }
     try zcu.appendNote(.{ .file = file_index, .span = span, .msg = switch (kind) {
         .@"inline" => "called inline here",
         .@"comptime" => "called at comptime here",
