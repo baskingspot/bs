@@ -320,6 +320,12 @@ pub const Template = struct {
     /// The name of container type or named tuple `ty` goes at `at`.
     pub const Hole = struct { at: u32, ty: Index };
 
+    /// Whether the name mentions type `ty`.
+    pub fn mentions(t: Template, ty: Index) bool {
+        for (t.holes) |h| if (h.ty == ty) return true;
+        return false;
+    }
+
     pub fn eql(a: Template, b: Template) bool {
         if (!std.mem.eql(u8, a.bytes, b.bytes) or a.holes.len != b.holes.len) return false;
         for (a.holes, b.holes) |x, y| if (x.at != y.at or x.ty != y.ty) return false;

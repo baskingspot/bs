@@ -13,6 +13,7 @@ Changes a user of bs notices, newest first, in the
 - `-z max-page-size=<size>` (`link_z_max_page_size` in a build script) works for any power of two from 4 KiB to 2 MiB, also `16384` as Android needs. bs took only 4096.
 - A build script can run `zig libc` and `zig targets` through `b.graph.zig_exe`. bs called them unknown commands.
 - On x86_64, a value that one branch passes to a call and another returns or tests after a call of its own keeps its value, as in `if (c) { g(b); return a; } else return f(a, b);`. The function could return what `g` left in the register. Joining the subtrees of a treap lost some of them.
+- `F(F(u8))` compiles when `F` returns a type that does not use its parameter, so that it is `F(u8)`. bs overflowed its stack on the type's name in half of such programs.
 - On x86_64, a constant array converted to a vector in an inlined call, as in `fn f(a: [4]f32) @Vector(4, f32) { return a; }`, no longer crashes the program with a general protection exception. bs took the array to be aligned to 16 bytes.
 
 ## [0.2.3] - 2026-12-26

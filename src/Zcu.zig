@@ -1399,10 +1399,11 @@ pub fn internNamed(zcu: *Zcu, key: InternPool.Key, name: NameCandidate) !InternP
 /// Offers container type or named tuple `ty` name `name`: the type takes
 /// it if its creator is less than the creator of the name it has, so that
 /// every build names a type the same however its analysis is ordered
-/// (docs/slop/architecture.md, "Type names").
+/// (docs/slop/architecture.md, "Type names"). No type is named after itself:
+/// `F(F(u8))` may be `F(u8)`.
 pub fn offerName(zcu: *Zcu, ty: InternPool.Index, name: NameCandidate) !void {
     const cur = zcu.ip.nameOf(ty);
-    if (name.creator >= cur.creator) return;
+    if (name.creator >= cur.creator or name.template.mentions(ty)) return;
     // A read name changed if it renders differently: an edit build offers
     // a type made from a result, whose recorded name has no holes, the
     // template it was rendered from (`Replay.contributeNames`).

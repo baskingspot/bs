@@ -2947,6 +2947,7 @@ fn internNamed(sema: *Sema, key: InternPool.Key, name: Zcu.NameCandidate) Compil
 /// `name`, and so does a unit that reuses the memoizable call in progress.
 fn noteNameOffer(sema: *Sema, ty: Index, name: Zcu.NameCandidate) Allocator.Error!void {
     const zcu = sema.zcu;
+    if (name.template.mentions(ty)) return; // `offerName` takes none.
     const cur = zcu.ip.nameOf(ty);
     const offer: Zcu.MemoName = .{
         .ty = ty,

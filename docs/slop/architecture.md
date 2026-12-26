@@ -220,6 +220,11 @@ in any order, names it the same, clean or edit:
   expressions; the namespace owner's for `comptime` blocks), and a
   *template*: the name with holes where other types' names go. The slot
   keeps the candidate with the least creator.
+  A candidate that mentions the type itself is none (`F(F(u8))` may be
+  `F(u8)`). Two types may still be named after each other, by
+  candidates of different creators (`F(G(u8))` and `G(F(u8))`): the
+  inner mention renders as `...`, and an edit build that lacks one of
+  the two is built again in full.
 - *Rendering.* Names are rendered when read (`print.writeTypeName`,
   `writeNavName`), not stored: a declaration's name is its parent type's
   (`Nav.parent`) and its own, and a nested type's template has a hole for

@@ -1720,6 +1720,8 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
         const h = wanted.keys()[ti];
         const best = types.get(h).?.best orelse continue;
         const ty = try ip.indexOfHash(h) orelse continue;
+        types.getPtr(h).?.rendering = true;
+        defer types.getPtr(h).?.rendering = false;
         // A hole whose type this build does not have takes that type's
         // final name, as text.
         bytes.clearRetainingCapacity();
@@ -1859,7 +1861,8 @@ pub fn finalName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
     const e = r.type_names.getPtr(ty).?;
     if (e.final) |f| return f;
     const best = e.best orelse return e.won orelse try r.rootName(ty);
-    // Holes name other types, never the type itself.
+    // Two types named after each other: only a build that has both can say
+    // what they are called (`IrPrint.Ctx.within`).
     if (e.rendering) return null;
     e.rendering = true;
     const ip = &r.zcu.ip;
@@ -1871,6 +1874,10 @@ pub fn finalName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
         w.writeAll(best.bytes[from..at]) catch return error.OutOfMemory;
         from = at;
         if (try ip.indexOfHash(hole_hash)) |hole_ty| {
+            if (r.type_names.get(hole_hash)) |hole| if (hole.rendering) {
+                r.type_names.getPtr(ty).?.rendering = false;
+                return null;
+            };
             IrPrint.writeTypeName(ip, hole_ty, w, .render) catch return error.OutOfMemory;
         } else {
             const name = try r.finalName(hole_hash) orelse {
