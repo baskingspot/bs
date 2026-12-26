@@ -579,11 +579,16 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     defer if (inc_opt) |i| {
         i.rt_code = null;
     };
+    var attempt: Io.Timestamp = .now(init.io, .awake);
     while (true) return compileReplaying(init, job, if (rt_code) |*r| r else null, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| {
         if (err == error.LinkFailed) return .{ .errors = try dupeDiagnostics(init.arena.allocator(), &.{.{ .code = .@"link-failed", .loc = null, .msg = inc_opt.?.link_error.? }}) };
         replay_mode = replay_mode.retry(err) orelse return err;
         if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
         if (err == error.NamesFullBuild) if (inc_opt) |i| i.endReplay();
+        // `Stages` times only the attempt that succeeds.
+        const now: Io.Timestamp = .now(init.io, .awake);
+        if (init.environ_map.get("BS_TIMING") != null) print("bs: {d:.1} ms in a discarded build: {t}\n", .{ @as(f64, @floatFromInt(attempt.durationTo(now).nanoseconds)) / 1e6, err });
+        attempt = now;
         continue;
     };
 }
