@@ -163,7 +163,32 @@ fn callManyArgs(x: u64) void {
     for (&kept) |*k| check(k.* == x);
 }
 
+// A preserve_none function may write every callee-saved register, which the
+// callers of its caller expect kept.
+const preserve_none: @import("std").lang.CallingConvention = .{ .aarch64_preserve_none = .{} };
+fn writesAll() callconv(.naked) void {
+    asm volatile (
+        \\add x0, x20, #1
+        \\mov x19, #0
+        \\mov x28, #0
+        \\fmov d8, #1.0
+        \\fmov d9, #1.0
+        \\fmov d15, #1.0
+        \\ret
+    );
+}
+noinline fn callsPreserveNone(x: u64) u64 {
+    return as(fn (u64) callconv(preserve_none) u64, &writesAll)(x);
+}
+noinline fn keepsAll(a: f64, b: f64, x: u64) void {
+    const c = a * 2;
+    const y = x * 2;
+    for (0..3) |i| check(callsPreserveNone(i) == i + 1);
+    check(a == 3 and b == 4 and c == 6 and x == 5 and y == 10);
+}
+
 pub fn main() void {
+    keepsAll(3, 4, 5);
     callManyArgs(3);
     as(@TypeOf(emptyLowered), &empty)(1, 2, 3);
     _ = as(@TypeOf(empty), &emptyLowered)(1, .{}, 2, .{}, .{}, 3);

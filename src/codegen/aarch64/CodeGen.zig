@@ -1903,19 +1903,21 @@ fn isC(cc: InternPool.CallingConvention) bool {
 /// The general registers convention `cc` passes integer arguments in, in
 /// order. LLVM's preserve_none takes x9-x14 after x0-x7 too, which bs's
 /// argument moves use as scratch registers, so bs passes at most 17
-/// integers in registers with it (`cArgsSupported`).
+/// integers in registers with it (`cSupported`).
 fn cGprs(cc: InternPool.CallingConvention) []const u8 {
     return if (cc == .aarch64_preserve_none) &.{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
 }
 
-/// Fails for the arguments of convention `cc` that bs cannot pass yet:
+/// Fails for what bs cannot pass or return yet as function type `f` asks:
 /// with `aarch64_preserve_none`, values in two general registers or many
-/// bools, more than 17 integers, and variadic arguments.
-fn cArgsSupported(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var_args: bool) Error!void {
-    if (cc != .aarch64_preserve_none) return;
-    if (var_args) return cg.fail("variadic functions with calling convention 'aarch64_preserve_none'", .{});
+/// bools, more than 17 integers, variadic arguments, and results in memory,
+/// whose address LLVM passes in x20, before the arguments.
+fn cSupported(cg: *CodeGen, f: InternPool.FuncType) Error!void {
+    if (f.cc != .aarch64_preserve_none) return;
+    if (cg.cRetClass(f.return_type) == .indirect) return cg.fail("returning '{f}' with calling convention 'aarch64_preserve_none'", .{cg.fmtType(f.return_type)});
+    if (f.is_var_args) return cg.fail("variadic functions with calling convention 'aarch64_preserve_none'", .{});
     var n: usize = 0;
-    for (tys) |ty| switch (cg.cClass(ty)) {
+    for (f.param_types) |ty| switch (cg.cClass(ty)) {
         .int, .indirect => n += 1,
         .int_pair, .bool_split => return cg.fail("passing '{f}' with calling convention 'aarch64_preserve_none'", .{cg.fmtType(ty)}),
         else => {},
@@ -1960,7 +1962,7 @@ fn setupParams(cg: *CodeGen) Error!void {
     defer cg.gpa.free(locs);
     for (args, tys) |inst, *ty| ty.* = ir.instructions.items(.data)[@backingInt(inst)].arg.ty;
     if (is_c) {
-        try cg.cArgsSupported(cg.fn_ty.cc, tys, false);
+        try cg.cSupported(cg.fn_ty);
         cg.va_stack = cg.cArgs(cg.fn_ty.cc, tys, null, locs);
     } else _ = cg.autoArgs(tys, locs);
     for (args, tys, locs) |inst, ty, l| {
@@ -4790,13 +4792,15 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         try vector.checkIntrinsic(cg, it, callee_ty);
         try cg.cCallArgs(callee_ty.cc, vals[0..it.vectors], null, false);
     } else if (is_c) {
+        try cg.cSupported(callee_ty);
         if (tail and callee_ty.is_var_args) return cg.fail("tail call to a variadic function", .{});
         if (callee_ty.cc == .aarch64_preserve_none and cg.fn_ty.cc != .aarch64_preserve_none) {
             if (tail) return cg.fail("tail call with calling convention 'aarch64_preserve_none'", .{});
-            // The callee preserves none of x19-x28, which this function's
-            // callers expect kept, and its arguments use x20-x28.
-            pn_save = try cg.allocSlot(80, 16);
+            // The callee preserves none of x19-x28 and d8-d15, which this
+            // function's callers expect kept, and its arguments use x20-x28.
+            pn_save = try cg.allocSlot(144, 16);
             for (0..10) |k| try cg.storeReg(pn_save.?.plus(@intCast(8 * k)), @fromBackingInt(@intCast(19 + k)), 8);
+            for (0..8) |k| try cg.storeFp(pn_save.?.plus(@intCast(80 + 8 * k)), @fromBackingInt(@intCast(8 + k)), 8);
         }
         try cg.cCallArgs(callee_ty.cc, vals, if (callee_ty.is_var_args) callee_ty.param_types.len else null, tail);
         if (cg.cRetClass(ret_ty) == .indirect) {
@@ -4850,7 +4854,10 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             if (f == cg.emit.zcu.returnError()) cg.e.written = written | (Encoder.caller_saved & ~checked_mask);
         }
     } else try cg.e.blr(.x16);
-    if (pn_save) |save| for (0..10) |k| try cg.loadMem(@fromBackingInt(@intCast(19 + k)), save.plus(@intCast(8 * k)), .usize_type);
+    if (pn_save) |save| {
+        for (0..10) |k| try cg.loadMem(@fromBackingInt(@intCast(19 + k)), save.plus(@intCast(8 * k)), .usize_type);
+        for (0..8) |k| try cg.loadFp(@fromBackingInt(@intCast(8 + k)), .{ .ty = .f64_type, .loc = .{ .mem = save.plus(@intCast(80 + 8 * k)) } });
+    }
     if (intrinsic == null and callee_ty.cc != .auto and ret_ty != .noreturn_type) try cg.restoreTrace();
     if (in_reg) {
         // f32 and f64 results come back in v0 in every convention.
@@ -5009,7 +5016,6 @@ fn cCallArgs(cg: *CodeGen, cc: InternPool.CallingConvention, vals: []const Val, 
         t.* = v.ty;
         if (var_from != null and i >= var_from.?) try cg.checkVariadic(v.ty);
     }
-    try cg.cArgsSupported(cc, tys, var_from != null);
     _ = cg.cArgs(cc, tys, var_from, locs);
     try cg.placeArgs(vals, locs, tail);
 }

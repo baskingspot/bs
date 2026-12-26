@@ -1040,8 +1040,8 @@ does on both:
   std's `VaList` is a compile error with upstream's LLVM backend on this
   target, so `@cVaStart` never reaches CodeGen.
 - `aarch64_preserve_none` passes integers in x20-x28 then x0-x7. Its callers
-  save and restore x19-x28 around the call, and a function using it gets no
-  allocated registers (`Ssa.no_regs`).
+  save and restore x19-x28 and d8-d15 around the call, and a function using it
+  gets no allocated registers (`Ssa.no_regs`). Results in memory are refused.
 
 `tools/abihunt` checks the C conventions against Clang, and upstream's
 test/c_abi runs with `run.py --c-abi`.

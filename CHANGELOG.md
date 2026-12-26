@@ -73,6 +73,9 @@ Changes a user of bs notices, newest first, in the
 - Options of other targets that a build script sets without asking, such as `exe.subsystem = .windows` or `entitlements`, no longer fail the step on Linux or macOS. `compress_debug_sections` is accepted too, and the sections stay uncompressed, as with zig. An option bs does not support is named in the error, not its parameter.
 - `b.addObjCopy` works: `bs objcopy` runs upstream zig's, as `cc` and `ar` do. The step crashed the build runner, and the build with it.
 - `@cImport` and `translate-c` take ncurses' `term.h`, whose `CUR` macro ends in `->`. translate-c panicked. bs builds it without safety checks now, as zig does.
+- On x86_64, a packed C struct whose member of no bytes is unaligned, such as `struct { short a; int b[0]; } __attribute__((packed))`, goes in memory as C has it.
+- aarch64 inline assembly takes a shift written without a space, as in `add x0, x1, x2, lsl#2`, and refuses more that zig's assembler refuses: a missing operand (`add x1, x2, x3,`, or `ldr x1, [x2, , #8]`, which crashed bs), registers such as `x01`, and text after an address.
+- On aarch64, a call of a `callconv(.{ .aarch64_preserve_none = .{} })` function keeps the caller's floats in d8 to d15, which C's such functions write. One that returns a struct of over 16 bytes is an error; bs passed the address of the result where C does not read it.
 
 ## [0.2.2] - 2026-12-25
 
