@@ -5956,6 +5956,7 @@ fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnma
             },
             else => return cg.fail("bad asm memory offset: '{s}'", .{line}),
         };
+        if (pre and !offset_written) return cg.fail("inline assembly: '!' writes back an address with an offset: '{s}'", .{line});
         const o: i32 = std.math.cast(i32, off) orelse return cg.fail("asm memory offset out of range: '{s}'", .{line});
         return .{ .mem = .{ .mem = .{ .base = base, .offset = if (pre) .{ .pre = o } else .{ .imm = o } }, .offset_written = offset_written } };
     }
@@ -6099,12 +6100,43 @@ fn asmUnpredictable(cg: *CodeGen, what: []const u8, line: []const u8) Error {
     return cg.fail("inline assembly: {s}, which is unpredictable: '{s}'", .{ what, line });
 }
 
+/// Operand `i`, a general register of `width` where register 31 is zr.
+fn asmZr(cg: *CodeGen, ops: []const AsmOperand, i: usize, width: Encoder.Width, line: []const u8) Error!Reg {
+    if (i >= ops.len or ops[i] != .reg or ops[i].reg.width != width) return cg.asmUnsupported(line);
+    return if (ops[i].reg.reg == .sp) cg.asmBadSp(line) else ops[i].reg.reg;
+}
+
+fn asmBadZr(cg: *CodeGen, line: []const u8) Error {
+    return cg.fail("inline assembly: zr is not a valid operand there (register 31 is sp in that position): '{s}'", .{line});
+}
+
 fn asmBadSp(cg: *CodeGen, line: []const u8) Error {
     return cg.fail("inline assembly: sp is not a valid operand there (register 31 is zr in that position): '{s}'", .{line});
 }
 
-/// The last operand of an add or sub (and cmp, cmn, neg): an immediate,
-/// below 4096 and shifted left by 0 or 12; a register, shifted by lsl, lsr
+/// An add or sub `op` (also cmp, cmn, neg and negs) with last operands
+/// `ops`. Register 31 is sp as the destination of the immediate and extended
+/// forms that set no flags, and as their first source, else zr.
+fn asmAdd(cg: *CodeGen, op: Encoder.AddOp, width: Encoder.Width, d: Reg, n: Reg, ops: []const AsmOperand, line: []const u8) Error!void {
+    const flags = op == .adds or op == .subs;
+    if (d == .sp and flags) return cg.asmBadSp(line);
+    // A negative immediate is a positive one of the opposite instruction.
+    if (ops.len == 1 and ops[0] == .imm and ops[0].imm < 0 and ops[0].imm > -1 << 24) {
+        const opposite: Encoder.AddOp = switch (op) {
+            .add => .sub,
+            .sub => .add,
+            .adds => .subs,
+            .subs => .adds,
+        };
+        return cg.asmAdd(opposite, width, d, n, &.{.{ .imm = -ops[0].imm }}, line);
+    }
+    const rhs = try cg.asmAddOperand(width, d == .sp or n == .sp, ops, line);
+    if (rhs != .reg and (n == .zr or d == .zr and !flags)) return cg.asmBadZr(line);
+    return cg.e.addSub(op, width, d, n, rhs);
+}
+
+/// The last operand of an add or sub: an immediate below 4096, shifted left
+/// by 0 or 12 or written as the shifted value; a register, shifted by lsl, lsr
 /// or asr; or a register extended and shifted left by 0 to 4. `width` is
 /// the instruction's, `sp` whether it names sp, where `lsl` is `uxtx` (or
 /// `uxtw`), as assemblers read it. Errors as upstream's assembler (LLVM)
@@ -6114,22 +6146,26 @@ fn asmAddOperand(cg: *CodeGen, width: Encoder.Width, sp: bool, ops: []const AsmO
     const mod = if (ops.len == 2) ops[1].modifier else null;
     switch (ops[0]) {
         .imm => |v| {
+            const m = mod orelse {
+                if (v < 0 or v >= 1 << 24 or (v >= 4096 and v & 0xfff != 0)) return cg.fail("inline assembly: an add or sub immediate is 0 to 4095, or a multiple of 4096 up to 0xfff000: '{s}'", .{line});
+                return .{ .imm = @intCast(v) };
+            };
             if (v < 0 or v >= 4096) return cg.asmUnsupported(line);
-            const m = mod orelse return .{ .imm = @intCast(v) };
-            if (m.op != .lsl or (m.amount != 0 and m.amount != 12)) return cg.fail("inline assembly: an add or sub immediate shifts by 'lsl #0' or 'lsl #12': '{s}'", .{line});
+            if (m.op != .lsl or m.amount == null or (m.amount != 0 and m.amount != 12)) return cg.fail("inline assembly: an add or sub immediate shifts by 'lsl #0' or 'lsl #12': '{s}'", .{line});
             return .{ .imm = @as(u32, @intCast(v)) << @intCast(m.amount.?) };
         },
         .reg => |r| {
             if (r.reg == .sp) return cg.asmBadSp(line);
             const m = mod orelse {
                 if (r.width != width) return cg.fail("inline assembly: {s} register among {t} registers needs an extension such as 'uxtw': '{s}'", .{ if (r.width == .x) "an x" else "a w", width, line });
+                if (sp) return .{ .extended = .{ .reg = r.reg, .extend = if (width == .x) .uxtx else .uxtw, .amount = 0 } };
                 return .r(r.reg);
             };
             const k = @backingInt(m.op);
             if (k < @backingInt(Modifier.uxtb)) {
                 if (sp) {
                     // The extended form: lsl is uxtx (uxtw for w registers).
-                    if (m.op != .lsl or m.amount.? > 4 or r.width != width) return cg.fail("inline assembly: with sp, a register shifts by 'lsl' 0 to 4 only: '{s}'", .{line});
+                    if (m.op != .lsl or m.amount == null or m.amount.? > 4 or r.width != width) return cg.fail("inline assembly: with sp, a register shifts by 'lsl' 0 to 4 only: '{s}'", .{line});
                     return .{ .extended = .{ .reg = r.reg, .extend = if (width == .x) .uxtx else .uxtw, .amount = @intCast(m.amount.?) } };
                 }
                 if (m.op == .ror or m.amount == null or m.amount.? >= width.bits() or r.width != width)
@@ -6146,6 +6182,11 @@ fn asmAddOperand(cg: *CodeGen, width: Encoder.Width, sp: bool, ops: []const AsmO
     }
 }
 
+/// Whether `v` is a value of a register of `width`, signed or not.
+fn asmFits(width: Encoder.Width, v: i64) bool {
+    return width == .x or v >> 32 == 0 or v >> 32 == -1;
+}
+
 /// A logical instruction `op` (also tst and mvn) with last operands `ops`:
 /// a bitmask immediate (inverted for bic, bics, orn and eon, as their
 /// aliases of and, ands, orr and eor), or a register shifted by lsl, lsr,
@@ -6157,10 +6198,11 @@ fn asmLogic(cg: *CodeGen, op: Encoder.LogicOp, width: Encoder.Width, d: Reg, n: 
     switch (ops[0]) {
         .imm => |v| {
             if (ops.len != 1) return cg.asmUnsupported(line);
+            if (d == .zr and op != .ands and op != .bics) return cg.asmBadZr(line);
             const inverts = @backingInt(op) >= 4;
             const bits: u64 = if (inverts) ~@as(u64, @bitCast(v)) else @bitCast(v);
             const imm = if (width == .w) bits & 0xffff_ffff else bits;
-            if (Encoder.bitmaskImm(width, imm) == null) return cg.asmUnsupported(line);
+            if (!asmFits(width, v) or Encoder.bitmaskImm(width, imm) == null) return cg.asmUnsupported(line);
             return cg.e.logic(if (inverts) @fromBackingInt(@intCast(@backingInt(op) - 4)) else op, width, d, n, .{ .imm = imm });
         },
         .reg => |r| {
@@ -6201,18 +6243,18 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
         }
     }.at;
     if (eql(u8, mnemonic, "svc") or eql(u8, mnemonic, "brk") or eql(u8, mnemonic, "udf")) {
-        if (ops[0] != .imm) return cg.asmUnsupported(line);
-        const imm: u16 = @intCast(ops[0].imm);
+        if (ops.len != 1 or ops[0] != .imm) return cg.asmUnsupported(line);
+        const imm = std.math.cast(u16, ops[0].imm) orelse return cg.fail("inline assembly: the immediate of '{s}' is 0 to 65535: '{s}'", .{ mnemonic, line });
         if (eql(u8, mnemonic, "svc")) return e.svc(imm);
         if (eql(u8, mnemonic, "brk")) return e.brk(imm);
         return e.udf(imm);
     }
     if (eql(u8, mnemonic, "hint")) {
-        if (ops[0] != .imm or ops[0].imm < 0 or ops[0].imm > 127) return cg.asmUnsupported(line);
+        if (ops.len != 1 or ops[0] != .imm or ops[0].imm < 0 or ops[0].imm > 127) return cg.asmUnsupported(line);
         return e.raw(System.nop | (@as(u32, @intCast(ops[0].imm)) << 5));
     }
     if (eql(u8, mnemonic, "dmb") or eql(u8, mnemonic, "dsb")) {
-        if (ops[0] != .name) return cg.asmUnsupported(line);
+        if (ops.len != 1 or ops[0] != .name) return cg.asmUnsupported(line);
         const opt = std.meta.stringToEnum(Encoder.Barrier, ops[0].name) orelse return cg.asmUnsupported(line);
         if (eql(u8, mnemonic, "dmb")) return e.dmb(opt);
         return e.raw(System.dsb | (@as(u32, @backingInt(opt)) << 8));
@@ -6223,30 +6265,25 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
         return e.raw(System.isb);
     }
     if (eql(u8, mnemonic, "mrs")) {
-        const rt = reg(ops, 0) orelse return cg.asmUnsupported(line);
         if (ops.len != 2 or ops[1] != .name) return cg.asmUnsupported(line);
         const base = System.mrs(ops[1].name) orelse return cg.asmUnsupported(line);
-        if (rt.width != .x) return cg.asmUnsupported(line);
-        if (rt.reg == .sp) return cg.asmBadSp(line);
-        return e.raw(base | rt.reg.zrEnc());
+        return e.raw(base | (try cg.asmZr(ops, 0, .x, line)).zrEnc());
     }
     if (eql(u8, mnemonic, "msr")) {
         if (ops.len != 2 or ops[0] != .name or !eql(u8, ops[0].name, "tpidr_el0")) return cg.asmUnsupported(line);
-        const rt = reg(ops, 1) orelse return cg.asmUnsupported(line);
-        if (rt.width != .x) return cg.asmUnsupported(line);
-        if (rt.reg == .sp) return cg.asmBadSp(line);
-        return e.raw(System.msr_tpidr_el0 | rt.reg.zrEnc());
+        return e.raw(System.msr_tpidr_el0 | (try cg.asmZr(ops, 1, .x, line)).zrEnc());
     }
     if (eql(u8, mnemonic, "ret")) {
-        const r = reg(ops, 0) orelse return cg.asmUnsupported(line);
-        if (r.reg != Reg.lr) return cg.asmUnsupported(line);
-        return e.ret();
+        if (ops.len != 1) return cg.asmUnsupported(line);
+        return e.raw(System.ret | (try cg.asmZr(ops, 0, .x, line)).zrEnc() << 5);
     }
     if (eql(u8, mnemonic, "br") or eql(u8, mnemonic, "blr")) {
-        const r = reg(ops, 0) orelse return cg.asmUnsupported(line);
-        return if (mnemonic[1] == 'r') e.br(r.reg) else e.blr(r.reg);
+        if (ops.len != 1) return cg.asmUnsupported(line);
+        const r = try cg.asmZr(ops, 0, .x, line);
+        return if (mnemonic[1] == 'r') e.br(r) else e.blr(r);
     }
     if (eql(u8, mnemonic, "b") or eql(u8, mnemonic, "bl")) {
+        if (ops.len != 1) return cg.asmUnsupported(line);
         const target: Encoder.Target = switch (ops[0]) {
             .label => |l| .{ .label = l },
             .sym => |s| if (s.off == 0) .{ .sym = s.key } else return cg.asmUnsupported(line),
@@ -6261,6 +6298,7 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
     if (eql(u8, mnemonic, "cbz") or eql(u8, mnemonic, "cbnz")) {
         const r = reg(ops, 0) orelse return cg.asmUnsupported(line);
         if (ops.len != 2 or ops[1] != .label) return cg.asmUnsupported(line);
+        if (r.reg == .sp) return cg.asmBadSp(line);
         return e.cbz(mnemonic.len == 4, r.width, r.reg, ops[1].label);
     }
     if (eql(u8, mnemonic, "tbz") or eql(u8, mnemonic, "tbnz")) {
@@ -6289,6 +6327,8 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
         switch (ops[1]) {
             .reg => |s| {
                 if (s.width != d.width) return cg.fail("inline assembly: 'mov' between an x and a w register: '{s}'", .{line});
+                // The one with sp is an add, in which register 31 is sp.
+                if ((d.reg == .sp and s.reg == .zr) or (d.reg == .zr and s.reg == .sp)) return cg.asmBadZr(line);
                 return e.mov(d.width, d.reg, s.reg);
             },
             .imm => |v| {
@@ -6302,12 +6342,14 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
                     const field = @as(u64, 0xffff) << @intCast(16 * k);
                     if (bits & ~field == 0 or inverse & ~field == 0) wide = true;
                 }
-                const mask = Encoder.bitmaskImm(d.width, bits) != null;
+                const mask = asmFits(d.width, v) and Encoder.bitmaskImm(d.width, bits) != null;
                 if (d.reg == .sp) {
                     if (!mask) return cg.fail("inline assembly: 'mov' to sp takes a bitmask immediate: '{s}'", .{line});
                     return e.logic(.orr, d.width, .sp, .zr, .{ .imm = bits });
                 }
                 if (!wide and !mask) return cg.fail("inline assembly: 'mov' takes an immediate that one instruction loads (sixteen bits at a multiple of 16, their inverse, or a bitmask); use 'movz' and 'movk': '{s}'", .{line});
+                // The bitmask form writes sp, not zr.
+                if (!wide and d.reg == .zr) return cg.asmBadZr(line);
                 return e.movImm(d.width, d.reg, bits);
             },
             else => return cg.asmUnsupported(line),
@@ -6389,40 +6431,42 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
     for (arith) |a| if (eql(u8, mnemonic, a[0])) {
         const d = reg(ops, 0) orelse return cg.asmUnsupported(line);
         const n = reg(ops, 1) orelse return cg.asmUnsupported(line);
-        if (ops.len < 3) return cg.asmUnsupported(line);
-        // The flag-setting forms write zr where the others write sp.
-        if (d.reg == .sp and (a[1] == .adds or a[1] == .subs)) return cg.asmBadSp(line);
-        return e.addSub(a[1], d.width, d.reg, n.reg, try cg.asmAddOperand(d.width, d.reg == .sp or n.reg == .sp, ops[2..], line));
+        if (ops.len < 3 or n.width != d.width) return cg.asmUnsupported(line);
+        return cg.asmAdd(a[1], d.width, d.reg, n.reg, ops[2..], line);
     };
     if (eql(u8, mnemonic, "cmp") or eql(u8, mnemonic, "cmn")) {
         const n = reg(ops, 0) orelse return cg.asmUnsupported(line);
         if (ops.len < 2) return cg.asmUnsupported(line);
-        const rhs = try cg.asmAddOperand(n.width, n.reg == .sp, ops[1..], line);
-        return if (mnemonic[2] == 'p') e.cmp(n.width, n.reg, rhs) else e.cmn(n.width, n.reg, rhs);
+        return cg.asmAdd(if (mnemonic[2] == 'p') .subs else .adds, n.width, .zr, n.reg, ops[1..], line);
     }
     if (eql(u8, mnemonic, "neg") or eql(u8, mnemonic, "negs")) {
         // sub(s) from zr, of a shifted register.
         const d = reg(ops, 0) orelse return cg.asmUnsupported(line);
         if (ops.len < 2 or ops[1] != .reg) return cg.asmUnsupported(line);
         if (d.reg == .sp) return cg.asmBadSp(line);
-        return e.addSub(if (mnemonic.len == 3) .sub else .subs, d.width, d.reg, .zr, try cg.asmAddOperand(d.width, false, ops[1..], line));
+        return cg.asmAdd(if (mnemonic.len == 3) .sub else .subs, d.width, d.reg, .zr, ops[1..], line);
     }
     if (std.meta.stringToEnum(Encoder.Shift, mnemonic)) |op| {
         const d = reg(ops, 0) orelse return cg.asmUnsupported(line);
-        const n = reg(ops, 1) orelse return cg.asmUnsupported(line);
         if (ops.len != 3) return cg.asmUnsupported(line);
+        if (d.reg == .sp) return cg.asmBadSp(line);
+        const n = try cg.asmZr(ops, 1, d.width, line);
         return switch (ops[2]) {
-            .reg => |m| e.shiftReg(op, d.width, d.reg, n.reg, m.reg),
-            .imm => |v| if (v >= 0 and v < d.width.bits()) e.shiftImm(op, d.width, d.reg, n.reg, @intCast(v)) else cg.asmUnsupported(line),
+            .reg => e.shiftReg(op, d.width, d.reg, n, try cg.asmZr(ops, 2, d.width, line)),
+            .imm => |v| if (v >= 0 and v < d.width.bits()) e.shiftImm(op, d.width, d.reg, n, @intCast(v)) else cg.asmUnsupported(line),
             else => cg.asmUnsupported(line),
         };
     }
     const extends = [_]struct { []const u8, Size, bool }{ .{ "uxtb", .byte, false }, .{ "uxth", .half, false }, .{ "uxtw", .word, false }, .{ "sxtb", .byte, true }, .{ "sxth", .half, true }, .{ "sxtw", .word, true } };
     for (extends) |x| if (eql(u8, mnemonic, x[0])) {
         const d = reg(ops, 0) orelse return cg.asmUnsupported(line);
-        const n = reg(ops, 1) orelse return cg.asmUnsupported(line);
         if (ops.len != 2) return cg.asmUnsupported(line);
-        return if (x[2]) e.sxt(x[1], d.width, d.reg, n.reg) else e.uxt(x[1], d.reg, n.reg);
+        if (d.reg == .sp) return cg.asmBadSp(line);
+        if (x[1] == .word and d.width == .w) return cg.asmUnsupported(line);
+        // LLVM reads an x source for the forms whose own operand is one.
+        const wide = d.width == .x and (x[2] or x[1] == .word) and ops[1] == .reg and ops[1].reg.width == .x;
+        const n = try cg.asmZr(ops, 1, if (wide) .x else .w, line);
+        return if (x[2]) e.sxt(x[1], d.width, d.reg, n) else e.uxt(x[1], d.reg, n);
     };
     const logic = [_]struct { []const u8, Encoder.LogicOp }{
         .{ "and", .@"and" }, .{ "orr", .orr }, .{ "eor", .eor }, .{ "ands", .ands },
@@ -6431,7 +6475,7 @@ fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: 
     for (logic) |l| if (eql(u8, mnemonic, l[0])) {
         const d = reg(ops, 0) orelse return cg.asmUnsupported(line);
         const n = reg(ops, 1) orelse return cg.asmUnsupported(line);
-        if (ops.len < 3) return cg.asmUnsupported(line);
+        if (ops.len < 3 or n.width != d.width) return cg.asmUnsupported(line);
         return cg.asmLogic(l[1], d.width, d.reg, n.reg, ops[2..], line);
     };
     if (eql(u8, mnemonic, "tst")) {

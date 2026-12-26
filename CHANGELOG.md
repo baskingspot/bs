@@ -26,6 +26,7 @@ Changes a user of bs notices, newest first, in the
 - A link that fails, as when the disk is full, is a compile error that names the output and the reason, also over `--listen=-`, and `-femit-bin=/dev/null` is refused instead of replacing the device.
 - An executable built after its `-fno-emit-bin` compilation, as `zig build` does after `zig build check`, links again when its code calls `@memmove`; it failed with `link failed: UndefinedSymbol`.
 - On aarch64, `build-obj` takes assembly with `b.eq`, `cbz` or `tbz` to a function of another object, and links such an object. The first stopped at `RelocationOverflow`.
+- aarch64 inline assembly refuses the operands that zig's assembler refuses, such as `cbz sp`, `br w1`, `mov sp, xzr`, `add x1, w2, #1` and `ldr x2, [x3]!`. bs encoded another instruction or crashed. It also takes `ret x9`, `add x0, x0, #0x5000` and `cmp x0, #-1`.
 
 ## [0.2.2] - 2026-12-25
 

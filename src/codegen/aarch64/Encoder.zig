@@ -1415,6 +1415,8 @@ pub const System = struct {
     pub const isb: u32 = 0xd5033fdf;
     /// `clrex` without an operand is `clrex #15`.
     pub const clrex: u32 = 0xd5033f5f;
+    /// `ret xn`: or in the register at bit 5.
+    pub const ret: u32 = 0xd65f0000;
     /// `dsb <option>`: or in the option (`Barrier`) at bit 8.
     pub const dsb: u32 = 0xd503309f;
     /// `mrs xt, tpidr_el0`: or in the register.
