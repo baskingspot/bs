@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
+//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
 //! Debug fills undefined memory with 0xaa, as upstream: small values with
 //! stores, large ones (here, past 128 bytes) with `rep stosb`, both for
 //! an undefined local and for `undefined` stored through a pointer. A
@@ -78,6 +78,30 @@ fn promoted() bool {
     return x == 0xaaaa_aaaa;
 }
 
+noinline fn small(n: usize) usize {
+    return n & 1;
+}
+
+/// A variable made undefined after its one value: behind a pointer, on one
+/// path, and at the end of an iteration whose next one reads it.
+fn undefinedAgain() bool {
+    var x: usize = small(three);
+    const p = &x;
+    p.* = undefined;
+    var o: ?u32 = @truncate(small(three));
+    if (yes) o = undefined;
+    var f: f64 = @floatFromInt(small(three));
+    if (yes) f = undefined;
+    var n: usize = small(three);
+    var sum: usize = 0;
+    for (0..2) |_| {
+        sum += n;
+        n = undefined;
+    }
+    return x == 0xaaaa_aaaa_aaaa_aaaa and o.? == 0xaaaa_aaaa and
+        @as(u64, @bitCast(f)) == 0xaaaa_aaaa_aaaa_aaaa and sum == 0xaaaa_aaaa_aaaa_aaab;
+}
+
 /// One field written, the whole struct read as bytes.
 fn structBytes() bool {
     const S = extern struct { a: u16, b: u16 };
@@ -152,6 +176,7 @@ fn main() callconv(.c) noreturn {
     rt.printInt(@intFromBool(onePath()));
     rt.printInt(@intFromBool(loopReadFirst()));
     rt.printInt(@intFromBool(promoted()));
+    rt.printInt(@intFromBool(undefinedAgain()));
     rt.printInt(@intFromBool(structBytes()));
     rt.printInt(@intFromBool(whole()));
     rt.printInt(@intFromBool(local(128)));

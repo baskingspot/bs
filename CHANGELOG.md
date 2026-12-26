@@ -17,6 +17,7 @@ Changes a user of bs notices, newest first, in the
 - A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.
 - `@import` and `@embedFile` take a path that leaves the module's directory and comes back, such as `../src/a.zig`, and an absolute one inside it. In `/`, bs also refused every ZON import and embedded file.
 - Errors name files without a leading `/` when bs runs in `/`, as in a container.
+- A local variable made `undefined` after its value reads as 0xaa bytes. When a function stored one value to it, as in `var x = f(); const p = &x; p.* = undefined; return a[p.*];`, bs read the old value.
 - A bounds or overflow check stays when the overflow bit it depends on was tested on only one path. After `p.v, p.o = @subWithOverflow(a, b); if (c) assert(p.o == 0);`, bs took `a - b` as not wrapped also where `c` was false, and `buf[p.v]` read past the end of `buf` without a panic.
 - A loop that waits for another thread, as in `while (true) if (s.ready.load(.acquire)) return s.data;`, reads `s.data` after the wait. When the function had read another field of `s` before the loop, bs read `s.data` before it too and returned the old value.
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.

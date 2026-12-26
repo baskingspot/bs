@@ -1453,7 +1453,8 @@ registers.
   store to the variable lies inside the load's interval (`Live.share`).
 - **Forwarded variables.** A `*const` alloc stored once, and a `var` whose one
   store of a value dominates every load, is not emitted: each load is the
-  stored value (`Live.fwd`) and shares its home. A backend pass that has a
+  stored value (`Live.fwd`) and shares its home. A store of `undefined` that a
+  load may read keeps the variable, so that Debug shows the 0xaa. A backend pass that has a
   later instruction read a load lengthens the value's interval, not the load's.
 - **Coalescing.** A result may take the register of an operand that dies there
   (`Live.tie`). A value whose only use stores it to a promoted variable, or is

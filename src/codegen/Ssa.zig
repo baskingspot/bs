@@ -841,8 +841,8 @@ pub fn liveness(f: *Ssa, gpa: Allocator, ir: *const Ir, ctx: anytype) Allocator.
 ///   loads in the layout, and, for a variable, dominates them, is not
 ///   emitted, nor are its stores; each load is that value (`Live.fwd`).
 ///   A `*const` alloc's store dominates its loads by Sema's scoping. A
-///   variable may also be stored undefined; a load the value's store does
-///   not dominate keeps it a variable.
+///   load that may read a store of undefined, one after the value's or on
+///   another path, keeps the alloc: Debug shows its 0xaa.
 /// With inline assembly only pass 2 runs. `ctx.inGpr(ty)` says whether
 /// an overflow operation on `ty` runs in general-purpose registers.
 pub fn plan(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool, ctx: anytype) Allocator.Error!void {
@@ -969,7 +969,6 @@ pub fn plan(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool, ctx: 
                     const bin = datas[i].bin_op;
                     const v = @backingInt(bin.lhs.toIndex() orelse continue);
                     if (count[v] != no_tie and bin.rhs != bin.lhs) count[v] -%= 1;
-                    // An undefined value may be any, such as the one stored.
                     const undef = if (bin.rhs.toInterned()) |c| ip.keyTag(c) == .undef else false;
                     if (count[v] != no_tie and !undef) fwd[v] = if (fwd[v] == no_tie and bin.rhs.toIndex() != null) i else no_fwd;
                     if (count[v] != no_tie and undef) try f.var_undefs.append(gpa, i);
@@ -1005,6 +1004,19 @@ pub fn plan(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool, ctx: 
         if (Type.ptrInfo(ip, datas[v].ty).flags.is_const) continue;
         if (doms == null) doms = try f.dominators(gpa, ir);
         if (!doms.?.dominates(valueIndex(def[fwd[v]]), valueIndex(def[l]))) fwd[v] = no_fwd;
+    }
+    // Nor may an undefined value replace the one stored before a load:
+    // `deadFills` leaves such a store, and one the value's store dominates
+    // is no variable's `= undefined` before its first value.
+    for (f.var_undefs.items) |st| {
+        const v = @backingInt(datas[st].bin_op.lhs.toIndex().?);
+        if (fwd[v] >= no_fwd) continue;
+        if (!Type.ptrInfo(ip, datas[v].ty).flags.is_const) {
+            if (def[st] < def[fwd[v]]) continue;
+            if (doms == null) doms = try f.dominators(gpa, ir);
+            if (!doms.?.dominates(valueIndex(def[fwd[v]]), valueIndex(def[st]))) continue;
+        }
+        fwd[v] = no_fwd;
     }
     // A candidate whose every use is a load or a store's address is
     // forwarded or promoted (see `plan`).
