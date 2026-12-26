@@ -911,7 +911,7 @@ fn addLinked(b: *std.Build, bs: *std.Build.Step.Compile, compile: *std.Build.Ste
     else if (std.mem.eql(u8, name, "copy.c") or std.mem.eql(u8, name, "shared_user.c"))
         // Another module's data without the GOT, which the executable must
         // copy. Clang compiles so only for musl.
-        &.{ "-target", if (aarch64) "aarch64-linux-musl" else "x86_64-linux-musl", "-fno-PIC" }
+        if (aarch64) &.{ "-target", "aarch64-linux-musl", "-fno-PIC", "-mtls-size=32" } else &.{ "-target", "x86_64-linux-musl", "-fno-PIC" }
     else if (std.mem.eql(u8, name, "asm_cpp.S"))
         &.{"-DASM_EXTRA=100"}
     else if (std.mem.eql(u8, name, "trace.c"))

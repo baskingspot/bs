@@ -2963,20 +2963,20 @@ noinline fn aarch64Reloc(a: *const Atom, r: Atom.Reloc, dst: []u8, p_base: u64, 
             break :v a64.patchImm12(insn, @truncate(off >> 12));
         },
         .aarch64_tprel_g1, .aarch64_tprel_g0_nc => v: {
-            // movz or movk, x
-            if (insn & 0xdf800000 != 0xd2800000 or s < tls.start or s >= tls.end) return invalidReloc(a, diag);
+            // movz or movk, x. LLVM's assembler writes a movn, for the
+            // linker to choose by the sign.
+            const mov = insn | 1 << 30;
+            if (mov & 0xdf800000 != 0xd2800000 or s < tls.start or s >= tls.end) return invalidReloc(a, diag);
             const off = target -% tls.tp;
-            if (r.info.kind == .aarch64_tprel_g0_nc) break :v (insn & ~@as(u32, 0xffff << 5)) | @as(u32, @truncate(off & 0xffff)) << 5;
+            if (r.info.kind == .aarch64_tprel_g0_nc) break :v (mov & ~@as(u32, 0xffff << 5)) | @as(u32, @truncate(off & 0xffff)) << 5;
             if (off >= 1 << 32) return overflow(a, r, diag);
-            break :v (insn & ~@as(u32, 0xffff << 5)) | @as(u32, @truncate(off >> 16)) << 5;
+            break :v (mov & ~@as(u32, 0xffff << 5)) | @as(u32, @truncate(off >> 16)) << 5;
         },
         else => unreachable,
     };
     std.mem.writeInt(u32, f, v, .little);
 }
 
-/// Whether `a` holds an absolute address, which a position-independent
-/// image's loader must write.
 /// The dynamic relocation type of a relocation against an export, or null
 /// for another kind.
 fn symType(kind: Atom.Reloc.Kind) ?u32 {
@@ -3000,6 +3000,8 @@ fn listedAtom(a: *const Atom) bool {
     return a.name.len > 0 and a.name[0] != '.';
 }
 
+/// Whether `a` holds an absolute address, which a position-independent
+/// image's loader must write.
 fn hasAbs(a: *const Atom) bool {
     for (a.relocs) |r| switch (r.info.kind) {
         .x86_64_abs64, .x86_64_abs64_sym, .x86_64_tpoff64, .x86_64_tpoff64_sym, .aarch64_abs64, .aarch64_abs64_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym, .aarch64_tprel64, .aarch64_tprel64_sym => return true,
