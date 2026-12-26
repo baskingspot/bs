@@ -39,6 +39,7 @@ Changes a user of bs notices, newest first, in the
 ### Changed
 
 - On x86_64, `@sqrt`, `@floatFromInt` and a cast between `f32` and `f64` no longer wait for the loop iteration before. A loop that converts an array of `u32` to `f64` runs 3 times as fast.
+- On x86_64 CPUs with SSE4.1, `@floor`, `@ceil` and `@trunc` of `f32` and `f64` are one instruction, not a call. A loop over them runs 5 times as fast.
 
 ## [0.2.2] - 2026-12-25
 

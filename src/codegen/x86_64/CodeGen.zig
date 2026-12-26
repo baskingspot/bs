@@ -2684,6 +2684,12 @@ pub fn clobbers(cg: *CodeGen, inst: Inst.Index) bool {
     };
 }
 
+/// Whether `@floor`, `@ceil` and `@trunc` of a `ty` are one instruction,
+/// SSE4.1's, rather than a call.
+fn roundsInline(cg: *CodeGen, ty: Index) bool {
+    return cg.sseType(ty) != null and cg.emit.zcu.cpu.has(.x86, .sse4_1);
+}
+
 /// Whether the lowering of value `inst`, whose result is in memory or
 /// which has none, only moves bytes through rax, xmm0 and `scratch_regs`:
 /// a copy of up to `copy_inline_max` bytes, or a fill of up to 128. Wide
@@ -4176,6 +4182,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
     // register (`setXmm`) or a GPR (`setResult`), without calls.
     switch (tag) {
         .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .neg_float, .abs_float, .sqrt => return if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) .float else .none,
+        .floor, .ceil, .trunc_float => return if (cg.roundsInline(cg.typeOf(data.un_op))) .float else .none,
         .float_cast => return if (cg.inFloat(data.ty_op.ty) and cg.inFloat(cg.typeOf(data.ty_op.operand))) .float else .none,
         .float_from_int => return if (cg.inFloat(data.ty_op.ty) and Type.intInfo(cg.ip, cg.typeOf(data.ty_op.operand)).bits <= 64) .float else .none,
         .int_from_float => return if (cg.truncatesInline(data)) .gpr else .none,
@@ -9087,6 +9094,21 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
                 const from = try cg.xmmOperand(operand, .xmm1);
                 try cg.clearXmm(d, from);
                 try cg.e.sse(.sqrt, ft, d, from);
+                return cg.setXmm(inst, ty, d);
+            };
+            const mode: ?u8 = switch (tag) {
+                .floor => 1,
+                .ceil => 2,
+                .trunc_float => 3,
+                else => null,
+            };
+            if (mode) |m| if (cg.roundsInline(ty)) {
+                // roundss or roundsd, without the precision exception (8).
+                const ft = cg.sseType(ty).?;
+                const d = cg.destXmm(inst);
+                const from = try cg.xmmOperand(operand, .xmm1);
+                try cg.clearXmm(d, from);
+                try cg.e.pint3a(if (ft == .f32) 0x0a else 0x0b, d, from, m | 8);
                 return cg.setXmm(inst, ty, d);
             };
             const dst = try cg.resultMem(inst, ty) orelse return;

@@ -1072,8 +1072,9 @@ pub fn pint38(e: *Encoder, op: PackedOp38, dst: Xmm, src: XmmRm) !void {
     try e.modRm(.{ .op16 = true }, &.{ 0x0f, 0x38, @backingInt(op) }, @backingInt(dst), rmXmm(src), 0);
 }
 
-/// The 66 0f 3a xx ib encoding: `aeskeygenassist` (0xdf) and `pclmulqdq`
-/// (0x44), for CPUs that have them (`-mcpu`).
+/// The 66 0f 3a xx ib encoding: `roundss` (0x0a) and `roundsd` (0x0b) of
+/// SSE4.1, `aeskeygenassist` (0xdf) and `pclmulqdq` (0x44), for CPUs that
+/// have them (`-mcpu`).
 pub fn pint3a(e: *Encoder, opcode: u8, dst: Xmm, src: XmmRm, imm: u8) !void {
     try e.reserve();
     try e.modRm(.{ .op16 = true }, &.{ 0x0f, 0x3a, opcode }, @backingInt(dst), rmXmm(src), 1);
