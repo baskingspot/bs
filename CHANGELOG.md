@@ -103,8 +103,6 @@ Changes a user of bs notices, newest first, in the
 - A program with an array of over a billion elements, such as `var a: [1 << 30]u8 = @splat(0)`, fails with `OutOfMemory` where bs has no memory for it. bs overwrote its own memory and crashed.
 - A constant pointer 2 GiB or more into a variable, such as `&a[1 << 31]`, is an error. bs crashed.
 - Container-level assembly takes `.balign 256` and larger powers of two, up to 32768, which exception vectors need. bs said `bad alignment`.
-- A branch on an `undefined` bool or optional goes the way it does with zig: the bool is false, and a `?u8` is not null, as larger optionals already were. Tests that set only some fields of a struct crashed with bs and passed with zig.
-- `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 - An `@import` of a file that does not exist no longer hides syntax errors, undeclared identifiers and unused variables of the files that do. bs named only the missing file, zig both.
 - Errors about an operand of a builtin such as `@memset`, `@sizeOf`, `@field`, `@max` or `@extern`, about the type of a local variable and about a missing `return` in an inlined or comptime call are at the operand, the type and the return type, as in zig. For `@memset(to, x)` with a wrong `x`, bs also proposed the fix `@intCast(@memset(to, x))`.
 - `bs build-obj` takes objects of LLVM with a call graph profile (`-fprofile-use`), and leaves the profile out as zig does.
