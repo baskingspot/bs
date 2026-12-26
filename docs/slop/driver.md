@@ -52,9 +52,9 @@ Start a process, or read and write files, only when nothing in memory can catch 
 
 `just test` runs these two, the unit tests and the default suite, and prints its slowest steps. In CI it also runs `zig build test-tools`, as `just ci` does: bs compiles upstream's build runner and translate-c, and they run.
 
-`test/runner.zig` runs the unit and compile tests, a process per CPU, and prints only failures and what those tests wrote. A test that crashes fails alone. `BS_TEST_TIMES=1` lists the slowest tests. After an edit to bs, an installed bs v0.2.2 builds and runs `just test` in 22 s on a 4-core orb and `just unit` in 7 s (2026-12-24).
+`test/runner.zig` runs the unit and compile tests, a process per CPU, and prints only failures and what those tests wrote. A test that crashes fails alone. `BS_TEST_TIMES=1` lists the slowest tests. After an edit to bs, an installed bs v0.2.3 builds and runs `just test` in 22 s on a 4-core orb and `just unit` in 7 s (2026-12-24).
 
-An installed bs builds all of it when there is one (owner, 2026-12-24): after an edit, bs v0.2.2 compiles a Debug bs in 0.1 s and zig in 10 s, and the code runs two to three times as fast. `.agents/setup` and the dev shell (`nix/bs.nix`) install the same pinned release. CI builds with zig, so a bs that miscompiles bs hides nothing there, and a run that fails under bs names the zig command to compare with. The bs in this checkout is the one under test and never the builder.
+An installed bs builds all of it when there is one (owner, 2026-12-24): after an edit, bs v0.2.3 compiles a Debug bs in 0.1 s and zig in 10 s, and the code runs two to three times as fast. `.agents/setup` and the dev shell (`nix/bs.nix`) install the same pinned release. CI builds with zig, so a bs that miscompiles bs hides nothing there, and a run that fails under bs names the zig command to compare with. The bs in this checkout is the one under test and never the builder.
 
 These run on their own:
 
