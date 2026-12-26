@@ -871,6 +871,9 @@ fn valid(d: *const Atom.Debug, size: u64) bool {
         if (inl.file > n_files or inl.low > inl.high or inl.high > size) return false;
         if (inl.unit != Atom.Debug.Inline.inherit and inl.unit > n_units) return false;
         if (inl.name_off > d.inline_names.len or inl.name_len > d.inline_names.len - inl.name_off) return false;
+        // A call lies in its parent's code, where readers look for it. A
+        // debug build of bs says so; a release links the program.
+        if (std.debug.runtime_safety and k > 0 and inl.parent < k and (inl.low < d.inlines[inl.parent].low or inl.high > d.inlines[inl.parent].high)) return false;
         // Preorder: the parent is the previous entry or one of its
         // ancestors.
         if (k == 0) {
