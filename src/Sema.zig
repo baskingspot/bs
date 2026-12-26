@@ -10703,7 +10703,8 @@ const PeerStrategy = enum {
             .error_set => .error_set,
             .error_union => .error_union,
             .enum_literal, .@"enum", .@"union" => .enum_or_union,
-            .tuple => .tuple,
+            // An anonymous struct is one type per place, as a declared struct.
+            .tuple => if (Type.isTuple(ip, ty)) .tuple else .exact,
             .@"fn" => .func,
             else => .exact,
         };

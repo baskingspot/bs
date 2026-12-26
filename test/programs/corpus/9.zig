@@ -7165,3 +7165,30 @@ pub const case_5741 = .{ struct {
         return 7 + text[text.len];
     }
 }.start, 7 };
+
+/// A struct literal of run-time values without a type, joined with `null`, an
+/// error, or the literal of another turn of the same place.
+pub const case_5742 = .{ struct {
+    var n: u32 = 3;
+    noinline fn get() u32 {
+        return n;
+    }
+    pub fn start() u8 {
+        const a = get();
+        const x = if (a > 2) .{ .a = a, .b = @as(u8, 2) } else null;
+        if (x) |v| if (v.a != 3 or v.b != 2) return 1;
+        const y = switch (a) {
+            3 => .{ .r = a },
+            4 => null,
+            else => return 2,
+        };
+        if (y.?.r != 3) return 3;
+        const z = for (0..3) |i| {
+            if (i == 1) break .{ .i = i, .a = a };
+        } else null;
+        if (z.?.i != 1) return 4;
+        const f = if (a > 2) .{ .a = a } else error.Bad;
+        if ((f catch return 5).a != 3) return 6;
+        return 42;
+    }
+}.start, 42 };
