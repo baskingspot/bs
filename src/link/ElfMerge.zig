@@ -181,6 +181,16 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
         }
     }
 
+    // The null section, the groups, the contents and their relocations, and
+    // the symbol and string tables. Symbols name a section by 16 bits.
+    var n_sections = 1 + kept_groups.items.len + outs.items.len + 3;
+    for (outs.items) |out| {
+        n_sections += for (out.pieces.items) |p| {
+            if (objects[p.object].rela_of[p.section] != 0) break 1;
+        } else 0;
+    }
+    if (n_sections >= elf.SHN_LORESERVE) return unsupported("the {d} sections of the output are too many", arena, diag, .{n_sections});
+
     // Symbols: section symbols, locals, then globals.
     var locals: std.ArrayList(elf.Elf64_Sym) = .empty;
     var strtab: std.ArrayList(u8) = .empty;
@@ -345,7 +355,6 @@ fn write(
     var n_rela: usize = 0;
     for (outs) |o| n_rela += @intFromBool(o.relas.items.len != 0);
     const n_sections = 1 + n_groups + outs.len + n_rela + 3;
-    if (n_sections >= elf.SHN_LORESERVE) return error.UnsupportedObject;
     const symtab_index = n_sections - 3;
     var shstrtab: std.ArrayList(u8) = .empty;
     try shstrtab.append(arena, 0);
@@ -363,14 +372,18 @@ fn write(
             next += 1;
         }
     }
-    const group_bytes = try arena.alloc([]u8, n_groups);
-    for (groups, group_bytes, 0..) |g, *gb, gi| {
-        var words: std.ArrayList(u32) = .empty;
+    const group_words = try arena.alloc(std.ArrayList(u32), n_groups);
+    for (group_words) |*words| {
+        words.* = .empty;
         try words.append(arena, elf.GRP_COMDAT);
-        for (outs, 0..) |o, i| if (o.group == gi) {
-            try words.append(arena, @intCast(sectionIndex(n_groups, @intCast(i))));
-            if (rela_index[i] != 0) try words.append(arena, rela_index[i]);
-        };
+    }
+    for (outs, rela_index, 0..) |o, rela, i| if (o.group != no_group) {
+        const words = &group_words[o.group];
+        try words.append(arena, @intCast(sectionIndex(n_groups, @intCast(i))));
+        if (rela != 0) try words.append(arena, rela);
+    };
+    const group_bytes = try arena.alloc([]u8, n_groups);
+    for (groups, group_bytes, group_words, 0..) |g, *gb, words, gi| {
         gb.* = std.mem.sliceAsBytes(words.items);
         const o = &objects[g.object];
         const words_in = std.mem.bytesAsSlice(u32, o.bytes[@intCast(o.shdrs[g.section].sh_offset)..][0..4]);
@@ -384,7 +397,11 @@ fn write(
             .sh_offset = 0,
             .sh_size = gb.len,
             .sh_link = @intCast(symtab_index),
-            .sh_info = if (sig & (1 << 31) != 0) first_global + (sig & ~@as(u32, 1 << 31)) else if (sig != 0) sig else 1 + @as(u32, @intCast(sectionOfGroup(outs, gi))),
+            .sh_info = if (sig & (1 << 31) != 0) first_global + (sig & ~@as(u32, 1 << 31)) else if (sig != 0)
+                sig
+                // Its first section's symbol, when the signature was a
+                // section symbol.
+            else if (words.items.len > 1) words.items[1] - @as(u32, @intCast(n_groups)) else 1,
             .sh_addralign = 4,
             .sh_entsize = 4,
         };
@@ -528,13 +545,6 @@ fn write(
     @memcpy(out[@intCast(shdrs[symtab_index + 2].sh_offset)..][0..shstrtab.items.len], shstrtab.items);
     @memcpy(out[@intCast(shoff)..][0 .. n_sections * @sizeOf(elf.Elf64_Shdr)], std.mem.sliceAsBytes(shdrs));
     return out;
-}
-
-/// The first output section of group `gi`, whose section symbol stands
-/// for a signature that was a dropped section's symbol.
-fn sectionOfGroup(outs: []const OutSection, gi: usize) usize {
-    for (outs, 0..) |o, i| if (o.group == gi) return i;
-    return 0;
 }
 
 /// Whether input section `sh` is content the output keeps.

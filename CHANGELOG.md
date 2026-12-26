@@ -65,7 +65,7 @@ Changes a user of bs notices, newest first, in the
 - bs builds again when a response file (`bs build-exe @args`) has changed. It kept the program built with the old arguments. `bs run @args` with the program's arguments in the file no longer panics.
 - On aarch64, a C struct of floats with a member of no bytes, such as `struct { float a; struct {} b; }` or `struct { int a[0]; float b; }`, goes in the registers where C has it.
 - `build-obj` and `build-lib` of C objects keep a common symbol (`int x;` with `-fcommon`) over a weak definition of the same name, as a link does.
-- `build-obj` of a damaged object is an error where some crashed bs, and so is one of objects with REL or CREL relocations, which bs left out. An object whose `.eh_frame` has an entry that names no CIE is an error too, as with lld, and one with an `R_X86_64_NONE` relocation at the end of a section links.
+- `build-obj` of a damaged object is an error where some crashed bs, and so is one of objects with REL or CREL relocations, which bs left out. An object whose `.eh_frame` has an entry that names no CIE is an error too, as with lld, and an output with more sections than bs can number is an error instead of a crash. An object with an `R_X86_64_NONE` relocation at the end of a section links.
 - `build-obj` of large C and C++ objects no longer takes time that grows with the square of their functions.
 - On macOS, linking a C++ object with many functions that have destructors to run takes time in proportion to them. It grew with their square.
 - `build-obj` of C objects with compressed debug info (`-gz`) gives an object that links and whose line numbers are right.
