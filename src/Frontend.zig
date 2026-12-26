@@ -146,7 +146,7 @@ pub const Module = struct {
     };
 };
 
-fn safeMode(o: std.lang.Optimize) bool {
+pub fn safeMode(o: std.lang.Optimize) bool {
     return o == .debug or o == .safe;
 }
 

@@ -5406,12 +5406,14 @@ analyzing everything.
 - *The donor key* (`donorKey`): the store seed (bs and the target, with the
   options that change code but no node's key, `cacheTarget`: `-ffuzz`,
   `-mcpu`, `-fno-builtin`, the backend, modules' own modes), the
-  std directory, and the options Zcu reads without recording a dependency
-  (`-fsingle-threaded`, which decides whether declarations are
-  threadlocal, test filters, and the root module's `-M` name, which
-  `@src()` and messages show while its files are keyed `=root:` or
-  `=main:` in every compilation), the glibc version of `-lc`, `-Mstd=`,
-  `-fentry=`, whether the build links an object,
+  std directory, and the options that analysis and CodeGen read without
+  recording a dependency (`compilation.donorOptions`): `-fsingle-threaded`,
+  which decides whether declarations are threadlocal, test filters,
+  `-Mstd=`, `-fentry=`, the libraries an `extern` may name (`-lc` with its
+  glibc version, `-lc++`, `-lunwind`), whether Sema adds safety checks, the
+  root module's `-M` name, which `@src()` and messages show while its files
+  are keyed `=root:` or `=main:` in every compilation, whether the build
+  links an object,
   which CodeGen reads (an object imports what it does not define), and
   whether a test build tests std itself (`bs test <lib>/std/std.zig`,
   `Frontend.testsStd`). Only the module under test has tests among its
@@ -5421,8 +5423,13 @@ analyzing everything.
   it green would record a graph that misses the container's tests
   (`BS_CACHE_CHECK` reports them as not reached).
   Everything else (the builtin module, root and modules, every file) is
-  an input the replay checks. An option that changes code without changing
-  builtin.zig must join the donor key or the store seed.
+  an input the replay checks. `donorOptions` switches over every field of
+  `options.Options`, so a new option does not compile until it is hashed
+  or listed as one that a donor need not share.
+  What the link inputs define is not in the key either: where a donor
+  linked others, units that refer to external symbols are analyzed again
+  (`Replay.other_inputs`), since code reaches a thread-local of an object
+  and one of a library differently (`Emit.tlsTarget`).
 - *Choosing.* `useDonor` runs after the frontend: among the donors of
   this compilation's key, it takes the one whose builtin module is this
   build's, then one it can replay lazily (below), then the program's own
@@ -6347,7 +6354,7 @@ follow from the names and the glibc version, so a relink
 numbered link (`Elf.Symbols.dynamic_imports`; the i-th import's address-table
 entry is `import_tag + i`). A relink without CodeGen reads abilists (0.6 ms).
 `Job.compile_args` gains `--bs-glibc=<version>`, so the compilation key covers
-the native version, and `donorKey` hashes it, because CodeGen resolves the
+the native version, and the donor key has it, because CodeGen resolves the
 names glibc defines to imports. The store seed does not need it: store entries
 match by their atoms' hashes.
 
@@ -7612,9 +7619,5 @@ the choice instead of failing:
 
 ## Known defects
 
-- The donor key leaves out `-lc`, `-lc++` and `-lunwind`, so a first build
-  that replays a donor can accept `extern "c++"` without `-lc++`, or report an
-  undefined symbol instead of the missing option ("Edit builds: replaying
-  cached results").
 - An error in an edit build has no `ref:` frame for a caller loaded from the
   cache ("The diagnostic record").

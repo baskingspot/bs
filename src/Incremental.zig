@@ -234,10 +234,9 @@ link_error: ?[]const u8 = null,
 
 /// Opens and locks the directory of the compilation that `args` (the
 /// command line after `bs`) describes, run from the current directory.
-/// `zig_lib_dir` is the std that compilation uses; `root_name` is
-/// `Frontend.Options.root_name`; `tests_std` is whether it tests the std
-/// module itself (`Frontend.testsStd`).
-pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, root_name: []const u8, tests_std: bool, target: []const u8, timing: bool) !Incremental {
+/// `zig_lib_dir` is the std that compilation uses; `donor_options` is
+/// `compilation.donorOptions`.
+pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, donor_options: u64, target: []const u8, timing: bool) !Incremental {
     const build_start = Io.Clock.real.now(io);
     const store_seed, const key = try compilationKey(gpa, io, args, zig_lib_dir, target);
 
@@ -259,7 +258,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .store_seed = store_seed,
         .base_store_seed = store_seed,
         .donor_key = undefined,
-        .base_donor_key = try donorKey(gpa, io, store_seed, zig_lib_dir, root_name, tests_std, args),
+        .base_donor_key = try donorKey(gpa, io, store_seed, zig_lib_dir, donor_options),
         .donor_tag_seed = donorTagSeed(args),
         .arch = if (std.mem.startsWith(u8, target, "aarch64")) .aarch64 else .x86_64,
         .build_start = build_start,
@@ -641,6 +640,12 @@ fn donorSharesLinkInputs(inc: *const Incremental, m: *const Manifest) !bool {
         } else return false;
     }
     return links == inc.link_objects.len and !try inc.linkInputsChanged(m);
+}
+
+fn linksInputs(m: *const Manifest) bool {
+    return for (0..m.inputCount()) |i| {
+        if (isLinkInput(m.inputKey(@intCast(i)))) break true;
+    } else false;
 }
 
 /// The file in the compilation's directory that holds the stat the last
@@ -1780,8 +1785,9 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // Nor does it follow a donor of another kind of output: its log would
     // keep that kind, and an object may leave symbols undefined that an
     // executable's link must report.
-    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and (inc.own_mem_fixed or @as(u2, @bitCast(inc.own_mem)) == 0) and
-        (!has_inputs or (!inc.link_objects_pending and if (inc.donor == null) !try inc.linkInputsChanged(m) else try inc.donorSharesLinkInputs(m)));
+    const other_inputs = inc.donor != null and (has_inputs or linksInputs(m)) and !try inc.donorSharesLinkInputs(m);
+    const lazy = !rebound and !other_inputs and mode == .lazy and inc.prev.?.output == inc.output and (inc.own_mem_fixed or @as(u2, @bitCast(inc.own_mem)) == 0) and
+        (!has_inputs or (!inc.link_objects_pending and (inc.donor != null or !try inc.linkInputsChanged(m))));
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -1790,6 +1796,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
         },
     };
     if (r.eager_why) |why| if (inc.timing) print("cache: replaying the donor eagerly: {s}\n", .{why});
+    r.other_inputs = other_inputs;
     r.check = inc.check;
     r.timing = inc.timing;
     inc.replay = r;
@@ -1817,30 +1824,14 @@ const donor_renew_ns = std.time.ns_per_hour;
 
 /// What another compilation must share with this one for its graph to be
 /// replayed here, beyond what the graph checks itself (inputs and
-/// red-green): bs and the target (`store_seed`), the std, and options
-/// Zcu reads without recording a dependency: `-fsingle-threaded` (whether
-/// declarations are threadlocal), test filters (which tests exist), the
-/// root module's `-M` name (`Frontend.displayName`: `@src()` and messages
-/// show it; the root module's own name, which keys its files, is the same
-/// in every compilation so that `@import("root")` carries over), and
-/// whether the build links an object (`build-obj`, `build-lib`), whose
-/// code CodeGen generates differently: a symbol the build does not export
-/// is an import, not compiler_rt's; the glibc a `-lc` executable links,
-/// for the same reason; the entry point's name (`-fentry=`), which Emit
-/// resolves once; and whether a test build tests std itself
-/// (`tests_std`): only the module under test has tests among its roots,
-/// so that decides which of std's containers have effects
-/// (`Sema.noteEffects`), and a donor's unit that evaluated one without
-/// them has no `effects` reference to its namespace, through which the
-/// recorded graph reaches the container's tests.
+/// red-green): bs and the target (`store_seed`), the std, and options that
+/// analysis and CodeGen read without recording a dependency
+/// (`compilation.donorOptions`).
 /// The builtin module is an input, so a donor whose builtin differs is
 /// valid, but loses most of std; `useDonor` ranks those last.
-fn donorKey(gpa: Allocator, io: Io, store_seed: Hash, zig_lib_dir: []const u8, root_name: []const u8, tests_std: bool, args: []const []const u8) !Hash {
-    var h: std.hash.Wyhash = .init(0x646f6e6f72);
+fn donorKey(gpa: Allocator, io: Io, store_seed: Hash, zig_lib_dir: []const u8, donor_options: u64) !Hash {
+    var h: std.hash.Wyhash = .init(donor_options);
     h.update(std.mem.asBytes(&store_seed));
-    h.update(root_name);
-    h.update("\x00");
-    if (tests_std) h.update("tests std\x00");
     // Resolved: `--zig-lib-dir zig-lib` names another std in another
     // directory.
     if (Io.Dir.cwd().realPathFileAlloc(io, zig_lib_dir, gpa)) |lib| {
@@ -1850,37 +1841,6 @@ fn donorKey(gpa: Allocator, io: Io, store_seed: Hash, zig_lib_dir: []const u8, r
         error.OutOfMemory => return error.OutOfMemory,
         else => h.update(zig_lib_dir),
     }
-    var single_threaded = false;
-    var object = false;
-    for (args, 0..) |a, i| {
-        if (i == 0 and (std.mem.eql(u8, a, "build-obj") or std.mem.eql(u8, a, "build-lib"))) object = true;
-        if (std.mem.eql(u8, a, "-fsingle-threaded")) single_threaded = true;
-        if (std.mem.eql(u8, a, "-fno-single-threaded")) single_threaded = false;
-        if (std.mem.eql(u8, a, "--test-filter") and i + 1 < args.len) {
-            h.update("\x00filter\x00");
-            h.update(args[i + 1]);
-        }
-        // Another std for the whole compilation (`Frontend.init`).
-        if (std.mem.startsWith(u8, a, "-Mstd=")) {
-            h.update("\x00std\x00");
-            h.update(a);
-        }
-        // -lc and its glibc version (`Job.compile_args`): CodeGen resolves
-        // names glibc defines to imports instead of compiler_rt
-        // (`Emit.exportTarget`).
-        if (std.mem.startsWith(u8, a, "--bs-glibc=")) {
-            h.update("\x00glibc\x00");
-            h.update(a);
-        }
-        // -fentry=: Emit picks the entry once, and an edit build that
-        // changes nothing links the manifest's.
-        if (std.mem.startsWith(u8, a, "-fentry=")) {
-            h.update("\x00entry\x00");
-            h.update(a);
-        }
-    }
-    h.update(if (single_threaded) "\x00st" else "\x00mt");
-    h.update(if (object) "\x00obj" else "\x00exe");
     return cache.hash(3, std.mem.asBytes(&h.final()));
 }
 
@@ -5395,7 +5355,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
         if (n.tag == .link or n.key == test_functions_key) continue;
         if (seen.isSet(i)) continue;
         // Never loaded, whatever reaches it (`Replay.greenNode`).
-        if (hasRef(m, i, .analyze) or hasRef(m, i, .exports)) continue;
+        if (if (inc.replay) |rp| rp.neverLoads(i) else hasRef(m, i, .analyze) or hasRef(m, i, .exports)) continue;
         missed += 1;
         if (missed > 10) continue;
         // Name it by its unit, if it is one.

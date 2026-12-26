@@ -92,6 +92,113 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
     return s.items;
 }
 
+/// Hashes the options that decide what analysis and CodeGen make while
+/// nothing records that they did, which a donor must share
+/// (`Incremental.donorKey`). An option not placed here does not compile.
+/// `tests_std` is whether a test build tests std itself: only the module
+/// under test has tests among its roots, so that decides which of std's
+/// containers have effects (`Sema.noteEffects`), and a donor's unit that
+/// evaluated one without them has no `effects` reference to its namespace,
+/// through which the recorded graph reaches the container's tests.
+fn donorOptions(opts: *const options.Options, tests_std: bool) u64 {
+    @setEvalBranchQuota(10_000);
+    const Field = std.meta.FieldEnum(options.Options);
+    var h: std.hash.Wyhash = .init(@intFromBool(tests_std));
+    inline for (@typeInfo(options.Options).@"struct".field_names) |name| {
+        const value = @field(opts, name);
+        switch (@field(Field, name)) {
+            // Whether declarations are threadlocal, which tests there are,
+            // the entry point, which Emit resolves once, and which
+            // libraries an `extern` may name. `@src()` and messages show
+            // the root module's name.
+            .single_threaded,
+            .test_filters,
+            .entry,
+            .link_libc,
+            .link_libcpp,
+            .link_libunwind,
+            .musl,
+            .root_name,
+            => std.hash.autoHashStrat(&h, value, .DeepRecursive),
+            // CodeGen imports what glibc defines (`Emit.exportTarget`).
+            .glibc_version => if (opts.link_libc) std.hash.autoHashStrat(&h, value, .DeepRecursive),
+            // An object imports what it does not define, compiler_rt's
+            // functions too.
+            .command => h.update(&.{@intFromBool(value.isObj() or value == .build_lib)}),
+            // Whether Sema adds safety checks.
+            .optimize => h.update(&.{@intFromBool(Frontend.safeMode(value))}),
+            // Another std for the whole compilation (`Frontend.init`).
+            .modules => for (value) |m| if (std.mem.eql(u8, m.name, "std")) h.update(m.path),
+            // The store seed has them (`cacheTarget`).
+            .bs_target, .cpu, .fuzz, .root_fuzz, .error_tracing, .no_builtin, .use_llvm => {},
+            // `donorKey` has the directory they name.
+            .zig_lib_dir => {},
+            // Only builtin, or which files there are and what they are
+            // named: a donor's inputs.
+            .root_src_path,
+            .root_dir,
+            .root_deps,
+            .test_runner,
+            .target,
+            .linux,
+            .native_os,
+            .macos_version,
+            .strip,
+            .valgrind,
+            .unwind_tables,
+            .c_root,
+            .sanitize_c_full,
+            => {},
+            // Such builds do not use the cache (`Job.cacheable`).
+            .dump_ir, .pic, .pie, .dynamic, .c_only => {},
+            // Only the link, C, or what is done with the output.
+            .codegen,
+            .args,
+            .name,
+            .emit_bin,
+            .emit_docs,
+            .cache_dir,
+            .global_cache_dir,
+            .build_root,
+            .run_args,
+            .test_no_exec,
+            .error_format,
+            .stack_size,
+            .header_pad,
+            .macos_sdk,
+            .exe_dynamic,
+            .rdynamic,
+            .allow_shlib_undefined,
+            .link_inputs,
+            .shared_libs,
+            .shared_names,
+            .runpath,
+            .lib_dirs,
+            .framework_dirs,
+            .version_script,
+            .allow_undefined_version,
+            .force_undefined,
+            .c_sources,
+            .objects_only,
+            .c_global_cc_argv,
+            .c_native_includes,
+            .c_pie,
+            .function_sections,
+            .data_sections,
+            .verbose_cc,
+            .soname,
+            .install_name,
+            .version,
+            .listen,
+            .reference_trace,
+            .unsupported,
+            .link_error,
+            => {},
+        }
+    }
+    return h.final();
+}
+
 /// Whether module `m` has the root module's builtin: its `-O`,
 /// `-ferror-tracing` and `-fvalgrind` are the root module's.
 fn sharesBuiltin(opts: *const options.Options, m: Frontend.ModuleArg) bool {
@@ -311,7 +418,7 @@ pub const Job = struct {
         const tests_std = job.opts.command.isTest() and
             (Frontend.testsStd(job.gpa, job.zig_lib_dir, job.opts.root_src_path) catch diag.fatal("out of memory", .{}));
         // A cache that cannot be opened (a full disk, say) costs reuse, not the build.
-        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, job.opts.root_name, tests_std, job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
+        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, donorOptions(&job.opts, tests_std), job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
             std.log.warn("unable to use the cache: {t}", .{err});
             return null;
         };

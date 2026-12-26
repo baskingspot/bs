@@ -155,6 +155,10 @@ refresh: std.bit_set.Dynamic,
 /// loaded (`instNow`).
 found_insts: std.AutoHashMapUnmanaged(u32, Zir.Inst.Index),
 stats: Stats,
+/// The donor linked other objects or libraries, so that a thread-local
+/// they define may be reached another way (`Emit.tlsTarget`): units that
+/// refer to external symbols are analyzed again, in an eager build.
+other_inputs: bool,
 /// `BS_CACHE_CHECK`: print each green unit that could not be loaded.
 check: bool,
 /// `BS_CACHE_TIMING`: say why the build is built again in full.
@@ -276,6 +280,7 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         .edited_layouts = .empty,
         .found_insts = .empty,
         .stats = .{},
+        .other_inputs = false,
         .check = false,
         .timing = false,
         .type_names = .empty,
@@ -922,6 +927,15 @@ const Green = struct {
     deps_start: usize,
 };
 
+/// Whether an eager build analyzes node `n` again, whatever reaches it.
+pub fn neverLoads(r: *const Replay, n: u32) bool {
+    return for (r.m.nodeRefs(n)) |ref| switch (ref.kind) {
+        .analyze, .exports => break true,
+        .ext, .ext_weak => if (r.other_inputs) break true,
+        else => {},
+    } else false;
+}
+
 /// The node of `unit` if it can be loaded: the manifest has it, its
 /// source is unchanged, and, if it is outdated, its dependencies' results
 /// are; null if it must be analyzed. Brings every plain dependency up to
@@ -934,16 +948,11 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
         return null;
     };
     if (r.state[node] == .red) return null;
-    var analyze = false;
-    for (m.nodeRefs(node)) |ref| switch (ref.kind) {
-        .analyze, .exports => analyze = true,
-        // Before any return: an instance analyzed again keeps the quota
-        // its loaded callers gave it.
-        .quota => {
-            const gop = try r.zcu.branch_quotas.getOrPut(r.zcu.gpa, unit.func);
-            if (!gop.found_existing or gop.value_ptr.* < ref.value) gop.value_ptr.* = ref.value;
-        },
-        else => {},
+    // Before any return: an instance analyzed again keeps the quota its
+    // loaded callers gave it.
+    for (m.nodeRefs(node)) |ref| if (ref.kind == .quota) {
+        const gop = try r.zcu.branch_quotas.getOrPut(r.zcu.gpa, unit.func);
+        if (!gop.found_existing or gop.value_ptr.* < ref.value) gop.value_ptr.* = ref.value;
     };
     const g: Green = .{ .unit = unit, .node = node, .deps_start = r.deps.items.len };
     const is_outdated = r.outdated.isSet(node);
@@ -964,7 +973,7 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
     // in the manifest, so the unit stays green there if its dependencies'
     // results did (`Incremental.recordDelta` falls back if a function it
     // exports is generated again).
-    if (analyze and !r.lazy) return r.red(node);
+    if (!r.lazy and r.neverLoads(node)) return r.red(node);
     const n = m.node(node);
     const has_result = switch (unit) {
         .func, .comptime_decl => true,

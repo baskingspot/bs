@@ -740,6 +740,43 @@ test "a donor whose --deps give an import name another module" {
     }.check);
 }
 
+// `Sema.checkExternLibName` reads the libraries of the command line, and
+// nothing records that it did.
+test "a donor linked with a library that this build does not name" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_][]const u8{ "x86_64-linux-gnu", "x86_64-linux-musl" }) |target| {
+                for ([_][3][]const u8{ .{ "c++", "-lc++", "libc++" }, .{ "unwind", "-lunwind", "libunwind" }, .{ "c", "-lc", "libc" } }) |lib| {
+                    const with_libc = [_][]const u8{"-lc"};
+                    const with_lib = with_libc ++ .{lib[1]};
+                    const without: []const []const u8 = if (lib[0].len == 1) &.{} else &with_libc;
+                    try p.write("m.zig", try p.arena.print("extern \"{s}\" fn getpid() c_int;\nexport fn f() c_int {{\n    return getpid();\n}}\n", .{lib[0]}));
+                    for ([_][]const []const u8{ &with_lib, without }, [_]bool{ true, false }) |flags, named| {
+                        const errors = try p.build("m.zig", .{ .command = .build_obj, .target = target, .flags = flags, .local = try p.arena.print("{s}{s}{}", .{ target, lib[0], named }), .verify = false });
+                        try testing.expectEqual(named, errors == null);
+                        if (errors) |text| try expectContains(text, try p.arena.print("dependency on {s} must be explicitly specified", .{lib[2]}));
+                    }
+                }
+            }
+        }
+    }.check);
+}
+
+// Code reaches a thread-local of an input object by its slot's key, which
+// is bound only where there are inputs. The test's std sets up no thread
+// pointer, so the program does not read it.
+test "a donor whose object defines a thread-local that this build exports" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "comptime {\n    _ = @import(\"def.zig\");\n}\nextern threadlocal var c_tls: c_int;\npub fn main() u8 {\n    var x: u8 = 7;\n    _ = &x;\n    return if (x == 7) x else @intCast(c_tls);\n}\n");
+            for ([_][]const u8{ "", "export threadlocal var c_tls: c_int = 9;\n" }, [_]?[]const u8{ cases.edit, null }, [_][]const u8{ "a", "b" }) |def, object, local| {
+                try p.write("def.zig", def);
+                try p.expectExit("m.zig", .{ .object = object, .local = local }, 7);
+            }
+        }
+    }.check);
+}
+
 test "a changed response file" {
     try with(struct {
         fn check(p: *Project) !void {
