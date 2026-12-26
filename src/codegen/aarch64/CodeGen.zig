@@ -957,7 +957,6 @@ fn argsPlain(cg: *CodeGen) Error!bool {
     defer cg.gpa.free(locs);
     for (ir.mainBody()[0..n], tys) |inst, *ty| ty.* = ir.instructions.items(.data)[@backingInt(inst)].arg.ty;
     if (isC(cg.fn_ty.cc)) {
-        for (tys) |ty| if (cg.cClass(ty) == .unsupported) return false;
         _ = cg.cArgs(cg.fn_ty.cc, tys, null, locs);
     } else _ = cg.autoArgs(tys, locs);
     for (tys, locs) |ty, l| {
@@ -1600,7 +1599,7 @@ fn autoArgs(cg: *CodeGen, tys: []const Index, locs: ?[]ArgLoc) u32 {
 /// makes an integer or a vector of the bits of others.
 /// Results only, some small vectors: each element in a lane of v0 that is
 /// wider than it (`lanes`), or in a general register of its own (`gpr_run`).
-const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, lanes, gpr_run, indirect, unsupported };
+const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, lanes, gpr_run, indirect };
 
 fn cClass(cg: *CodeGen, ty: Index) CClass {
     const ip = cg.ip;
@@ -1773,7 +1772,7 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
             // alignment.
             const slot = std.mem.alignForward(u32, stack, if (class == .indirect) 8 else @max(8, @min(alignment, 16)));
             switch (class) {
-                .none, .unsupported => {},
+                .none => {},
                 .lanes, .gpr_run => unreachable, // results only
                 .int, .indirect => if (gp < n_gpr) {
                     l = if (class == .int) .{ .gpr = cGprs(cc)[gp] } else .{ .gpr_indirect = cGprs(cc)[gp] };
@@ -1826,7 +1825,7 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
                 stack += std.mem.alignForward(u32, slot_size, 8);
             }
         } else switch (class) {
-            .none, .unsupported => {},
+            .none => {},
             .lanes, .gpr_run => unreachable, // results only
             .int => if (gp < n_gpr) {
                 l = .{ .gpr = cGprs(cc)[gp] };
@@ -1948,7 +1947,6 @@ fn setupParams(cg: *CodeGen) Error!void {
         cg.ret_ptr_slot = try cg.allocSlot(8, 8);
         try cg.storeReg(cg.ret_ptr_slot.?, .x8, 8);
     }
-    if (is_c and cg.cClass(ret_ty) == .unsupported) return cg.fail("returning '{f}' from a C function", .{cg.fmtType(ret_ty)});
     // `arg` instructions are at the start of the main body.
     var n: usize = 0;
     for (ir.mainBody()) |inst| {
@@ -1962,7 +1960,6 @@ fn setupParams(cg: *CodeGen) Error!void {
     defer cg.gpa.free(locs);
     for (args, tys) |inst, *ty| ty.* = ir.instructions.items(.data)[@backingInt(inst)].arg.ty;
     if (is_c) {
-        for (tys) |ty| if (cg.cClass(ty) == .unsupported) return cg.fail("C parameter of type '{f}'", .{cg.fmtType(ty)});
         try cg.cArgsSupported(cg.fn_ty.cc, tys, false);
         cg.va_stack = cg.cArgs(cg.fn_ty.cc, tys, null, locs);
     } else _ = cg.autoArgs(tys, locs);
@@ -4506,7 +4503,7 @@ fn cRet(cg: *CodeGen, operand: Ref) Error!void {
             try cg.loadMem(.x11, cg.ret_ptr_slot.?, .usize_type);
             try cg.copyTo(.at(.x11, 0), operand);
         },
-        .unsupported, .bool_split => unreachable, // rejected by `setupParams`
+        .bool_split => unreachable, // arguments only
     }
 }
 
@@ -4793,7 +4790,6 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         try vector.checkIntrinsic(cg, it, callee_ty);
         try cg.cCallArgs(callee_ty.cc, vals[0..it.vectors], null, false);
     } else if (is_c) {
-        if (cg.cClass(ret_ty) == .unsupported) return cg.fail("C call returning '{f}'", .{cg.fmtType(ret_ty)});
         if (tail and callee_ty.is_var_args) return cg.fail("tail call to a variadic function", .{});
         if (callee_ty.cc == .aarch64_preserve_none and cg.fn_ty.cc != .aarch64_preserve_none) {
             if (tail) return cg.fail("tail call with calling convention 'aarch64_preserve_none'", .{});
@@ -5012,7 +5008,6 @@ fn cCallArgs(cg: *CodeGen, cc: InternPool.CallingConvention, vals: []const Val, 
     for (vals, tys, 0..) |v, *t, i| {
         t.* = v.ty;
         if (var_from != null and i >= var_from.?) try cg.checkVariadic(v.ty);
-        if (cg.cClass(v.ty) == .unsupported) return cg.fail("C argument of type '{f}'", .{cg.fmtType(v.ty)});
     }
     try cg.cArgsSupported(cc, tys, var_from != null);
     _ = cg.cArgs(cc, tys, var_from, locs);
@@ -5023,7 +5018,7 @@ fn cCallArgs(cg: *CodeGen, cc: InternPool.CallingConvention, vals: []const Val, 
 fn cCallResult(cg: *CodeGen, ret_ty: Index, dst: Mem) Error!void {
     const size = Type.abiSize(cg.ip, ret_ty);
     switch (cg.cRetClass(ret_ty)) {
-        .none, .indirect, .unsupported, .bool_split => {},
+        .none, .indirect, .bool_split => {},
         .int => try cg.storeBytes(dst, .x0, size),
         .int_pair => {
             try cg.storeReg(dst, .x0, 8);
@@ -6656,8 +6651,6 @@ fn storeFpRun(cg: *CodeGen, dst: Mem, first: u8, n: u8, size: u8) Error!void {
 /// Calls compiler_rt function `name`, declared in `lib/compiler_rt/<file>`,
 /// with the C convention.
 fn rtCall(cg: *CodeGen, file: []const u8, name: []const u8, args: []const Val, ret_ty: Index, dst: Mem) Error!void {
-    for (args) |a| if (cg.cClass(a.ty) == .unsupported) return cg.fail("compiler_rt call with an argument of type '{f}'", .{cg.fmtType(a.ty)});
-    if (cg.cClass(ret_ty) == .unsupported) return cg.fail("compiler_rt call returning '{f}'", .{cg.fmtType(ret_ty)});
     const key: SymbolKey = .fromName(try cg.emit.requestCompilerRt(file, name));
     try cg.cCallArgs(.c, args, null, false);
     if (cg.cRetClass(ret_ty) == .indirect) try cg.addrTo(.x8, dst);
