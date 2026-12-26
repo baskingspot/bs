@@ -673,6 +673,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                     if (root == null and !rootless_root) {
                         rootless_root = true;
                         opts.root_name = spec;
+                        root_fuzz = fuzz;
+                        root_mode = mode;
                         root_c_flags = c_flags;
                     } else try rootless.append(arena, spec);
                     deps.clearRetainingCapacity();
@@ -1417,6 +1419,8 @@ test "upstream zig compiles the release modes and what else bs does not" {
         .{ .args = &.{ "--dep", "dep", "-Mroot=main.zig", "-Ofast", "-Mdep=dep.zig" } },
         .{ .args = &.{ "--dep", "dep", "-Ofast", "-Mroot=main.zig", "-ODebug", "-Mdep=dep.zig" }, .handed = "-OReleaseFast" },
         .{ .args = &.{ "-Ofast", "-lc", "-target", "x86_64-linux-gnu", "main.c" }, .handed = "-OReleaseFast" },
+        // `zig build`'s arguments for a program of C only.
+        .{ .args = &.{ "main.c", "-Osmall", "-target", "s390x-linux-musl", "-Mroot", "-lc" }, .refused = "bs does not support the target 's390x-linux-musl'; it supports x86_64-linux, aarch64-linux, and aarch64-macos", .handed = "-OReleaseSmall" },
         .{ .args = &.{ "-ffuzz", "-target", "aarch64-linux", "main.zig" }, .backend = .stage2_llvm, .refused = "bs does not instrument code for fuzzing on aarch64-linux yet ('-ffuzz'); build this step with upstream zig", .handed = "-ffuzz" },
         .{ .args = &.{ "-ffuzz", "main.zig" } },
     }) |case| {
