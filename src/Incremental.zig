@@ -5255,12 +5255,18 @@ pub fn inputKeyHolds(gpa: Allocator, buf: *std.ArrayList(u8), m: *const Manifest
 /// Whether input `i` of `m` is this build's file but for its module's
 /// `--dep`s: `inputKeyHolds` without the deps tag.
 pub fn inputKeyRebound(gpa: Allocator, buf: *std.ArrayList(u8), m: *const Manifest, i: u32, fe: *const Frontend) !bool {
+    return try inputKeyPath(gpa, buf, m, i, fe) and std.mem.eql(u8, buf.items, m.input(i)[1]);
+}
+
+/// Makes `buf` the path of this build's file with the key of input `i` of
+/// `m`. Returns whether the key's module exists here.
+pub fn inputKeyPath(gpa: Allocator, buf: *std.ArrayList(u8), m: *const Manifest, i: u32, fe: *const Frontend) !bool {
     const key = m.inputKey(i);
     const colon = std.mem.findScalar(u8, key, ':') orelse return false;
     const mod = keyModule(fe, key[0..colon]) orelse return false;
     const sub_path = key[colon + 1 ..];
     try inputPath(gpa, buf, fe, mod, if (sub_path.len == 0) fe.module(mod).root_file else sub_path);
-    return std.mem.eql(u8, buf.items, m.input(i)[1]);
+    return true;
 }
 
 /// The module an input key's module part (before the `:`) names.

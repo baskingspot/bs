@@ -1159,9 +1159,14 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     var zcu: Zcu = try .init(init.gpa, init.io, &fe, threads);
     defer zcu.deinit();
     zcu.ip.target = opts.bs_target;
-    defer if (inputs) |list| for (zcu.embed_files.values()) |f| {
-        Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path) catch {};
-        appendInput(arena, list, path_buf.items) catch {};
+    defer if (inputs) |list| {
+        for (zcu.embed_files.values()) |f| {
+            Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path) catch {};
+            appendInput(arena, list, path_buf.items) catch {};
+        }
+        if (inc_opt) |i| if (i.replay) |r| for (r.keptEmbeds(arena) catch &.{}) |input| {
+            if (Incremental.inputKeyPath(arena, &path_buf, r.m, input, &fe) catch false) appendInput(arena, list, path_buf.items) catch {};
+        };
     };
     zcu.is_test = is_test;
     zcu.name_pins = pins.*;

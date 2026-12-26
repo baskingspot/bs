@@ -112,6 +112,30 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
     }.check);
 }
 
+// `bs build --watch` watches the files of the last reply alone.
+test "a listener reports the embedded files that an edit build did not read again" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const main = "const data = @embedFile(\"data.txt\");\nfn len() u8 { return data.len; }\n";
+            try p.write("data.txt", "hello");
+            try p.write("m.zig", main ++ "pub fn main() u8 { return len(); }\n");
+            var listener = try listen(p, .build_exe, &.{try p.at("m.zig")});
+            for ([_][]const u8{
+                "pub fn main() u8 { return len(); }\n",
+                "pub fn main() u8 { return len(); }\nfn unused() void {}\n",
+                "pub fn main() u8 { return len() + 1; }\n",
+                "pub fn main() u8 { if (len() == 0) return 300; return len(); }\n",
+                "pub fn main() u8 { return 0; }\n",
+            }, [_]?bool{ true, true, true, null, false }) |rest, reads| {
+                try p.write("m.zig", try std.mem.concat(p.arena, u8, &.{ main, rest }));
+                const reply = try listener.update(.none);
+                try testing.expectEqual(reads == null, reply.outcome == .errors);
+                try testing.expectEqual(reads orelse true, std.mem.find(u8, reply.inputs, "data.txt") != null);
+            }
+        }
+    }.check);
+}
+
 test "a new header that hides an included one is used by the next build" {
     try with(struct {
         fn check(p: *Project) !void {

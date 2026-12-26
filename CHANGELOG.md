@@ -20,6 +20,7 @@ Changes a user of bs notices, newest first, in the
 ### Fixed
 
 - A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line.
+- `bs build --watch` builds again when an embedded file or a ZON file changes also after an edit elsewhere. After an edit that left the code that reads such a file alone, it no longer watched the file.
 - With `--error-format=json`, an error has all its notes, where bs left out those past the 64th, and its texts are always strings. A message with a byte that is not UTF-8, or a source line cut inside a character, was an array of numbers.
 - `if (c) .{ .a = x } else null`, `orelse` and other places that join a struct literal of run-time values without a type with `null`, an error or the same literal compile again. bs 0.2.1 and 0.2.2 refused them with `expected type '?struct { u32 }'`.
 - A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.

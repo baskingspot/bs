@@ -584,6 +584,18 @@ pub fn destroy(r: *Replay) void {
     gpa.destroy(r);
 }
 
+/// The inputs that are files embedded by units a lazy build kept, which
+/// `Zcu.embed_files` lacks.
+pub fn keptEmbeds(r: *const Replay, arena: Allocator) ![]const u32 {
+    var inputs: std.ArrayList(u32) = .empty;
+    var it = r.visited.iterator(.{});
+    while (it.next()) |i| {
+        const n: u32 = @intCast(i);
+        if (r.m.node(n).tag == @backingInt(Tag.embed_file) and !r.has_dependee.isSet(n)) try inputs.append(arena, r.m.source(n).input);
+    }
+    return inputs.items;
+}
+
 pub fn printStats(r: *const Replay) void {
     const s = r.stats;
     print("cache: replayed {d} units ({d} functions) from the last build; analyzed {d} again ({d} changed, {d} not decodable) and {d} new; {d} inputs changed, {d} seeds reach {d} of {d} nodes; setup {d:.2} ms\n", .{
