@@ -983,7 +983,7 @@ fn ccObject(b: *std.Build, source: []const u8, suffix: []const u8, aarch64: bool
 /// with (src/compile_tests/stub_lib/root.zig), and those it takes from the real one.
 fn stubLib(b: *std.Build, zig_lib_dir: []const u8) *std.Build.Module {
     const files = b.addWriteFiles();
-    for ([_][]const u8{ "root.zig", "std/std.zig", "compiler/test_runner.zig", "compiler_rt.zig", "compiler_rt/fmod.zig", "compiler_rt/memcpy.zig", "compiler_rt/memmove.zig", "compiler_rt/ssp.zig" }) |path| _ = files.addCopyFile(b.path(b.fmt("src/compile_tests/stub_lib/{s}", .{path})), path);
+    for ([_][]const u8{ "root.zig", "std/std.zig", "compiler/test_runner.zig", "compiler_rt.zig", "compiler_rt/floor_ceil.zig", "compiler_rt/fmod.zig", "compiler_rt/memcpy.zig", "compiler_rt/memmove.zig", "compiler_rt/ssp.zig", "compiler_rt/trunc.zig" }) |path| _ = files.addCopyFile(b.path(b.fmt("src/compile_tests/stub_lib/{s}", .{path})), path);
     for ([_][]const u8{ "std/lang.zig", "std/debug/no_panic.zig" }) |path| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, path }) }, path);
     _ = files.add("real_dir", zig_lib_dir);
     // std/lang/assembly.zig has every architecture's clobbers, which would

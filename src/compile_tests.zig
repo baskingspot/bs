@@ -725,13 +725,13 @@ test "an aarch64 object's conditional branches to another object's function link
 }
 
 /// What each input's run of each of `list` observes, up to one that crashes.
-fn observe(arena: Allocator, arch: std.Target.Cpu.Arch, list: []const pass_programs.Case, quiet: bool) ![]const [pass_programs.n_inputs]u64 {
+fn observe(arena: Allocator, target: std.Target.Query, list: []const pass_programs.Case, quiet: bool) ![]const [pass_programs.n_inputs]u64 {
     var source: Io.Writer.Allocating = .init(arena);
     try pass_programs.render(list, &source.writer);
     const built = try build(arena, .{
         .root = main_file,
         .files = &.{.{ .path = main_file, .bytes = source.written() }},
-        .target = .{ .cpu_arch = arch, .os_tag = .linux, .cpu_model = .baseline },
+        .target = target,
     });
     const image = built.image orelse {
         if (!quiet) print("{s}\n", .{built.errors});
@@ -740,7 +740,7 @@ fn observe(arena: Allocator, arch: std.Target.Cpu.Arch, list: []const pass_progr
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
-    const runner: []const []const u8 = if (arch == .aarch64) cases.aarch64_runner.? else &.{};
+    const runner: []const []const u8 = if (target.cpu_arch == .aarch64) cases.aarch64_runner.? else &.{};
     const ran = try std.process.run(arena, testing.io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ runner, &.{try tmp.dir.realPathFileAlloc(testing.io, "app", arena)} }) });
     const seen = try arena.alloc([pass_programs.n_inputs]u64, ran.stdout.len / @sizeOf([pass_programs.n_inputs]u64));
     @memcpy(std.mem.sliceAsBytes(seen), ran.stdout);
@@ -749,12 +749,12 @@ fn observe(arena: Allocator, arch: std.Target.Cpu.Arch, list: []const pass_progr
 
 /// For `pass_programs.reduce`.
 const StillWrong = struct {
-    arch: std.Target.Cpu.Arch,
+    target: std.Target.Query,
 
     pub fn fails(s: StillWrong, c: *const pass_programs.Case) !bool {
         var pool: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
         defer pool.deinit();
-        const seen = observe(pool.allocator(), s.arch, c[0..1], true) catch |err| return if (err == error.CompileErrors) false else err;
+        const seen = observe(pool.allocator(), s.target, c[0..1], true) catch |err| return if (err == error.CompileErrors) false else err;
         return seen.len == 0 or !std.mem.eql(u64, &seen[0], &c.want);
     }
 };
@@ -767,16 +767,23 @@ test "random programs do what their source says" {
     const arena = pool.allocator();
     const list = try arena.alloc(pass_programs.Case, n_seeds);
     for (list, 0..) |*c, i| c.* = try pass_programs.generate(arena, first_seed + i);
-    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+    // The passes are the same for all, so half of the programs check what is
+    // each CPU's own.
+    for ([_]struct { std.Target.Cpu.Arch, std.Target.Query.CpuModel, usize }{
+        .{ .x86_64, .baseline, 0 },
+        .{ .x86_64, .{ .explicit = &std.Target.x86.cpu.x86_64_v2 }, n_seeds / 2 },
+        .{ .aarch64, .baseline, 0 },
+    }) |cpu| {
+        const arch, const model, const from = cpu;
         if (arch == .aarch64 and cases.aarch64_runner == null) continue;
-        // The passes are the same for both, so fewer check aarch64's own.
-        const some = if (arch == .aarch64) list[0 .. n_seeds / 2] else list;
-        const seen = try observe(arena, arch, some, false);
+        const target: std.Target.Query = .{ .cpu_arch = arch, .os_tag = .linux, .cpu_model = model };
+        const some = list[from..][0 .. n_seeds / 2];
+        const seen = try observe(arena, target, some, false);
         var smallest: ?*pass_programs.Case = null;
         var len: usize = std.math.maxInt(usize);
         for (some, 0..) |*c, i| {
             if (i < seen.len and std.mem.eql(u64, &seen[i], &c.want)) continue;
-            print("seed {d} {s} on {t}\n", .{ first_seed + i, if (i < seen.len) "differs" else "crashes", arch });
+            print("seed {d} {s} on {t}\n", .{ first_seed + from + i, if (i < seen.len) "differs" else "crashes", arch });
             var source: Io.Writer.Allocating = .init(arena);
             try pass_programs.renderCase(c, 0, &source.writer);
             if (source.written().len < len) {
@@ -787,10 +794,10 @@ test "random programs do what their source says" {
             if (i >= seen.len) break;
         }
         const c = smallest orelse continue;
-        try pass_programs.reduce(arena, c, StillWrong{ .arch = arch });
+        try pass_programs.reduce(arena, c, StillWrong{ .target = target });
         var source: Io.Writer.Allocating = .init(arena);
         try pass_programs.renderCase(c, 0, &source.writer);
-        print("expected {any}, got {any}, of:\n{s}\n", .{ c.want, observe(arena, arch, c[0..1], true) catch &.{}, source.written() });
+        print("expected {any}, got {any}, of:\n{s}\n", .{ c.want, observe(arena, target, c[0..1], true) catch &.{}, source.written() });
         return error.WrongProgram;
     }
 }

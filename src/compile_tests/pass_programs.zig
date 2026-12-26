@@ -30,7 +30,10 @@ const Ty = enum {
     i32,
     u32,
     u64,
+    i64,
     usize,
+    u100,
+    i100,
     f32,
     f64,
     /// Two registers wide, a register wide, packed, and in memory.
@@ -59,6 +62,13 @@ const Ty = enum {
     Y,
     Z,
     L,
+    C,
+    E,
+    F,
+    H,
+    Q,
+    /// Numbers two registers wide, and of half the size.
+    O,
     /// Those as fields.
     K,
     /// Slices, one that may be missing, and one with a position.
@@ -101,6 +111,9 @@ fn infoOf(t: Ty) Info {
         .i32 => .{ .int = .{ .bits = 32, .signed = true } },
         .u32 => .{ .int = .{ .bits = 32, .signed = false } },
         .u64, .usize => .{ .int = .{ .bits = 64, .signed = false } },
+        .i64 => .{ .int = .{ .bits = 64, .signed = true } },
+        .u100 => .{ .int = .{ .bits = 100, .signed = false } },
+        .i100 => .{ .int = .{ .bits = 100, .signed = true } },
         .S => .{ .fields = &.{ .u8, .u32, .i8 } },
         .T => .{ .fields = &.{ .u16, .u8 } },
         .B => .{ .fields = &.{ .u3, .i5, .u8 } },
@@ -123,11 +136,17 @@ fn infoOf(t: Ty) Info {
         .Y => .{ .vector = .{ .len = 4, .child = .f32 } },
         .Z => .{ .vector = .{ .len = 16, .child = .u8 } },
         .L => .{ .vector = .{ .len = 2, .child = .f64 } },
+        .C => .{ .vector = .{ .len = 16, .child = .i8 } },
+        .E => .{ .vector = .{ .len = 8, .child = .u16 } },
+        .F => .{ .vector = .{ .len = 4, .child = .i32 } },
+        .H => .{ .vector = .{ .len = 2, .child = .u64 } },
+        .Q => .{ .vector = .{ .len = 8, .child = .u32 } },
+        .O => .{ .fields = &.{ .u100, .i64, .i100, .f32 } },
         .Qu => .{ .slice = .u32 },
         .Qs => .{ .slice = .S },
         .Oq => .{ .optional = &.{.Qu} },
         .I => .{ .fields = &.{ .Qu, .usize } },
-        .G => .{ .fields = &.{ .N, .N, .R, .V, .B, .M, .K, .On, .J, .I, .Qs, .D, .X, .Y, .Z, .L } },
+        .G => .{ .fields = &.{ .N, .N, .R, .V, .B, .M, .K, .On, .J, .I, .Qs, .D, .X, .Y, .Z, .L, .C, .E, .F, .H, .Q, .O } },
         .M => .{ .fields = &.{ .W, .W } },
         .void => .{ .fields = &.{} },
     };
@@ -135,6 +154,14 @@ fn infoOf(t: Ty) Info {
 
 fn isScalar(t: Ty) bool {
     return infoOf(t) == .int or infoOf(t) == .float;
+}
+
+/// Whether there are atomic operations of a `t`.
+fn isAtomic(t: Ty) bool {
+    return switch (t) {
+        .u8, .i8, .u16, .i32, .u32, .u64, .i64, .usize => true,
+        else => false,
+    };
 }
 
 fn isFloat(t: Ty) bool {
@@ -149,12 +176,34 @@ fn toFloat(comptime F: type, v: i128) F {
     return @bitCast(@as(@Int(.unsigned, @bitSizeOf(F)), @intCast(v)));
 }
 
+fn Float(comptime t: Ty) type {
+    return switch (t) {
+        .f32 => f32,
+        .f64 => f64,
+        else => unreachable,
+    };
+}
+
 fn fromFloat(v: anytype) i128 {
     return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(v))), @bitCast(v));
 }
 
 fn widened(t: Ty, v: i128) f64 {
-    return if (t == .f32) toFloat(f32, v) else toFloat(f64, v);
+    return switch (t) {
+        .f32 => toFloat(f32, v),
+        else => toFloat(f64, v),
+    };
+}
+
+/// `v`, a number, as a `t`.
+fn rounded(t: Ty, v: anytype) i128 {
+    return switch (t) {
+        inline .f32, .f64 => |tag| {
+            const F = Float(tag);
+            return fromFloat(@as(F, if (@typeInfo(@TypeOf(v)) == .float) @floatCast(v) else @floatFromInt(v)));
+        },
+        else => unreachable,
+    };
 }
 
 fn isSlice(t: Ty) bool {
@@ -243,8 +292,9 @@ fn fits(t: Ty, v: i256) bool {
     return wrap(t, v) == v;
 }
 
-const Bin = enum { add_wrap, sub_wrap, mul_wrap, add, sub, mul, bit_and, bit_or, xor, div, rem, div_trunc, div_floor, mod, shl, shr };
-const Fun = enum { neg, abs, sqrt, min, max };
+const Bin = enum { add_wrap, sub_wrap, mul_wrap, add_sat, sub_sat, mul_sat, add, sub, mul, bit_and, bit_or, xor, div, rem, div_trunc, div_floor, mod, shl, shr };
+const Fun = enum { neg, abs, sqrt, floor, ceil, trunc, min, max };
+const Atomic = enum { load, Xchg, Add, Sub, And, Nand, Or, Xor, Max, Min, cas };
 const Cmp = enum { lt, lte, eq, gte, gt, neq };
 
 const Expr = struct {
@@ -257,9 +307,14 @@ const Expr = struct {
         read: Place,
         bin: struct { tag: Bin, l: *Expr, r: *Expr },
         not: *Expr,
-        cast: struct { tag: enum { as, truncate, int_cast, bit_cast, from_bool, float_cast, from_int, to_int }, of: *Expr },
+        cast: struct { tag: enum { as, truncate, int_cast, bit_cast, from_bool, float_cast, from_int, to_int, clz, ctz, popcount, byte_swap, bit_reverse, abs }, of: *Expr },
         /// Of floats, and `min` and `max` of anything. Those have an `r`.
         fun: struct { tag: Fun, l: *Expr, r: ?*Expr },
+        /// What `of` was. A `cas` is `other` where it did write.
+        atomic: struct { tag: Atomic, of: Place, by: ?*Expr, new: ?*Expr = null, other: ?*Expr = null },
+        /// Inline assembly, see `prelude`, that also writes registers it
+        /// says it does. One of `swapped` writes `of`.
+        assembly: struct { tag: enum { minus, twice, swapped }, trash: u4, l: *Expr, r: ?*Expr = null, of: ?Place = null },
         /// Of vectors.
         splat: *Expr,
         select: struct { tag: Cmp, l: *Expr, r: *Expr, t: *Expr, e: *Expr },
@@ -354,7 +409,8 @@ const Stmt = union(enum) {
     let_ptr: struct { local: u16, of: Place },
     /// `var x: T = undefined`, which stores nothing.
     undef: struct { local: u16, ty: Ty },
-    assign: struct { to: Place, op: ?Bin, value: *Expr },
+    /// Of `undefined` where `undef`: `value` is what reads as that.
+    assign: struct { to: Place, op: ?Bin, atomic: bool = false, undef: bool = false, value: *Expr },
     when: struct { c: *Expr, then: []Stmt, other: []Stmt },
     pick: struct { on: *Expr, bodies: [3][]Stmt },
     /// `if (of) |local|`, or `|*local|`, with its `else` second, or a
@@ -425,8 +481,7 @@ fn initialScalar(t: Ty, i: usize, k: usize) i128 {
     const v = initial(i, k);
     const f = @as(f64, @floatFromInt(v % 97)) * 0.25 - 6;
     return switch (t) {
-        .f32 => fromFloat(@as(f32, @floatCast(f))),
-        .f64 => fromFloat(f),
+        .f32, .f64 => rounded(t, f),
         else => wrap(t, v),
     };
 }
@@ -598,7 +653,9 @@ const Machine = struct {
     fn note(m: *Machine, t: Ty, v: i128) void {
         // Which NaN it is may differ.
         if (isFloat(t) and std.math.isNan(widened(t, v))) return m.note(.u8, 77);
-        m.trace = fold(m.trace, @truncate(@as(u128, @bitCast(v))));
+        const raw: u128 = @bitCast(v);
+        m.trace = fold(m.trace, @truncate(raw));
+        if (infoOf(t) == .int and infoOf(t).int.bits > 64) m.trace = fold(m.trace, @as(u36, @truncate(raw >> 64)));
     }
 
     fn panic(m: *Machine, what: Panic) Stop {
@@ -898,6 +955,9 @@ const Machine = struct {
             .neg => -a,
             .abs => @abs(a),
             .sqrt => @sqrt(a),
+            .floor => @floor(a),
+            .ceil => @ceil(a),
+            .trunc => @trunc(a),
             .min, .max => if (std.math.isNan(a)) b else if (std.math.isNan(b)) a else
             // Which zero it is may differ.
             if (a == 0 and b == 0 and std.math.signbit(a) != std.math.signbit(b)) error.Invalid else if ((a < b) == (tag == .min)) a else b,
@@ -908,22 +968,37 @@ const Machine = struct {
     fn cast(m: *Machine, tag: @FieldType(@FieldType(@FieldType(Expr, "op"), "cast"), "tag"), to: Ty, from: Ty, v: i128) Stop!i128 {
         switch (tag) {
             .int_cast => return if (fits(to, v)) v else m.panic(.integerOutOfBounds),
-            .as, .float_cast => if (isFloat(from)) return if (to == .f32) fromFloat(@as(f32, @floatCast(widened(from, v)))) else fromFloat(widened(from, v)),
-            .from_int => return if (to == .f32) fromFloat(@as(f32, @floatFromInt(v))) else fromFloat(@as(f64, @floatFromInt(v))),
+            .as, .float_cast => if (isFloat(from)) return rounded(to, widened(from, v)),
+            .from_int => return rounded(to, v),
             .to_int => {
                 const f = @trunc(widened(from, v));
                 // Upstream does not check for it.
                 if (std.math.isNan(f)) return error.Invalid;
-                if (!(@abs(f) < 1e30)) return m.panic(.integerPartOutOfBounds);
+                if (!(@abs(f) < 1e38)) return m.panic(.integerPartOutOfBounds);
                 const i: i128 = @trunc(f);
                 return if (fits(to, i)) i else m.panic(.integerPartOutOfBounds);
             },
             // Its bits are not the same everywhere.
             .bit_cast => if (isFloat(from) and std.math.isNan(widened(from, v))) return error.Invalid,
             .truncate, .from_bool => {},
+            .abs => return if (v < 0) -v else v,
+            .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
+                const n = infoOf(from).int.bits;
+                const raw: u128 = @intCast(wrap(.u100, v) & ((@as(i128, 1) << @intCast(n)) - 1));
+                return switch (tag) {
+                    .clz => @as(i128, @clz(raw)) - (128 - @as(i128, n)),
+                    .ctz => @min(@ctz(raw), n),
+                    .popcount => @popCount(raw),
+                    .byte_swap => wrap(to, @byteSwap(raw) >> @intCast(128 - @as(u8, n))),
+                    else => wrap(to, @bitReverse(raw) >> @intCast(128 - @as(u8, n))),
+                };
+            },
         }
         if (!isFloat(to)) return wrap(to, v);
-        const bits = wrap(if (to == .f32) .u32 else .u64, v);
+        const bits = wrap(switch (to) {
+            .f32 => .u32,
+            else => .u64,
+        }, v);
         return if (std.math.isNan(widened(to, bits))) error.Invalid else bits;
     }
 
@@ -969,10 +1044,48 @@ const Machine = struct {
                 if (x.r) |b| try m.eval(f, b, &v) else v = l;
                 const t = if (isVector(e.ty)) partType(e.ty, 0) else e.ty;
                 for (0..leaves(e.ty)) |k| out[k] = switch (t) {
-                    .f32 => fromFloat(try fun(f32, x.tag, toFloat(f32, l[k]), toFloat(f32, v[k]))),
-                    .f64 => fromFloat(try fun(f64, x.tag, toFloat(f64, l[k]), toFloat(f64, v[k]))),
+                    inline .f32, .f64 => |of| fromFloat(try fun(Float(of), x.tag, toFloat(Float(of), l[k]), toFloat(Float(of), v[k]))),
                     else => if (x.tag == .min) @min(l[k], v[k]) else @max(l[k], v[k]),
                 };
+            },
+            .atomic => |x| {
+                const at = try m.address(f, x.of);
+                const by = if (x.by) |by| try m.scalar(f, by) else 0;
+                const new = if (x.new) |new| try m.scalar(f, new) else 0;
+                const old = m.mem[at];
+                if (old >= absent) return error.Invalid;
+                out[0] = old;
+                try m.store(at, &.{switch (x.tag) {
+                    .load => return,
+                    .cas => {
+                        if (old != by) return;
+                        try m.store(at, &.{new});
+                        return m.eval(f, x.other.?, out);
+                    },
+                    .Xchg => by,
+                    .Add => try m.binary(.add_wrap, e.ty, old, by),
+                    .Sub => try m.binary(.sub_wrap, e.ty, old, by),
+                    .And => old & by,
+                    .Nand => wrap(e.ty, ~(old & by)),
+                    .Or => old | by,
+                    .Xor => old ^ by,
+                    .Max => @max(old, by),
+                    .Min => @min(old, by),
+                }});
+            },
+            .assembly => |x| {
+                const at = if (x.of) |of| try m.address(f, of) else 0;
+                const l = try m.scalar(f, x.l);
+                const b = if (x.r) |b| try m.scalar(f, b) else 0;
+                switch (x.tag) {
+                    .minus => out[0] = wrap(e.ty, l - b),
+                    .twice => out[0] = wrap(e.ty, l + 2 * b),
+                    .swapped => {
+                        out[0] = m.mem[at];
+                        if (out[0] >= absent) return error.Invalid;
+                        try m.store(at, &.{l});
+                    },
+                }
             },
             .splat => |of| out.* = @splat(try m.scalar(f, of)),
             .select => |x| {
@@ -1150,14 +1263,17 @@ const Machine = struct {
     }
 
     fn binary(m: *Machine, tag: Bin, t: Ty, l: i128, r: i128) Stop!i128 {
-        if (t == .f32) return floating(f32, tag, toFloat(f32, l), toFloat(f32, r));
-        if (t == .f64) return floating(f64, tag, toFloat(f64, l), toFloat(f64, r));
+        switch (t) {
+            inline .f32, .f64 => |of| return floating(Float(of), tag, toFloat(Float(of), l), toFloat(Float(of), r)),
+            else => {},
+        }
+        const bits = infoOf(t).int.bits;
         const a: i256 = l;
         const b: i256 = r;
         const exact: i256 = switch (tag) {
-            .add_wrap, .add => a + b,
-            .sub_wrap, .sub => a - b,
-            .mul_wrap, .mul => a * b,
+            .add_wrap, .add, .add_sat => a + b,
+            .sub_wrap, .sub, .sub_sat => a - b,
+            .mul_wrap, .mul, .mul_sat => a * b,
             .bit_and => a & b,
             .bit_or => a | b,
             .xor => a ^ b,
@@ -1166,10 +1282,17 @@ const Machine = struct {
                 .div_floor => @divFloor(a, b),
                 else => @mod(a, b),
             },
-            .shl => a << @intCast(b),
-            .shr => a >> @intCast(b),
+            .shl => a << @intCast(@mod(b, bits)),
+            .shr => a >> @intCast(@mod(b, bits)),
         };
-        if ((tag == .add or tag == .sub or tag == .mul) and !fits(t, exact)) return m.panic(.integerOverflow);
+        if (!fits(t, exact)) switch (tag) {
+            .add, .sub, .mul, .div_trunc, .div_floor => return m.panic(.integerOverflow),
+            .add_sat, .sub_sat, .mul_sat => {
+                const max = (@as(i128, 1) << @intCast(bits - @intFromBool(infoOf(t).int.signed))) - 1;
+                return if (exact > 0) max else if (infoOf(t).int.signed) -max - 1 else 0;
+            },
+            else => {},
+        };
         return wrap(t, exact);
     }
 };
@@ -1196,22 +1319,95 @@ const prelude =
     \\const Y = @Vector(4, f32);
     \\const Z = @Vector(16, u8);
     \\const L = @Vector(2, f64);
+    \\const C = @Vector(16, i8);
+    \\const E = @Vector(8, u16);
+    \\const F = @Vector(4, i32);
+    \\const H = @Vector(2, u64);
+    \\const Q = @Vector(8, u32);
+    \\const O = struct { a: u100, b: i64, c: i100, d: f32 };
     \\const K = struct { a: Ou, b: U, c: Os, d: u16, e: Oq };
     \\const Qu = []u32;
     \\const Qs = []S;
     \\const Oq = ?Qu;
     \\const I = struct { a: Qu, b: usize };
-    \\const G = struct { a: N, b: N, c: R, d: V, e: B, f: M, g: K, h: On, i: J, j: I, k: Qs, l: D, m: X, n: Y, o: Z, p: L };
+    \\const G = struct { a: N, b: N, c: R, d: V, e: B, f: M, g: K, h: On, i: J, j: I, k: Qs, l: D, m: X, n: Y, o: Z, p: L, q: C, r: E, s: F, t: H, u: Q, v: O };
     \\const M = struct { a: W, b: W };
     \\const Input = struct { x: u8, y: u32, z: i8 };
     \\var g: G = undefined;
     \\var trace: u64 = 0;
     \\fn bits(v: anytype) u64 {
     \\    if (v != v) return 77;
-    \\    return if (@TypeOf(v) == f32) @as(u32, @bitCast(v)) else @bitCast(v);
+    \\    return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(v))), @bitCast(v));
     \\}
     \\noinline fn note(v: u64) void {
     \\    trace = ((trace << 9 | trace >> 55) ^ v) *% 0x9e3779b97f4a7c15;
+    \\}
+    \\fn noteWide(v: anytype) void {
+    \\    const raw: u100 = @bitCast(v);
+    \\    note(@truncate(raw));
+    \\    note(@intCast(raw >> 64));
+    \\}
+    \\// Registers a function's caller expects to keep, and some it does not.
+    \\fn clobbered(comptime trash: u4) std.lang.assembly.Clobbers {
+    \\    return if (arm) .{
+    \\        .x19 = trash & 1 != 0,
+    \\        .x20 = trash & 1 != 0,
+    \\        .x3 = trash & 2 != 0,
+    \\        .x9 = trash & 2 != 0,
+    \\        .v0 = trash & 4 != 0,
+    \\        .v16 = trash & 4 != 0,
+    \\        .v8 = trash & 8 != 0,
+    \\        .memory = true,
+    \\    } else .{
+    \\        .rbx = trash & 1 != 0,
+    \\        .r12 = trash & 1 != 0,
+    \\        .rsi = trash & 2 != 0,
+    \\        .r8 = trash & 2 != 0,
+    \\        .xmm0 = trash & 4 != 0,
+    \\        .xmm2 = trash & 4 != 0,
+    \\        .xmm8 = trash & 8 != 0,
+    \\        .cc = true,
+    \\        .memory = true,
+    \\    };
+    \\}
+    \\fn wreck(comptime trash: u4) []const u8 {
+    \\    return (if (trash & 1 == 0) "" else if (arm) "mov x19, #77\nmov x20, #78\n" else "movl $77, %%ebx\nmovl $78, %%r12d\n") ++
+    \\        (if (trash & 2 == 0) "" else if (arm) "mov x3, #79\nmov x9, #80\n" else "movl $79, %%esi\nmovl $80, %%r8d\n") ++
+    \\        (if (trash & 4 == 0) "" else if (arm) "eor v0.16b, v0.16b, v0.16b\neor v16.16b, v16.16b, v16.16b\n" else "xorps %%xmm0, %%xmm0\nxorps %%xmm2, %%xmm2\n") ++
+    \\        (if (trash & 8 == 0) "" else if (arm) "eor v8.16b, v8.16b, v8.16b\n" else "xorps %%xmm8, %%xmm8\n");
+    \\}
+    \\inline fn minus(a: u64, b: u64, comptime trash: u4) u64 {
+    \\    return asm volatile ((if (arm) "sub %[r], %[a], %[b]\n" else "movq %[a], %[r]\nsubq %[b], %[r]\n") ++ wreck(trash)
+    \\        : [r] "=&r" (-> u64),
+    \\        : [a] "r" (a),
+    \\          [b] "r" (b),
+    \\        : clobbered(trash));
+    \\}
+    \\inline fn twice(a: u64, b: u64, comptime trash: u4) u64 {
+    \\    return if (arm) asm volatile ("add x0, x1, x2, lsl #1\n" ++ wreck(trash)
+    \\        : [r] "={x0}" (-> u64),
+    \\        : [a] "{x1}" (a),
+    \\          [b] "{x2}" (b),
+    \\        : clobbered(trash)) else asm volatile ("leaq (%%rcx,%%rdx,2), %%rax\n" ++ wreck(trash)
+    \\        : [r] "={rax}" (-> u64),
+    \\        : [a] "{rcx}" (a),
+    \\          [b] "{rdx}" (b),
+    \\        : clobbered(trash));
+    \\}
+    \\inline fn swapped(p: *u64, a: u64, comptime trash: u4) u64 {
+    \\    return if (arm) asm volatile ("ldr x4, [%[p]]\nstr x0, [%[p]]\nmov x0, x4\n" ++ wreck(trash)
+    \\        : [r] "={x0}" (-> u64),
+    \\        : [a] "{x0}" (a),
+    \\          [p] "{x1}" (p),
+    \\        : c: {
+    \\            var c = clobbered(trash);
+    \\            c.x4 = true;
+    \\            break :c c;
+    \\        }) else asm volatile ("xchgq %%rax, (%[p])\n" ++ wreck(trash)
+    \\        : [r] "={rax}" (-> u64),
+    \\        : [a] "{rax}" (a),
+    \\          [p] "{rdi}" (p),
+    \\        : clobbered(trash));
     \\}
     \\// As `std.mem.swap`, but for `noalias`.
     \\fn swap(comptime Of: type, a: *Of, b: *Of) void {
@@ -1391,8 +1587,11 @@ fn renderScalar(t: Ty, v: i128, w: *Writer) Writer.Error!void {
     if (!isFloat(t)) return w.print("{d}", .{v});
     const f = widened(t, v);
     // The tests' std has no `std.math.nan`.
-    if (!std.math.isFinite(f)) return if (t == .f32) w.print("@bitCast(@as(u32, 0x{x}))", .{@as(u32, @bitCast(toFloat(f32, v)))}) else w.print("@bitCast(@as(u64, 0x{x}))", .{@as(u64, @bitCast(f))});
-    if (t == .f32) try w.print("{d}", .{toFloat(f32, v)}) else try w.print("{d}", .{f});
+    if (!std.math.isFinite(f)) return w.print("@bitCast(@as(u{d}, 0x{x}))", .{ infoOf(t).float, @as(u64, @intCast(v)) });
+    switch (t) {
+        .f32 => try w.print("{d}", .{toFloat(f32, v)}),
+        else => try w.print("{d}", .{f}),
+    }
 }
 
 fn renderInitial(t: Ty, i: usize, k: *u32, w: *Writer) Writer.Error!void {
@@ -1444,6 +1643,7 @@ fn renderDump(t: Ty, path: *[32]u8, len: usize, w: *Writer) Writer.Error!void {
     }
     if (infoOf(t) == .@"union") try w.print("    note(@backingInt(g{0s}));\n    switch (g{0s}) {{\n", .{path[0..len]});
     if (isScalar(t)) {
+        if (!isFloat(t) and infoOf(t).int.bits > 64) return w.print("    noteWide(g{s});\n", .{path[0..len]});
         const e: []const []const u8 = if (isFloat(t)) &.{ "bits(g", ")" } else if (infoOf(t).int.signed) &.{ "@bitCast(@as(i64, g", "))" } else &.{ "g", "" };
         return w.print("    note({s}{s}{s});\n", .{ e[0], path[0..len], e[1] });
     }
@@ -1460,7 +1660,7 @@ fn renderDump(t: Ty, path: *[32]u8, len: usize, w: *Writer) Writer.Error!void {
 }
 
 fn fieldName(k: usize) u8 {
-    return "abcdefghijklmnop"[k];
+    return "abcdefghijklmnopqrstuv"[k];
 }
 
 /// Renders a function twice: first for how it uses its locals, since a
@@ -1547,10 +1747,17 @@ const Render = struct {
                 if (!r.used.isSet(x.local)) try w.print("_ = v{d};\n", .{x.local});
             },
             .assign => |x| {
+                if (x.atomic) {
+                    try w.print("@atomicStore({t}, ", .{x.to.ty});
+                    try r.pointer(x.to, true);
+                    try w.writeAll(", ");
+                    try r.expr(x.value);
+                    return w.writeAll(", .release);\n");
+                }
                 try r.place(x.to, true);
                 if (x.to.isPart()) try w.writeAll(".*");
                 try w.print(" {s}= ", .{if (x.op) |op| symbol(op) else ""});
-                try r.typed(x.value);
+                if (x.undef) try w.writeAll("undefined") else try r.typed(x.value);
                 try w.writeAll(";\n");
             },
             .when => |x| {
@@ -1643,6 +1850,11 @@ const Render = struct {
                 try w.writeAll(";\n");
             },
             .note => |e| {
+                if (!isFloat(e.ty) and infoOf(e.ty).int.bits > 64) {
+                    try w.writeAll("noteWide(");
+                    try r.expr(e);
+                    return w.writeAll(");\n");
+                }
                 try w.writeAll("note(");
                 if (isFloat(e.ty)) {
                     try w.writeAll("bits(");
@@ -1804,7 +2016,12 @@ const Render = struct {
                     .div_trunc, .div_floor, .mod => try w.writeAll(", "),
                     else => try w.print(" {s} ", .{symbol(b.tag)}),
                 }
-                if (b.tag == .shl or b.tag == .shr) try w.print("{d}", .{b.r.op.lit}) else try r.expr(b.r);
+                if (b.tag != .shl and b.tag != .shr) try r.expr(b.r) else if (b.r.op == .lit) try w.print("{d}", .{@mod(b.r.op.lit, infoOf(e.ty).int.bits)}) else {
+                    const n = std.math.log2_int(u8, infoOf(if (isVector(e.ty)) partType(e.ty, 0) else e.ty).int.bits);
+                    if (isVector(e.ty)) try w.print("@as(@Vector({d}, u{d}), @truncate(", .{ partCount(e.ty), n }) else try w.print("@as(u{d}, @truncate(", .{n});
+                    try r.expr(b.r);
+                    try w.writeAll("))");
+                }
                 try w.writeAll(")");
             },
             .not => |of| {
@@ -1821,6 +2038,12 @@ const Render = struct {
                     .float_cast => "@floatCast(",
                     .from_int => "@floatFromInt(",
                     .to_int => "@trunc(",
+                    .clz => "@clz(",
+                    .ctz => "@ctz(",
+                    .popcount => "@popCount(",
+                    .byte_swap => "@byteSwap(",
+                    .bit_reverse => "@bitReverse(",
+                    .abs => "@abs(",
                 } });
                 try r.expr(c.of);
                 try w.writeAll("))");
@@ -1835,6 +2058,42 @@ const Render = struct {
                     try r.expr(b);
                 }
                 try w.writeAll("))");
+            },
+            .atomic => |x| {
+                try w.writeAll(switch (x.tag) {
+                    .load => "@atomicLoad(",
+                    .cas => "(@cmpxchgStrong(",
+                    else => "@atomicRmw(",
+                });
+                try w.print("{t}, ", .{e.ty});
+                try r.pointer(x.of, true);
+                switch (x.tag) {
+                    .load, .cas => {},
+                    else => try w.print(", .{t}", .{x.tag}),
+                }
+                for ([_]?*Expr{ x.by, x.new }) |part| if (part) |b| {
+                    try w.writeAll(", ");
+                    try r.expr(b);
+                };
+                if (x.other) |other| {
+                    try w.writeAll(", .acq_rel, .monotonic) orelse ");
+                    try r.expr(other);
+                    return w.writeAll(")");
+                }
+                try w.writeAll(if (x.tag == .load) ", .acquire)" else ", .monotonic)");
+            },
+            .assembly => |x| {
+                try w.print("{t}(", .{x.tag});
+                if (x.of) |of| {
+                    try r.pointer(of, true);
+                    try w.writeAll(", ");
+                }
+                try r.expr(x.l);
+                if (x.r) |b| {
+                    try w.writeAll(", ");
+                    try r.expr(b);
+                }
+                try w.print(", {d})", .{x.trash});
             },
             .splat => |of| {
                 try w.print("@as({t}, @splat(", .{e.ty});
@@ -2001,6 +2260,9 @@ const Render = struct {
             .add_wrap => "+%",
             .sub_wrap => "-%",
             .mul_wrap => "*%",
+            .add_sat => "+|",
+            .sub_sat => "-|",
+            .mul_sat => "*|",
             .add => "+",
             .sub => "-",
             .mul => "*",
@@ -2057,10 +2319,10 @@ const Generator = struct {
     leaf: bool = false,
 
     const Error = Allocator.Error;
-    const scalars = [_]Ty{ .u8, .u8, .i8, .u16, .i32, .u32, .u32, .u64, .usize, .u3, .i5 };
+    const scalars = [_]Ty{ .u8, .u8, .i8, .u16, .i32, .u32, .u32, .u64, .i64, .usize, .u3, .i5, .u100, .i100 };
     const numbers = scalars ++ [_]Ty{ .f32, .f64, .f64 };
-    const vectors = [_]Ty{ .X, .X, .Y, .Z, .L };
-    const aggregates = vectors ++ [_]Ty{ .D, .D } ++ [_]Ty{ .S, .S, .T, .B, .N, .N, .A, .W, .P, .M } ++ tagged ++ [_]Ty{ .K, .Qu, .Qu, .Qs, .I };
+    const vectors = [_]Ty{ .X, .X, .Y, .Z, .L, .C, .E, .F, .H, .Q };
+    const aggregates = vectors ++ [_]Ty{ .D, .D, .O, .O } ++ [_]Ty{ .S, .S, .T, .B, .N, .N, .A, .W, .P, .M } ++ tagged ++ [_]Ty{ .K, .Qu, .Qu, .Qs, .I };
     const tagged = [_]Ty{ .Ou, .Os, .Os, .On, .U, .U, .J, .J, .Oq };
 
     fn chance(g: *Generator, percent: u8) bool {
@@ -2206,7 +2468,7 @@ const Generator = struct {
         for (0..@intCast(n)) |_| {
             if (g.left <= 0) break;
             g.left -= 1;
-            if (g.chance(if (g.loops != 0) 40 else 20)) try g.reread(&list) else switch (g.r.uintLessThan(u8, 61)) {
+            if (g.chance(if (g.loops != 0) 40 else 20)) try g.reread(&list) else switch (g.r.uintLessThan(u8, 64)) {
                 0, 1, 2 => try g.total(&list),
                 3, 4 => try g.choice(&list),
                 5, 15 => try g.unused(&list),
@@ -2215,6 +2477,7 @@ const Generator = struct {
                 7, 8, 9 => try g.lend(&list),
                 12, 13, 14 => try g.update(&list),
                 40, 41 => try g.guard(&list),
+                61, 62, 63 => try g.bounded(&list),
                 42, 43, 44 => try g.open(&list),
                 45, 46, 47 => try g.recopy(&list),
                 48, 49, 50 => try g.iterate(&list),
@@ -2356,10 +2619,7 @@ const Generator = struct {
         const parts = try g.arena.alloc(*Expr, partCount(ty));
         for (parts, 0..) |*part, k| {
             const from = if (infoOf(ty) == .array) g.r.uintLessThan(usize, parts.len) else k;
-            const step: Place.Step = if (infoOf(ty) == .array) .{ .index = try g.lit(.usize, from) } else .{ .field = @intCast(from) };
-            var q = p;
-            q.ty = partType(ty, k);
-            q.steps = try std.mem.concat(g.arena, Place.Step, &.{ p.steps, &.{step} });
+            const q = try g.partAt(p, @intCast(from));
             part.* = if (g.chance(80)) try g.make(q.ty, .{ .read = q }) else try g.expr(q.ty, 0);
         }
         return g.make(ty, .{ .init = parts });
@@ -2452,6 +2712,45 @@ const Generator = struct {
         };
         const is = try g.make(.bool, .{ .is = .{ .k = if (infoOf(p.ty) == .optional) 1 else k, .of = e } });
         try out.append(g.arena, .{ .when = .{ .c = is, .then = body.items, .other = &.{} } });
+    }
+
+    /// Writes `p`, with `value` or of it, in one of the ways there are.
+    fn change(g: *Generator, p: Place, value: *Expr) Error!Stmt {
+        const how = g.r.uintLessThan(u8, 7);
+        if (how == 6 and (isAtomic(p.ty) or isFloat(p.ty)) and !packedPart(p, .pointer)) {
+            // Debug fills it with 0xaa.
+            const raw: i128 = if (p.ty == .f32) 0xaaaa_aaaa else if (isFloat(p.ty)) 0xaaaa_aaaa_aaaa_aaaa else wrap(p.ty, 0xaaaa_aaaa_aaaa_aaaa);
+            return .{ .assign = .{ .to = p, .op = null, .undef = true, .value = try g.lit(p.ty, raw) } };
+        }
+        if (how < 2 or !isAtomic(p.ty) or packedPart(p, .pointer)) return .{ .assign = .{ .to = p, .op = null, .value = value } };
+        if (how == 2) return .{ .assign = .{ .to = p, .op = null, .atomic = true, .value = value } };
+        if (how == 3 and p.ty == .u64) return .{ .discard = try g.make(.u64, .{ .assembly = .{ .tag = .swapped, .trash = g.r.int(u4), .of = p, .l = value } }) };
+        return .{ .discard = try g.make(p.ty, .{ .atomic = .{ .tag = g.any(Atomic, &.{ .Add, .Or, .Xchg, .Max }), .of = p, .by = value } }) };
+    }
+
+    /// Reads an element where its index is known to be one, perhaps after
+    /// a write that changes that.
+    fn bounded(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
+        const ty = g.any(Ty, &.{ .u8, .u32, .u64, .u64, .usize });
+        const p = (try g.place(ty, .write, 0)).?;
+        const all = (try g.place(g.any(Ty, &.{ .A, .W, .R, .V }), .read, 0)).?;
+        const i = try g.make(ty, .{ .read = p });
+        if (known(g, i)) return;
+        var body: std.ArrayList(Stmt) = .empty;
+        const outer = g.visible.items.len;
+        switch (g.r.uintLessThan(u8, 6)) {
+            0 => {},
+            1 => try g.stmt(&body),
+            else => try body.append(g.arena, try g.change(g.alias(p), try g.lit(ty, g.r.uintLessThan(u8, 4)))),
+        }
+        var element = all;
+        const at = try g.make(.usize, .{ .cast = .{ .tag = .as, .of = i } });
+        element.steps = try std.mem.concat(g.arena, Place.Step, &.{ all.steps, &.{.{ .index = if (ty == .usize) i else at }} });
+        element.ty = partType(all.ty, 0);
+        try g.note(&body, try g.look(try g.make(element.ty, .{ .read = element })));
+        g.visible.shrinkRetainingCapacity(outer);
+        const less = try g.make(.bool, .{ .cmp = .{ .tag = .lt, .l = i, .r = try g.lit(ty, @intCast(partCount(all.ty))) } });
+        try out.append(g.arena, .{ .when = .{ .c = less, .then = body.items, .other = &.{} } });
     }
 
     /// Opens an optional or union, and writes it before the part is used.
@@ -2793,7 +3092,7 @@ const Generator = struct {
     fn clobber(g: *Generator, ty: Ty, p: Place) Error!?*Expr {
         if (!g.usable(p, .write)) return null;
         const to = g.alias(if (g.r.boolean()) p else try g.within(p));
-        const body = try g.arena.dupe(Stmt, &.{.{ .assign = .{ .to = to, .op = null, .value = try g.expr(to.ty, 0) } }});
+        const body = try g.arena.dupe(Stmt, &.{try g.change(to, try g.expr(to.ty, 0))});
         g.label += 1;
         const last = try g.expr(ty, 0);
         const e = try g.make(ty, .{ .block = .{ .label = g.label, .stmts = body, .c = if (g.r.boolean()) try g.lit(.bool, 0) else try g.compare(0), .early = try g.expr(ty, 0), .last = last } });
@@ -2934,7 +3233,8 @@ const Generator = struct {
                     break :s .{ .assign = .{ .to = to, .op = null, .value = try g.make(ty, .{ .call = try g.call(f, false, 1) }) } };
                 };
                 const op: ?Bin = if (isScalar(ty) and g.chance(40)) (if (isFloat(ty)) g.any(Bin, &.{ .add, .sub, .mul }) else g.any(Bin, &.{ .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor })) else null;
-                break :s .{ .assign = .{ .to = to, .op = op, .value = try g.expr(ty, 2) } };
+                const atomic_ = op == null and isAtomic(ty) and !packedPart(to, .pointer) and g.chance(15);
+                break :s .{ .assign = .{ .to = to, .op = op, .atomic = atomic_, .value = try g.expr(ty, 2) } };
             },
             17, 18 => .{ .when = .{ .c = try g.expr(.bool, 1), .then = try g.scope(3), .other = if (g.chance(50)) try g.scope(3) else &.{} } },
             19, 34, 35 => .{ .pick = .{ .on = try g.expr(.u8, 1), .bodies = .{ try g.scope(2), try g.scope(2), try g.scope(2) } } },
@@ -3011,7 +3311,7 @@ const Generator = struct {
     fn literal(g: *Generator, ty: Ty) Error!*Expr {
         if (isFloat(ty)) {
             const v = g.any(f64, &.{ 0, 0, 1, 1, 0.5, -1.5, 2, 3, 1e10, 0.1, 16_777_217, -2.5, 300, std.math.inf(f64), std.math.nan(f64) });
-            return g.lit(ty, if (ty == .f32) fromFloat(@as(f32, @floatCast(v))) else fromFloat(v));
+            return g.lit(ty, rounded(ty, v));
         }
         const int = infoOf(ty).int;
         const max = (@as(i128, 1) << @intCast(int.bits - @intFromBool(int.signed))) - 1;
@@ -3285,15 +3585,18 @@ const Generator = struct {
             return g.make(ty, .{ .reduce = .{ .tag = if (isFloat(ty)) (if (g.r.boolean()) .Add else .Mul) else g.r.enumValue(@FieldType(@FieldType(@FieldType(Expr, "op"), "reduce"), "tag")), .of = e } });
         };
         if (isFloat(ty)) return g.float(ty, d);
-        if (g.chance(5)) {
-            const of = try g.expr(if (g.r.boolean()) .f64 else .f32, d);
+        if (infoOf(ty).int.bits <= 64 and g.chance(5)) {
+            const of = try g.expr(g.any(Ty, &.{ .f32, .f64 }), d);
             if (!known(g, of)) {
                 const low = try g.make(of.ty, .{ .fun = .{ .tag = .max, .l = of, .r = try g.lit(of.ty, 0) } });
-                const seven = if (of.ty == .f32) fromFloat(@as(f32, 7)) else fromFloat(@as(f64, 7));
-                const small = if (g.chance(20)) of else try g.make(of.ty, .{ .fun = .{ .tag = .min, .l = low, .r = try g.lit(of.ty, seven) } });
+                const small = if (g.chance(20)) of else try g.make(of.ty, .{ .fun = .{ .tag = .min, .l = low, .r = try g.lit(of.ty, rounded(of.ty, 7)) } });
                 return g.make(ty, .{ .cast = .{ .tag = .to_int, .of = small } });
             }
         }
+        if (isAtomic(ty) and g.chance(5)) if (try g.atomic(ty, d)) |e| return e;
+        if (ty == .u64 and g.chance(20)) return g.assembly(d);
+        if (g.chance(5)) return g.make(ty, .{ .fun = .{ .tag = if (g.r.boolean()) .min else .max, .l = try g.expr(ty, d), .r = try g.expr(ty, d) } });
+        if (g.chance(5)) return g.bits(ty, d);
         if ((ty == .u32 or ty == .u64) and g.chance(3)) return g.make(ty, .{ .cast = .{ .tag = .bit_cast, .of = try g.expr(if (ty == .u32) .f32 else .f64, d) } });
         const int = infoOf(ty).int;
         if (ty == .usize and g.chance(20)) return g.make(ty, .{ .len = try g.expr(if (g.chance(70)) .Qu else .Qs, d) });
@@ -3301,7 +3604,7 @@ const Generator = struct {
             0 => return g.literal(ty),
             1 => return g.make(ty, .{ .not = try g.expr(ty, d) }),
             2, 3, 4 => {
-                const from = g.any(Ty, &.{ .bool, .u8, .i8, .u16, .i32, .u32, .u64, .usize, .u3, .i5 });
+                const from = g.any(Ty, &.{ .bool, .u8, .i8, .u16, .i32, .u32, .u64, .i64, .usize, .u3, .i5, .u100, .i100 });
                 const has = infoOf(from).int;
                 const of = try g.expr(from, d);
                 if (from == .bool) return g.make(ty, .{ .cast = .{ .tag = .from_bool, .of = of } });
@@ -3316,10 +3619,18 @@ const Generator = struct {
             },
             5 => {
                 const of = try g.expr(ty, d);
-                return g.make(ty, .{ .bin = .{ .tag = if (g.r.boolean()) .shl else .shr, .l = of, .r = try g.lit(.u8, g.r.uintLessThan(u8, int.bits)) } });
+                const by = if (std.math.isPowerOfTwo(int.bits) and g.chance(40)) try g.expr(g.any(Ty, &.{ .u8, .u32, .usize }), d) else try g.lit(.u8, g.r.uintLessThan(u8, int.bits));
+                return g.make(ty, .{ .bin = .{ .tag = if (g.r.boolean()) .shl else .shr, .l = of, .r = by } });
             },
             6 => {
                 const l = try g.expr(ty, d);
+                // The tests' std has none of 100 bits.
+                if (int.bits > 64) return l;
+                if (int.signed and g.chance(30)) {
+                    const r = try g.expr(ty, d);
+                    if (known(g, l) or known(g, r)) return l;
+                    return g.make(ty, .{ .bin = .{ .tag = if (g.r.boolean()) .div_trunc else .div_floor, .l = l, .r = r } });
+                }
                 if (int.signed) return g.make(ty, .{ .bin = .{ .tag = g.any(Bin, &.{ .div_trunc, .div_floor, .mod }), .l = l, .r = try g.lit(ty, g.any(u8, &.{ 1, 2, 3, 7 })) } });
                 const r = if (g.chance(60)) try g.lit(ty, g.any(u8, &.{ 1, 2, 3, 7 })) else try g.expr(ty, d);
                 if (r.op != .lit and known(g, r)) return l;
@@ -3334,21 +3645,63 @@ const Generator = struct {
                 const l = if (g.chance(15)) try g.literal(ty) else try g.expr(ty, d);
                 const r = if (l.op != .lit and g.chance(30)) try g.literal(ty) else if (l.op == .read and g.chance(15)) try g.make(ty, l.op) else try g.expr(ty, d);
                 const checked = n == 8 and !(known(g, l) or known(g, r));
-                return g.make(ty, .{ .bin = .{ .tag = if (checked) g.any(Bin, &.{ .add, .sub, .mul }) else g.any(Bin, &.{ .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor }), .l = l, .r = r } });
+                return g.make(ty, .{ .bin = .{ .tag = if (checked) g.any(Bin, &.{ .add, .sub, .mul }) else g.any(Bin, &.{ .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .add_sat, .sub_sat, .mul_sat }), .l = l, .r = r } });
             },
         }
+    }
+
+    /// Of a scalar in memory, null if there is none.
+    fn atomic(g: *Generator, ty: Ty, d: u8) Error!?*Expr {
+        const of = try g.place(ty, .pointer, d) orelse return null;
+        const tag = g.r.enumValue(Atomic);
+        return switch (tag) {
+            .load => try g.make(ty, .{ .atomic = .{ .tag = tag, .of = of, .by = null } }),
+            .cas => cas: {
+                // Sometimes what it is.
+                const by = if (g.chance(60)) try g.make(ty, .{ .read = of }) else try g.expr(ty, d);
+                break :cas try g.make(ty, .{ .atomic = .{ .tag = tag, .of = of, .by = by, .new = try g.expr(ty, d), .other = try g.expr(ty, d) } });
+            },
+            else => try g.make(ty, .{ .atomic = .{ .tag = tag, .of = of, .by = try g.expr(ty, d) } }),
+        };
+    }
+
+    fn assembly(g: *Generator, d: u8) Error!*Expr {
+        const trash = g.r.int(u4);
+        if (g.chance(40)) if (try g.place(.u64, .pointer, d)) |of|
+            return g.make(.u64, .{ .assembly = .{ .tag = .swapped, .trash = trash, .of = of, .l = try g.expr(.u64, d) } });
+        return g.make(.u64, .{ .assembly = .{ .tag = if (g.r.boolean()) .minus else .twice, .trash = trash, .l = try g.expr(.u64, d), .r = try g.expr(.u64, d) } });
+    }
+
+    /// Of an integer's bits, or a vector's of them.
+    fn bits(g: *Generator, ty: Ty, d: u8) Error!*Expr {
+        const signed: ?Ty = switch (ty) {
+            .u8 => .i8,
+            .u32 => .i32,
+            .u64 => .i64,
+            .u100 => .i100,
+            .Z => .C,
+            .X => .F,
+            else => null,
+        };
+        if (signed) |from| if (g.chance(30)) return g.make(ty, .{ .cast = .{ .tag = .abs, .of = try g.expr(from, d) } });
+        const n = infoOf(if (isVector(ty)) partType(ty, 0) else ty).int.bits;
+        if (n % 16 == 0 and g.chance(30)) return g.make(ty, .{ .cast = .{ .tag = .byte_swap, .of = try g.expr(ty, d) } });
+        if (n < 8 or g.chance(20)) return g.make(ty, .{ .cast = .{ .tag = .bit_reverse, .of = try g.expr(ty, d) } });
+        const from = if (isVector(ty)) ty else g.any(Ty, &scalars);
+        return g.make(ty, .{ .cast = .{ .tag = g.any(@FieldType(@FieldType(@FieldType(Expr, "op"), "cast"), "tag"), &.{ .clz, .ctz, .popcount }), .of = try g.expr(from, d) } });
     }
 
     fn float(g: *Generator, ty: Ty, d: u8) Error!*Expr {
         switch (g.r.uintLessThan(u8, 14)) {
             0 => return g.literal(ty),
             1, 2, 3 => {
-                const of = try g.expr(g.any(Ty, &.{ .u8, .i32, .u32, .u64, .usize, .i5, .i8 }), d);
+                const of = try g.expr(g.any(Ty, &.{ .u8, .u16, .i32, .u32, .u64, .i64, .usize, .i5, .i8 }), d);
                 return g.make(ty, .{ .cast = .{ .tag = .from_int, .of = of } });
             },
             4, 5 => {
-                const of = try g.expr(if (ty == .f32) .f64 else .f32, d);
-                return g.make(ty, .{ .cast = .{ .tag = if (ty == .f32) .float_cast else .as, .of = of } });
+                const from = g.any(Ty, &.{ .f32, .f64 });
+                const of = try g.expr(from, d);
+                return g.make(ty, .{ .cast = .{ .tag = if (infoOf(ty).float < infoOf(from).float) .float_cast else .as, .of = of } });
             },
             6, 7, 8 => return g.applied(ty, d),
             else => {
@@ -3373,7 +3726,7 @@ const Generator = struct {
         switch (g.r.uintLessThan(u8, 16)) {
             0, 1, 2 => return g.make(ty, .{ .splat = try g.expr(child, d) }),
             3, 4 => {
-                const of = if (g.r.boolean()) ty else if (ty == .X) .Y else if (ty == .Y) .X else ty;
+                const of = if (g.r.boolean()) ty else g.likeWide(ty);
                 return g.make(ty, .{ .select = .{ .tag = g.r.enumValue(Cmp), .l = try g.expr(of, d), .r = try g.expr(of, d), .t = try g.expr(ty, d), .e = try g.expr(ty, d) } });
             },
             5, 6 => {
@@ -3384,21 +3737,41 @@ const Generator = struct {
                 }
                 return g.make(ty, .{ .shuffle = .{ .a = try g.expr(ty, d), .b = try g.expr(ty, d), .mask = mask } });
             },
-            7 => switch (ty) {
-                .X => return g.make(ty, .{ .cast = .{ .tag = .bit_cast, .of = try g.expr(.Y, d) } }),
-                .Y => return g.make(ty, .{ .cast = .{ .tag = if (g.chance(70)) .from_int else .bit_cast, .of = try g.expr(.X, d) } }),
-                else => return null,
+            7 => {
+                const from = g.likeWide(ty);
+                if (from == ty) return null;
+                const has = infoOf(partType(from, 0));
+                const of = try g.expr(from, d);
+                if (isFloat(child) and has == .int and g.chance(70)) return g.make(ty, .{ .cast = .{ .tag = .from_int, .of = of } });
+                if (ty == .E) return g.make(ty, .{ .cast = .{ .tag = if (g.chance(85) or known(g, of)) .truncate else .int_cast, .of = of } });
+                return g.make(ty, .{ .cast = .{ .tag = if (ty == .Q) .as else .bit_cast, .of = of } });
             },
-            8, 9 => return if (isFloat(child)) try g.applied(ty, d) else try g.make(ty, .{ .not = try g.expr(ty, d) }),
+            8, 9 => if (isFloat(child)) return g.applied(ty, d) else switch (g.r.uintLessThan(u8, 3)) {
+                0 => return g.make(ty, .{ .not = try g.expr(ty, d) }),
+                1 => return g.bits(ty, d),
+                else => {
+                    const counts: Ty = if (ty == .C) .Z else if (ty == .F) .X else ty;
+                    const by = if (g.r.boolean()) try g.make(counts, .{ .splat = try g.lit(partType(counts, 0), g.r.uintLessThan(u8, infoOf(child).int.bits)) }) else try g.expr(counts, d);
+                    return g.make(ty, .{ .bin = .{ .tag = if (g.r.boolean()) .shl else .shr, .l = try g.expr(ty, d), .r = by } });
+                },
+            },
             10, 11, 12, 13 => {
                 const l = try g.expr(ty, d);
                 const r = try g.expr(ty, d);
                 const both = known(g, l) or known(g, r);
-                const ops: []const Bin = if (isFloat(child)) (if (both) &.{ .add, .sub, .mul } else &.{ .add, .sub, .mul, .div }) else if (!both and g.chance(15)) &.{ .add, .sub, .mul } else &.{ .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor };
+                const ops: []const Bin = if (isFloat(child)) (if (both) &.{ .add, .sub, .mul } else &.{ .add, .sub, .mul, .div }) else if (!both and g.chance(15)) &.{ .add, .sub, .mul } else &.{ .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .add_sat, .sub_sat, .mul_sat };
                 return g.make(ty, .{ .bin = .{ .tag = g.any(Bin, ops), .l = l, .r = r } });
             },
             14 => return g.make(ty, .{ .fun = .{ .tag = if (g.r.boolean()) .min else .max, .l = try g.expr(ty, d), .r = try g.expr(ty, d) } }),
             else => return null,
+        }
+    }
+
+    /// A vector type of as many elements as `ty`, which may be `ty`.
+    fn likeWide(g: *Generator, ty: Ty) Ty {
+        while (true) {
+            const of = g.any(Ty, &vectors);
+            if (partCount(of) == partCount(ty)) return of;
         }
     }
 
@@ -3440,6 +3813,8 @@ const Generator = struct {
         }
         const l = try g.expr(of, depth);
         if (!isFloat(of) and g.chance(12)) return g.make(.bool, .{ .overflow = .{ .tag = g.any(Bin, &.{ .add, .sub, .mul }), .bit = true, .l = l, .r = try g.expr(of, depth) } });
+        // One that a pass can decide.
+        if (l.op == .read and g.chance(8)) return g.make(.bool, .{ .cmp = .{ .tag = g.r.enumValue(Cmp), .l = l, .r = try g.make(of, l.op) } });
         return g.make(.bool, .{ .cmp = .{ .tag = g.r.enumValue(Cmp), .l = l, .r = if (g.chance(40) and l.op != .lit) try g.literal(of) else try g.expr(of, depth) } });
     }
 
@@ -3473,11 +3848,14 @@ const Generator = struct {
             .read => |p| p.base == .local and g.locals.items[p.base.local].known,
             .bin => |b| switch (b.tag) {
                 .mul_wrap, .mul, .bit_and, .rem, .mod, .div, .div_trunc, .div_floor => known(g, b.l) or b.r.op == .lit and b.r.op.lit <= 1 or b.r.op != .lit and known(g, b.r),
-                .bit_or => known(g, b.l) or known(g, b.r),
+                .bit_or, .add_sat, .sub_sat, .mul_sat => known(g, b.l) or known(g, b.r),
+                .shl, .shr => known(g, b.l),
                 else => known(g, b.l) and known(g, b.r),
             },
             .not => |x| known(g, x),
             .fun => |x| known(g, x.l) or x.r != null and known(g, x.r.?),
+            .atomic => |x| x.other != null and known(g, x.other.?),
+            .assembly => false,
             .splat => |x| known(g, x),
             .select => |x| known(g, x.l) or known(g, x.r) or known(g, x.t) or known(g, x.e),
             .shuffle => |x| known(g, x.a) or known(g, x.b),
@@ -3689,7 +4067,7 @@ const Reducer = struct {
         if (e.op == .lit or e.op == .null) return;
         if (infoOf(e.ty) == .optional and r.now()) return r.become(e, .{ .ty = e.ty, .op = .null });
         if (e.bare and r.now()) return r.become(e, .{ .ty = e.ty, .op = e.op });
-        if (isFloat(e.ty) and r.now()) return r.become(e, .{ .ty = e.ty, .op = .{ .lit = if (e.ty == .f32) fromFloat(@as(f32, 1)) else fromFloat(@as(f64, 1)) } });
+        if (isFloat(e.ty) and r.now()) return r.become(e, .{ .ty = e.ty, .op = .{ .lit = rounded(e.ty, 1) } });
         if (infoOf(e.ty) == .int) for ([_]i128{ 0, 1 }) |v| if (r.now()) return r.become(e, .{ .ty = e.ty, .op = .{ .lit = v } });
         if (isFloat(e.ty) and e.op == .lit) return;
         var parts: [4]*Expr = undefined;
@@ -3740,6 +4118,21 @@ const Reducer = struct {
                 };
                 if (e.op != .fun or e.op.fun.r == null) break :all parts[0..1];
                 parts[1] = e.op.fun.r.?;
+                break :all parts[0..2];
+            },
+            .atomic => |x| all: {
+                try r.place(x.of);
+                var n: usize = 0;
+                for ([_]?*Expr{ x.by, x.new, x.other }) |part| if (part) |p| {
+                    parts[n] = p;
+                    n += 1;
+                };
+                break :all parts[0..n];
+            },
+            .assembly => |x| all: {
+                if (x.of) |of| try r.place(of);
+                parts[0] = x.l;
+                parts[1] = x.r orelse break :all parts[0..1];
                 break :all parts[0..2];
             },
             .select => |x| all: {

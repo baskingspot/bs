@@ -9,10 +9,12 @@ pub const files = [_]File{
     .{ .path = "std/lang/assembly.zig", .bytes = @embedFile("std/lang/assembly.zig") },
     .{ .path = "std/debug/no_panic.zig", .bytes = @embedFile("std/debug/no_panic.zig") },
     .{ .path = "compiler_rt.zig", .bytes = @embedFile("compiler_rt.zig") },
+    .{ .path = "compiler_rt/floor_ceil.zig", .bytes = @embedFile("compiler_rt/floor_ceil.zig") },
     .{ .path = "compiler_rt/fmod.zig", .bytes = @embedFile("compiler_rt/fmod.zig") },
     .{ .path = "compiler_rt/memcpy.zig", .bytes = @embedFile("compiler_rt/memcpy.zig") },
     .{ .path = "compiler_rt/memmove.zig", .bytes = @embedFile("compiler_rt/memmove.zig") },
     .{ .path = "compiler_rt/ssp.zig", .bytes = @embedFile("compiler_rt/ssp.zig") },
+    .{ .path = "compiler_rt/trunc.zig", .bytes = @embedFile("compiler_rt/trunc.zig") },
     .{ .path = "compiler/test_runner.zig", .bytes = @embedFile("compiler/test_runner.zig") },
 };
 
