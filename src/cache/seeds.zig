@@ -376,6 +376,12 @@ pub fn mapOldZirToNew(
     new_zir: *const Zir,
     inst_map: *std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index),
 ) Allocator.Error!void {
+    // `Zir.findTrackable` panics at a `suspend` block, so nothing in such a
+    // file maps, as if all of it changed.
+    for ([_]*const Zir{ old_zir, new_zir }) |zir| {
+        if (std.mem.findScalar(Zir.Inst.Tag, zir.instructions.items(.tag), .suspend_block) != null) return;
+    }
+
     // Contain ZIR indexes of namespace declaration instructions, e.g. struct_decl, union_decl, etc.
     // Not `declaration`, as this does not create a namespace.
     const MatchedZirDecl = struct {
