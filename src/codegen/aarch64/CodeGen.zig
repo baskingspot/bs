@@ -331,7 +331,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
     const func = ip.keyPayload(.func, ir.func);
     const gpa = emit.gpa;
     try emit.ssa.build(gpa, ir);
-    // No coverage points: main.zig refuses -ffuzz for aarch64-macos.
+    // No coverage points: options.zig refuses -ffuzz for aarch64.
     try emit.ssa.place(gpa, ir, ip, false);
     var cg: CodeGen = .{
         .emit = emit,

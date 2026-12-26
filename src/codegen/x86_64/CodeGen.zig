@@ -2,8 +2,8 @@
 //! first built into the shared SSA form (`../Ssa.zig`), whose blocks this
 //! file emits in layout order. Values still lower through per-instruction
 //! code, but scalar values get registers from linear scan and the rest
-//! share stack slots by lifetime (step 2 of docs/slop/architecture.md,
-//! "Optimizing backend"; see "Registers" below).
+//! share stack slots by lifetime (docs/slop/architecture.md, "Optimizing
+//! backend"; see "Registers" below).
 //!
 //! Frame: `push rbp; mov rbp, rsp`, the callee-saved registers the function
 //! uses, `sub rsp, N`. Slots are at negative offsets from rbp, below the
@@ -141,7 +141,7 @@ rotates: std.AutoHashMapUnmanaged(u32, Rotate),
 /// `mul` that `planMulWide` stopped computing (`Home.dead`), by value.
 mul_dead: std.AutoHashMapUnmanaged(u32, void),
 /// rbp offset of the slot holding the error return trace pointer: an
-/// `.auto` function's from r9, another's from `set_err_return_trace`.
+/// `.auto` function's from rax, another's from `set_err_return_trace`.
 /// Null in a function that has none, whose `.auto` calls pass null.
 trace_slot: ?i32 = null,
 /// The callee-saved registers the function's values use (`alloc_regs`
@@ -2159,8 +2159,8 @@ pub fn normalize(cg: *CodeGen, reg: Reg, ty: Index) Error!void {
 // f32 and f64 values get xmm8-xmm15 (`float_regs`) under the same
 // condition.
 // A register holds its value extended to 64 bits, as `load` leaves it.
-// Inline assembly names registers itself, so a function containing some
-// keeps every value in memory.
+// Inline assembly names registers itself, so a value that meets a statement
+// takes none of the registers the statement uses (`planRegisters`).
 
 /// The registers the allocator hands out: the callee-saved ones, in the
 /// order the prologue saves them, then the caller-saved ones no lowering

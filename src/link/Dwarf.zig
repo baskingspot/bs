@@ -1,7 +1,7 @@
 //! DWARF 5 debug info for the linkers: a compile unit per `Atom.Debug.unit`,
 //! with a subprogram entry (and an inlined subroutine entry per inline call)
 //! per `Atom.Debug` entry and a line-number program with the unit's files
-//! and a sequence per entry; and x86_64 call frame information for
+//! and a sequence per entry; and call frame information for
 //! .eh_frame. Type and variable info come later.
 //!
 //! A unit's functions are not contiguous in .text, so its address ranges
@@ -1163,8 +1163,7 @@ const ForeignFiles = struct {
 };
 
 // Call frame information (.eh_frame and .eh_frame_hdr, x86_64 and
-// aarch64). Every
-// function with a frame (`Atom.unwind` other than `none`) gets one FDE,
+// aarch64). Every function with a frame (`Atom.unwind` other than `none`) gets one FDE,
 // all sharing the CIE at the start of .eh_frame. An FDE's size depends on
 // its unwind record and code size alone (`fdeSize`), so the layout pass
 // sizes each chunk's FDEs and the linker places them before writing any.

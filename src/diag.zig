@@ -1097,7 +1097,7 @@ fn renderJson(w: *Writer, d: Diagnostic) Writer.Error!void {
 }
 
 // ---------------------------------------------------------------------------
-// Fixes (step 5)
+// Fixes
 
 const Ast = std.zig.Ast;
 

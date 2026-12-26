@@ -12,10 +12,9 @@
 //!   error codes, and entry.
 //! - The error codes of the last build are assigned first, so they stay
 //!   stable across builds (`seedErrors`).
-//!
-//! Re-analyzing only the units an edit reaches, from the manifest's
-//! reverse edges, is the next step; it needs Sema to load the results of
-//! the units it does not re-analyze.
+//! - A build whose inputs changed analyzes only the units the edits reach
+//!   and loads the results of the others (`beginReplay`, `Replay.zig`).
+//! - A first build replays another compilation's manifest (`useDonor`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -1929,7 +1928,7 @@ fn linkOrCopy(from: Io.Dir, name: []const u8, to: Io.Dir, io: Io) !void {
 /// the most files with this build (same key and content; then the
 /// newest), and links its store
 /// packs into the compilation's directory. The build replays it as an edit
-/// build (`beginReplay`, eagerly, so that it links and records in full):
+/// build (`beginReplay`, which decides whether lazily):
 /// the donor's other files are changed inputs (`Replay.create`), so what
 /// this build loads is what it shares with the donor, typically std.
 /// Without a donor, or if its packs cannot be linked, the build is cold.

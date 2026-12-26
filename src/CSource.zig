@@ -12,7 +12,7 @@
 //! adds their objects to its link inputs at its first sync point
 //! (`Emit.sync`), before it pulls archive members and compiler_rt for
 //! them. Each object has a record in `<local cache>/bs/tc/` (ToolRecord),
-//! keyed by bs, upstream zig, the arguments and the source, which lists
+//! keyed by upstream zig, the arguments and the source, which lists
 //! the headers Clang read: a build whose files all stat as recorded runs
 //! nothing.
 
@@ -1601,7 +1601,7 @@ fn runCc(arena: Allocator, io: Io, argv: []const []const u8, env: *const std.pro
 }
 
 /// Execs upstream zig with `args`, `bs ar ...` as `zig ar ...`
-/// (main.zig's `forwarded_commands`).
+/// (cli.zig's `forwarded_commands`).
 pub fn forward(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
     const zig = toolchain.findZig(arena, io, environ);
     const path = zig.found orelse diag.fatal("'{s}' runs upstream zig 0.17.1; bs looked for it in BS_ZIG, as 'zig' on PATH, and in {s}", .{ args[0], zig.looked });

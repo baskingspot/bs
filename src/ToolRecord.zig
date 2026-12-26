@@ -6,7 +6,7 @@
 //! `<local cache>/o/<key>/`.
 //! The key covers the tool, its arguments and the source path, not the
 //! files' contents, so the output keeps its path across header edits, and
-//! a build whose files all stat as recorded runs nothing (docs/
+//! a build whose files all stat as recorded runs nothing (docs/slop/
 //! architecture.md, "C interop"). The cache's trimming counts a record and
 //! its output directory as one entry, by the record's mtime.
 

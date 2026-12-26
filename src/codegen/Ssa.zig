@@ -59,8 +59,8 @@ block_loop: std.ArrayList(u32),
 /// for functions that use the preserve_none convention.
 no_regs: bool,
 
-/// Liveness and register allocation, per IR instruction (values are IR
-/// instructions until the SSA gets its own ops). Positions number the
+/// Liveness and register allocation, per IR instruction (each value is
+/// one). Positions number the
 /// values and terminators in layout order: value `i` is at `2 * i + 2`,
 /// and the terminator of a block whose values end before value `i` at
 /// `2 * i + 1`.

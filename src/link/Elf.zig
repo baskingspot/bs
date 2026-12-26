@@ -21,11 +21,11 @@
 //!       present if `Options.debug` is not empty)
 //!       .symtab, .strtab, .shstrtab, section headers (not loaded)
 //!
-//! Debug info is DWARF 5 with one compile unit for the whole output: one
-//! subprogram entry and one line-number sequence, wrapping the function's
-//! own fragment, per entry of `Options.debug`. The entries come separately
-//! from the atoms, so that linking without them never reads them, and with
-//! them the debug passes stream through them in chunks of their own.
+//! Debug info is DWARF 5 with a compile unit per module (`Atom.Debug.unit`):
+//! one subprogram entry and one line-number sequence, wrapping the function's
+//! own fragment, per entry of `Options.debug` (`Dwarf.zig`). The entries come
+//! separately from the atoms, so that linking without them never reads them,
+//! and with them the debug passes stream through them in chunks of their own.
 //!
 //! Call frame information is one .eh_frame CIE and an FDE per entry whose
 //! atom has a frame (`Atom.unwind`: frame-pointer, with the registers it

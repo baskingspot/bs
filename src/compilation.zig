@@ -285,9 +285,10 @@ pub const Job = struct {
 
     /// Whether a build with an output can use the on-disk cache.
     pub fn cacheable(job: *const Job) bool {
-        // The numbered link has no position-independent layout yet (`Elf`);
-        // -fPIE and -dynamic imply -fPIC (and -lc on objects and
-        // libraries). A library of C only has no Zig to cache; its
+        // The manifest records no position-independent output, and no such
+        // atom reaches the store (docs/slop/architecture.md,
+        // "Position-independent code and shared libraries"); -fPIE and
+        // -dynamic imply -fPIC (and -lc on objects and libraries). A library of C only has no Zig to cache; its
         // objects have their records.
         // On aarch64-macos only executables (`Incremental.macos`): its
         // objects and static libraries keep the inputs record.

@@ -40,8 +40,8 @@ ip: InternPool,
 /// Root struct type of each file, `.none` until imported.
 file_root_types: std.ArrayList(InternPool.Index),
 namespaces: std.ArrayList(Namespace),
-/// Dependencies recorded per unit by `Sema.declareDependency`. Nothing
-/// persists them yet; the on-disk cache (milestone 6) will.
+/// Dependencies recorded per unit by `Sema.declareDependency`. The
+/// on-disk cache persists them (`Incremental`).
 deps: std.array_hash_map.Custom(AnalUnit, []const Dependee, AnalUnit.ArrayContext, true),
 /// For units some of whose `deps` only the comptime evaluator's lowering
 /// read (see "Comptime evaluator" in docs/slop/architecture.md): the indices of

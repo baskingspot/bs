@@ -13,7 +13,7 @@
 //!
 //! A translation record, `<local cache>/bs/tc/<key>`, lists every file
 //! Aro read (from its `-MD` depfile) with its stat and content hash, and
-//! the output's hash. The key covers bs, the translate-c binary, the
+//! the output's hash. The key covers the translate-c binary, the
 //! working directory, the source path and the arguments, not the files'
 //! contents, so the output stays at one path across header edits, and a
 //! build whose files all stat as recorded runs nothing.
