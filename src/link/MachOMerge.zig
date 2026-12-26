@@ -499,7 +499,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // test/link_input/macho_*.c and macho_objc_*.m from upstream's Clang
-    // (build.zig's `addMachOInputs`): a constructor, GOT loads, an
+    // (build.zig's `addTestInputs`): a constructor, GOT loads, an
     // absolute symbol, __compact_unwind and Objective-C sections.
     const reader: Archive.Reader = try .init(arena, @embedFile("macho_input_lib.a"));
     var inputs: std.ArrayList(Input) = .empty;

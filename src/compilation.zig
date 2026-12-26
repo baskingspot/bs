@@ -1222,7 +1222,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
             const is_archive = std.mem.startsWith(u8, bytes, "!<arch>\n") or std.mem.startsWith(u8, bytes, "!<thin>\n");
             (if (is_archive) target_inputs.addArchive(path, bytes, false) else target_inputs.addObject(path, bytes)) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
-                error.InvalidObject => diag.fatal("'{s}' is not an {s} relocatable object", .{ path, if (target_inputs == .macho) "arm64 Mach-O" else "x86_64 ELF" }),
+                error.InvalidObject => diag.fatal("'{s}' is not a valid {t} {s} relocatable object", .{ path, opts.bs_target.arch(), if (target_inputs == .macho) "Mach-O" else "ELF" }),
                 error.InvalidArchive => diag.fatal("'{s}' is not a valid archive", .{path}),
                 error.ThinArchive => diag.fatal("bs does not link thin archives ('{s}') yet", .{path}),
             };

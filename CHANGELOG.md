@@ -16,6 +16,9 @@ Changes a user of bs notices, newest first, in the
 - On x86_64, C functions get and return a union or struct of up to 16 bytes with a nested `long double` where C has it. bs put one such as `union { struct { long a; bool b; }; union { long double x; short y; }; }` in registers instead of memory.
 - `@atomicRmw` with `.Add`, `.Sub` or `.Nand` on an integer such as `u5` or `i24` wraps at its width. It left a carry in the memory, which later atomic operations read, and on aarch64 returned one.
 - Constructors of static library members run in zig's order. A member stands at its archive's place on the command line, and in a program of C only after the object that first needs it, as LLD puts it. bs ran them all after the constructors of the objects. The same order decides which of several weak definitions the program gets.
+- C and assembly objects with a `.note.*` section that code or debug info refers to link, and the program keeps the section. bs dropped it and stopped at `link failed: UndefinedSymbol`, as with the dlopen notes that systemd's and SDL's headers define.
+- Objects link whose symbols lie outside their section (`.set end, start + 64`), and whose mergeable sections have a C identifier for a name or no entry size.
+- A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) is an error too, where bs left its relocations out.
 
 ## [0.2.2] - 2026-12-25
 

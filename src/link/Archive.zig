@@ -448,7 +448,7 @@ test "Darwin archive from upstream's llvm-ar" {
     const arena = arena_state.allocator();
     // test/link_input/macho_member.c and macho_other.c for aarch64-macos,
     // as `zig ar --format=darwin rcs` archives them (build.zig's
-    // `addMachOInputs`): a `#1/12` `__.SYMDEF` table and a `#1/36` name.
+    // `addTestInputs`): a `#1/12` `__.SYMDEF` table and a `#1/36` name.
     const lib = @embedFile("macho_input_lib.a");
     const ar: Reader = try .init(arena, lib);
     try testing.expectEqual(3, ar.symbols.len);

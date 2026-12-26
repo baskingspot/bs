@@ -1726,7 +1726,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         if (i == shdrs.len - plt_shdrs.len - back_shdrs.len - 3) for (named) |n| {
             const kind: Atom.Section = @fromBackingInt(n.section);
             const flags: elf.SHF = .{ .ALLOC = true, .WRITE = kind != .text and kind != .rodata, .EXECINSTR = kind == .text, .TLS = kind == .tdata or kind == .tbss };
-            writeStruct(sh_buf[sh_at..], shdr(n.shstr, if (zero_fill[n.section]) .NOBITS else .PROGBITS, flags, base, n.start - base, n.end - n.start, input.atom(n.first).alignment));
+            const ty: elf.SHT = if (zero_fill[n.section]) .NOBITS else if (std.mem.startsWith(u8, n.name, ".note.")) .NOTE else .PROGBITS;
+            writeStruct(sh_buf[sh_at..], shdr(n.shstr, ty, flags, base, n.start - base, n.end - n.start, input.atom(n.first).alignment));
             sh_at += @sizeOf(elf.Elf64.Shdr);
         };
         if (!present[group][0]) continue;

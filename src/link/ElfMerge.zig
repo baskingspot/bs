@@ -80,7 +80,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
     for (objects, inputs) |*o, in| o.* = ElfInput.parseObjectFor(arena, in.path, in.bytes, arch) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => {
-            diag.* = try arena.print("{s}: not an {t} ELF relocatable object", .{ in.path, arch });
+            diag.* = try arena.print("{s}: not a valid {t} ELF relocatable object", .{ in.path, arch });
             return error.InvalidObject;
         },
     };
@@ -95,16 +95,12 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
         @memset(g.*, no_group);
         for (o.shdrs, 0..) |sh, si| {
             if (sh.sh_type != elf.SHT_GROUP) continue;
-            if (sh.sh_info >= o.syms.len or sh.sh_size < 4) return invalid(arena, diag, o, "malformed section group");
-            const words = std.mem.bytesAsSlice(u32, o.bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size & ~@as(u64, 3))]);
-            const sig_sym = o.syms[sh.sh_info];
-            const sig = if (sig_sym.st_type() == elf.STT_SECTION) o.sectionName(sig_sym.st_shndx) else o.symName(sig_sym);
+            const words = o.group(sh);
             const comdat = words[0] & elf.GRP_COMDAT != 0;
-            const drop = comdat and (try signatures.getOrPut(arena, sig)).found_existing;
+            const drop = comdat and (try signatures.getOrPut(arena, o.groupSignature(sh))).found_existing;
             const index: u32 = @intCast(kept_groups.items.len);
             if (!drop) try kept_groups.append(arena, .{ .object = @intCast(oi), .section = @intCast(si), .sig = sh.sh_info });
             for (words[1..]) |m| {
-                if (m >= o.shdrs.len) return invalid(arena, diag, o, "section group member out of range");
                 if (drop) o.discarded[m] = true else g.*[m] = index;
             }
         }

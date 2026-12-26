@@ -77,7 +77,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     test_mod.addImport("rt_code", rt_code);
-    addMachOInputs(b, test_mod);
+    addTestInputs(b, test_mod);
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const fast_step = b.step("test-fast", "The default suite: compile and run test/run, test/diag and test/programs in a few compilations");
     // The compiler and its driver, for tests that compile in their own process.
@@ -1544,8 +1544,8 @@ fn addDirectoryInputs(b: *std.Build, run: *std.Build.Step.Run, sub_path: []const
 /// Mach-O inputs for src/link/MachOInput.zig's and Archive.zig's tests,
 /// as upstream's Clang and llvm-ar write them for aarch64-macos: an object
 /// and a Darwin archive of two more, as the imports `macho_input_main.o`
-/// and `macho_input_lib.a`.
-fn addMachOInputs(b: *std.Build, m: *std.Build.Module) void {
+/// and `macho_input_lib.a`; and an ELF object for ElfInput.zig's.
+fn addTestInputs(b: *std.Build, m: *std.Build.Module) void {
     const zig = upstreamZig(b);
     var objs: [3]std.Build.LazyPath = undefined;
     for ([_][]const u8{ "main", "member", "other" }, [_][]const u8{ "main.o", "macho_input_long_member_name.o", "other.o" }, &objs) |stem, out, *obj| {
@@ -1564,6 +1564,10 @@ fn addMachOInputs(b: *std.Build, m: *std.Build.Module) void {
         cc.addArg("-o");
         m.addAnonymousImport(b.fmt("macho_input_objc_{s}.o", .{x}), .{ .root_source_file = cc.addOutputFileArg2(b.fmt("objc_{s}.o", .{x}), .{}) });
     }
+    const every = b.addSystemCommand(&.{ zig, "cc", "-target", "x86_64-linux", "-g", "-c" });
+    every.addFileArg(b.path("test/link_input/every.s"));
+    every.addArg("-o");
+    m.addAnonymousImport("elf_input_every.o", .{ .root_source_file = every.addOutputFileArg2("every.o", .{}) });
     m.addAnonymousImport("macho_input_main.o", .{ .root_source_file = objs[0] });
     m.addAnonymousImport("macho_input_lib.a", .{ .root_source_file = lib });
 }

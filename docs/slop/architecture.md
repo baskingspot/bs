@@ -5712,7 +5712,7 @@ program (a main and test/link_input-style lib.c: a constructor, a
 thread-local, cstrings, a table of pointers, printf and strlen) links
 through them in the orb. Emit and the command line take the inputs once
 the aarch64 backend is on main. The unit tests read real inputs:
-build.zig's `addMachOInputs` has upstream's Clang compile
+build.zig's `addTestInputs` has upstream's Clang compile
 test/link_input/macho_*.c for aarch64-macos and `zig ar
 --format=darwin` archive two of them, and Archive.zig's and
 MachOInput.zig's tests embed the results (BSD names, the `__.SYMDEF`

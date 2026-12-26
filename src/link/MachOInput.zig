@@ -1225,7 +1225,7 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // test/link_input/macho_*.c, compiled for aarch64-macos by build.zig's
-    // `addMachOInputs`; Archive.zig's tests check the archive itself.
+    // `addTestInputs`; Archive.zig's tests check the archive itself.
     const lib = @embedFile("macho_input_lib.a");
     var in: MachOInput = .init(arena);
     try in.addObject("main.o", @embedFile("macho_input_main.o"));
@@ -1368,7 +1368,7 @@ test "Objective-C sections keep their names, and the image infos merge into one"
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     // test/link_input/macho_objc_{a,b}.m, two root classes compiled by
-    // build.zig's `addMachOInputs`.
+    // build.zig's `addTestInputs`.
     var in: MachOInput = .init(arena_state.allocator());
     try in.addObject("a.o", @embedFile("macho_input_objc_a.o"));
     try in.addObject("b.o", @embedFile("macho_input_objc_b.o"));
