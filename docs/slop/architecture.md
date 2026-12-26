@@ -5343,8 +5343,11 @@ records only what changed, and links from the manifest.
   error, only a unit that a full build does not reach had one, and an eager
   build follows: `assumeReached` can enter a unit from an assumed node that a
   unit analyzed again no longer reaches, such as one that takes a function's
-  address, whose referrer now fails before referring to it. An eager build
-  that fails is followed by one without the cache.
+  address, whose referrer now fails before referring to it. One also
+  follows if an edited export took the name of another one of the last build's
+  (`Replay.exportsMayCollide`), as a lazy build does not know those of the
+  units it leaves alone. An eager build that fails is followed by one without
+  the cache.
   Only failing builds pay for this: up to about as much as the first of the
   two builds took.
 - *Functions of the last build.* A unit's records can name a function as it

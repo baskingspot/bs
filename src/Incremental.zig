@@ -3170,11 +3170,14 @@ fn fallBack(inc: *Incremental) error{LazyFallback} {
 /// After an edit build's analysis: builds again for the errors of a full
 /// build if it failed (`Replay.traced`). If that finds none, a full build
 /// does not reach the units with errors; it builds again eagerly then, and
-/// also if an error may be of an export this build does not know.
+/// also if an error may be wrong or missing for want of an export that this
+/// build does not know.
 pub fn checkErrors(inc: *Incremental, emit: *const Emit, failed: bool) !void {
     const r = inc.replay orelse return;
     const traced = r.traced != null;
-    if (traced and failed and !bindsExports(emit) or !traced and !failed) return;
+    if (traced) {
+        if (failed and !bindsExports(emit) and !try r.exportsMayCollide(&inc.redone)) return;
+    } else if (!failed) return;
     if (inc.timing) print("cache: building again {s}\n", .{if (traced) "eagerly: the errors may not be a full build's" else "for the errors of a full build"});
     if (!traced) {
         try inc.redone.resize(inc.gpa, r.state.len, false);

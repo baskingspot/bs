@@ -1434,6 +1434,39 @@ test "edits that take an export away" {
     }.check);
 }
 
+test "an edit with an error beside an export whose name an unchanged file exports" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("other.zig",
+                \\export fn declared() void {}
+                \\comptime {
+                \\    @export(&two, .{ .name = "called" });
+                \\}
+                \\pub fn two() callconv(.c) void {}
+                \\
+            );
+            try p.write("keeps.zig", "pub fn two() void {\n    @import(\"other.zig\").two();\n}\n");
+            try p.write("m.zig", "pub fn main() void {\n    @import(\"keeps.zig\").two();\n    @import(\"edited.zig\").one();\n}\n");
+            for ([_][]const u8{
+                "export fn declared() void {}\n",
+                "export fn called() void {}\n",
+                "comptime {\n    @export(&one, .{ .name = \"declared\" });\n}\n",
+                "comptime {\n    @export(&one, .{ .name = \"called\" });\n}\n",
+            }) |added| {
+                try p.write("edited.zig", "pub fn one() callconv(.c) void {}\n");
+                try testing.expectEqual(null, try p.build("m.zig", .{}));
+                try p.write("edited.zig", try p.arena.print("pub fn one() callconv(.c) void {{\n    _ = @as(u8, 256);\n}}\n{s}", .{added}));
+                const errors = try p.build("m.zig", .{}) orelse return error.Compiled;
+                try expectContains(errors, "exported symbol collision");
+                p.quiet = true;
+                try testing.expectError(error.CompileErrors, p.full("m.zig", .{}));
+                p.quiet = false;
+                try testing.expectEqualStrings(p.errors, errors);
+            }
+        }
+    }.check);
+}
+
 // Code reaches these externs without a slot that the link writes, so it holds
 // the export itself, which no dependency of the function names. Until such a
 // function was analyzed again, it kept a variable that was no longer exported.

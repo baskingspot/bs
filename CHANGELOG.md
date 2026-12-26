@@ -19,7 +19,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
-- A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line.
+- A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line. A new export with the name of one in an unchanged file was reported only after the other errors were fixed.
 - `bs build --watch` builds again when an embedded file or a ZON file changes also after an edit elsewhere. After an edit that left the code that reads such a file alone, it no longer watched the file.
 - With `--error-format=json`, an error has all its notes, where bs left out those past the 64th, and its texts are always strings. A message with a byte that is not UTF-8, or a source line cut inside a character, was an array of numbers.
 - A `switch` with `inline else` works on the inferred error set of a function (`f() catch |err| switch (err) { inline else => |e| ... }`) and on integers of more than 12 bits, within the branch quota. bs said it cannot enumerate their values.
@@ -102,7 +102,6 @@ Changes a user of bs notices, newest first, in the
 - A constant pointer 2 GiB or more into a variable, such as `&a[1 << 31]`, is an error. bs crashed.
 - Container-level assembly takes `.balign 256` and larger powers of two, up to 32768, which exception vectors need. bs said `bad alignment`.
 - A branch on an `undefined` bool or optional goes the way it does with zig: the bool is false, and a `?u8` is not null, as larger optionals already were. Tests that set only some fields of a struct crashed with bs and passed with zig.
-- `bs build-obj`, `build-lib` and `build-exe` take the Zig library's `std.zig` as the root file, as `zig build std-docs` in Zig's source tree does. They said that `std.zig` exists in modules `root` and `std`.
 - `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 - An `@import` of a file that does not exist no longer hides syntax errors, undeclared identifiers and unused variables of the files that do. bs named only the missing file, zig both.
 - Errors about an operand of a builtin such as `@memset`, `@sizeOf`, `@field`, `@max` or `@extern`, about the type of a local variable and about a missing `return` in an inlined or comptime call are at the operand, the type and the return type, as in zig. For `@memset(to, x)` with a wrong `x`, bs also proposed the fix `@intCast(@memset(to, x))`.

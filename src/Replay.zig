@@ -968,6 +968,23 @@ pub fn neverLoads(r: *const Replay, n: u32) bool {
     } else false;
 }
 
+/// Whether an edit may have given an export the name of another one of the
+/// last build's. The two collide if that is still there, which a lazy build
+/// does not know of a unit it leaves alone.
+pub fn exportsMayCollide(r: *Replay, redone: *const std.bit_set.Dynamic) !bool {
+    const ip = &r.zcu.ip;
+    return for (r.zcu.exports.items) |x| {
+        const unit = x.unit orelse Zcu.AnalUnit{ .nav_val = x.target.nav };
+        if (r.m.find((try r.keyer.unitInfo(unit)).key)) |n| if (!redone.isSet(n)) continue;
+        const last = for (r.m.link_symbols) |ls| {
+            if (ls.kind == .@"export" and std.mem.eql(u8, r.m.string(ls.name), ip.stringSlice(x.name))) break ls.key;
+        } else continue;
+        // An `export` declaration that the last build had too.
+        if (x.unit == null and last == @backingInt(Atom.SymbolKey.fromName(ip.stringSlice(ip.getNav(x.target.nav).key)))) continue;
+        break true;
+    } else false;
+}
+
 /// The node of `unit` if it can be loaded: the manifest has it, its
 /// source is unchanged, and, if it is outdated, its dependencies' results
 /// are; null if it must be analyzed. Brings every plain dependency up to
