@@ -69,6 +69,7 @@ pub fn main() u8 {
     calls();
     @import("link.zig").links();
     @import("types.zig").types();
+    @import("kinds.zig").kinds();
     return 0;
 }
 |
@@ -94,6 +95,7 @@ pub fn main() u8 {
     reflect();
     layouts();
     @import("types.zig").types();
+    @import("kinds.zig").kinds();
     return 1;
 }
 |
@@ -240,6 +242,7 @@ fn reflect() void {
     p("fields", @typeInfo(a.Pair).@"struct".field_names.len);
     inline for (@typeInfo(a.Pair).@"struct".field_names) |n| p("f", n);
     inline for (@typeInfo(b.Outer).@"struct".decl_names) |n| p("d", n);
+    inline for (@typeInfo(a.Names).@"struct".decl_names) |n| p("n", n);
     p("has", @hasDecl(a, "opt"));
     p("hasf", @hasField(a.Pair, "z"));
     p("made", @sizeOf(g.Made));
@@ -726,6 +729,16 @@ test "a" {
     if (add(id(3)) == 0) return error.Null;
 }
 test "a2" {}
+@@
+pub const Names = struct {
+    pub const one = 1;
+    const two = 2;
+};
+|
+pub const Names = struct {
+    pub const one = 1;
+    pub const two = 2;
+};
 === b.zig
 @@
 const a = @import("a.zig");
@@ -1849,6 +1862,13 @@ fn reader(x: *const u32) u32 {
 noinline fn reader(x: *const volatile u32) u32 {
     return x.*;
 }
+@@
+
+|
+pad: u32 = 0,
+|
+pad: u32 = 0,
+more: u32 = 0,
 === types.zig
 @@
 const p = @import("rt.zig").p;
@@ -2166,6 +2186,240 @@ fn inspect(comptime T: type) u32 {
         n += @offsetOf(T, f);
     }
     return n;
+}
+=== kinds.zig
+@@
+const p = @import("rt.zig").p;
+const id = @import("rt.zig").id;
+const v = @import("vals.zig");
+@@
+pub fn kinds() void {
+    p("code", codes());
+    p("parent", parent(id(3)));
+    p("ifc", through(.of(&adder), id(2)));
+    p("called", called(id(5)));
+    p("undo", undo(id(1)) catch 90);
+    p("counted", counted(id(4)));
+    p("copied", copied(id(6)));
+    p("reified", reified(id(2)));
+    p("walk", walk(id(9)));
+}
+|
+pub fn kinds() void {
+    p("undo", undo(id(2)) catch 91);
+    p("first", @errorName(first(id(0))));
+    p("reified", reified(id(3)));
+    p("ifc", through(.of(&doubler), id(2)));
+    p("walk", walk(id(3)));
+}
+@@
+const Failure = error{ Kinds, Empty };
+|
+const Failure = error{ Before, Kinds, Empty };
+|
+const Failure = error{Kinds} || Other;
+const Other = error{ After, Empty };
+@@
+fn codes() u32 {
+    const e: Failure = @errorCast(@errorFromInt(comptime @intFromError(Failure.Kinds)));
+    return @errorName(e).len * 10 + @as(u32, @intFromBool(e == error.Kinds));
+}
+|
+fn codes() u32 {
+    var n: u16 = @intFromError(error.Empty);
+    _ = &n;
+    return @intCast(@errorName(@errorFromInt(n)).len);
+}
+@@
+noinline fn first(x: u32) Failure {
+    return if (x == 0) error.Empty else error.Kinds;
+}
+|
+noinline fn first(x: u32) Failure {
+    return @errorCast(@as(anyerror, if (x == 0) error.Kinds else error.Empty));
+}
+@@
+const Node = struct { pad: u8 = 1, link: Link = .{}, n: u32 = v.a };
+|
+const Node = extern struct { n: u32 = v.a, link: Link = .{} };
+|
+const Node = struct { link: Link align(v.al) = .{}, pad: [v.a]u8 = @splat(2), n: u32 = 6 };
+@@
+const Link = struct { next: ?*Link = null };
+|
+const Link = extern struct { k: u8 = 3, next: ?*Link = null };
+@@
+fn parent(x: u32) u32 {
+    var a: Node = .{ .n = x };
+    var b: Node = .{ .link = .{ .next = &a.link } };
+    _ = &b;
+    const n: *Node = @alignCast(@fieldParentPtr("link", b.link.next.?));
+    return n.n + b.n;
+}
+|
+noinline fn parent(x: u32) u32 {
+    const at = @offsetOf(Node, "link");
+    return x + at + @bitOffsetOf(Link, "next");
+}
+@@
+const Interface = struct {
+    ptr: *const anyopaque,
+    vtable: *const VTable,
+    const VTable = struct { go: *const fn (*const anyopaque, u32) u32 };
+    fn of(it: anytype) Interface {
+        const T = @TypeOf(it.*);
+        const table = struct {
+            const vtable: VTable = .{ .go = go };
+            fn go(ptr: *const anyopaque, x: u32) u32 {
+                return T.go(@ptrCast(@alignCast(ptr)), x);
+            }
+        };
+        return .{ .ptr = it, .vtable = &table.vtable };
+    }
+};
+|
+const Interface = union(enum) {
+    adder: *const Adder,
+    doubler: *const Doubler,
+    fn of(it: anytype) Interface {
+        return if (@TypeOf(it.*) == Adder) .{ .adder = it } else .{ .doubler = it };
+    }
+};
+@@
+fn through(i: Interface, x: u32) u32 {
+    if (@typeInfo(Interface) == .@"union") return switch (i) {
+        inline else => |it| it.go(x),
+    };
+    return i.vtable.go(i.ptr, x);
+}
+@@
+const Adder = struct {
+    k: u32,
+    fn go(a: *const @This(), x: u32) u32 {
+        return a.k + x;
+    }
+};
+const adder: Adder = .{ .k = v.a };
+|
+const Adder = struct {
+    k: u64 = 1,
+    k2: u32 = v.a,
+    fn go(a: *const @This(), x: u32) u32 {
+        return a.k2 * x;
+    }
+};
+var adder: Adder = .{};
+@@
+const Doubler = struct {
+    fn go(_: *const @This(), x: u32) u32 {
+        return x * 2;
+    }
+};
+const doubler: Doubler = .{};
+@@
+fn called(x: u32) u32 {
+    return @call(.never_inline, step, .{x}) + @call(.auto, step, .{x + 1}) + comptime @call(.auto, step, .{v.a});
+}
+|
+fn called(x: u32) u32 {
+    return @call(.always_inline, step, .{x});
+}
+@@
+fn step(x: u32) u32 {
+    return x * 3;
+}
+|
+fn step(x: u32) u32 {
+    @setRuntimeSafety(false);
+    return x * 3 + v.a;
+}
+|
+inline fn step(comptime x: u32) u32 {
+    return x;
+}
+@@
+noinline fn undo(x: u32) !u32 {
+    var n: u32 = x;
+    errdefer seen += n;
+    defer n += 1;
+    if (x == 2) {
+        @branchHint(.cold);
+        return error.Kinds;
+    }
+    return n + seen;
+}
+|
+fn undo(x: u32) Failure!u32 {
+    errdefer seen += v.a;
+    if (x != v.a) return error.Empty;
+    return seen;
+}
+@@
+var seen: u32 = 0;
+|
+threadlocal var seen: u32 = v.a;
+@@
+fn counted(x: u32) u32 {
+    _ = @atomicRmw(u32, &total, .Add, x, .monotonic);
+    return @atomicLoad(u32, &total, .acquire);
+}
+|
+fn counted(x: u32) u32 {
+    return if (@cmpxchgStrong(u32, &total, v.a, x, .seq_cst, .seq_cst)) |old| old else total;
+}
+@@
+var total: u32 = 1;
+|
+var total: u32 = v.a;
+@@
+fn copied(x: u32) u32 {
+    var to: [8]u32 = @splat(1);
+    const from = [_]u32{ x, v.a, 3 };
+    @memcpy(to[2..5], &from);
+    @memset(to[6..], x);
+    const q, const r = .{ to[3], to[7] };
+    return q * 10 + r;
+}
+|
+fn copied(x: u32) u32 {
+    var t: @Tuple(&.{ u32, v.Small }) = .{ x, v.a };
+    _ = &t;
+    const q, const r = t;
+    return q + r;
+}
+@@
+fn reified(x: u32) u32 {
+    const F = @Fn(&.{u32}, &@splat(.{}), v.Small, .{});
+    const f: *const F = &narrow;
+    const I = @Int(.unsigned, @bitSizeOf(v.Small) + 3);
+    return f(x) + @as(u32, @bitSizeOf(I));
+}
+|
+fn reified(x: u32) u32 {
+    const S = @Struct(.auto, null, &.{ "a", "b" }, &.{ v.Small, u32 }, &@splat(.{}));
+    var s: S = .{ .a = v.a, .b = x };
+    _ = &s;
+    return s.a + s.b + @as(u32, @sizeOf(S));
+}
+@@
+fn narrow(x: u32) v.Small {
+    return @truncate(x + v.a);
+}
+@@
+fn walk(x: u32) u32 {
+    return if (x == 0) v.a else walk2(x - 1) + 1;
+}
+fn walk2(x: u32) u32 {
+    return if (x == 0) 0 else walk(x - 1);
+}
+|
+fn walk(x: u32) u32 {
+    var n = x;
+    var i: u32 = 0;
+    while (n > 1) : (i += 1) n = if (n % 2 == 0) n / 2 else blk: {
+        break :blk 3 * n + 1;
+    } else i += v.a;
+    return i;
 }
 === vals.zig
 @@
