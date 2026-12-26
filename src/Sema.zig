@@ -9918,7 +9918,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 const err = if (Type.class(ip, field_ty) == .noreturn)
                     sema.fail(block, src, "cannot initialize union field with uninstantiable type '{f}'", .{sema.fmtType(field_ty)})
                 else
-                    sema.fail(block, src, "coercion from enum '{f}' to union '{f}' must initialize '{f}' field '{s}'", .{ FmtType{ .ip = ip, .ty = src_ty, .decl_note = false }, FmtType{ .ip = ip, .ty = dest_ty, .decl_note = false }, FmtType{ .ip = ip, .ty = field_ty, .decl_note = false }, ip.stringSlice(info.field_names[i]) });
+                    sema.fail(block, src, "coercion from enum '{f}' to union '{f}' must initialize '{f}' field '{s}'", .{ FmtType{ .ip = ip, .ty = tag_ty, .decl_note = false }, FmtType{ .ip = ip, .ty = dest_ty, .decl_note = false }, FmtType{ .ip = ip, .ty = field_ty, .decl_note = false }, ip.stringSlice(info.field_names[i]) });
                 try sema.noteEnumField(dest_ty, info.field_names[i], "field '{s}' declared here", .{ip.stringSlice(info.field_names[i])});
                 try sema.addDeclaredHereNote(dest_ty);
                 return err;
