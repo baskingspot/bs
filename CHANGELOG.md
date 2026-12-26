@@ -18,6 +18,7 @@ Changes a user of bs notices, newest first, in the
 - `&.{ a, b }` is an untyped tuple where a `*const anyopaque` is expected. bs took only `&.{}`. For a C pointer it is one value, so that `[*c]const [2]u8` takes it and `[*c]const u8` does not.
 - `bs build` hands a release build of a program of C only to upstream zig, as it does others. bs compiled it itself, or refused its target.
 - Under `bs build`, the errors `dependency on libc must be explicitly specified in the build command`, for too large comptime shift amounts and for `noalias` past the 32nd parameter have zig's text. They started with `[unsupported]`, as only what bs does not support should.
+- A build for a target that bs does not support says so also when it links a system library, as with `-target x86_64-windows-gnu -lole32`. bs said that it cannot find the library.
 
 ## [0.2.3] - 2026-12-26
 

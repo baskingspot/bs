@@ -1117,6 +1117,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         const f: CSource.Flags = .{ .sanitize_c = m.sanitize_c orelse root_sanitize, .optimize = m.optimize.? };
         if (f.sanitizeC() == .full) break true;
     } else false;
+    // Such as a system library of a target that bs has no directories for.
+    if (opts.unsupported != null) opts.link_error = null;
     opts.args = args;
     return opts;
 }
@@ -1628,6 +1630,11 @@ test "checkTarget reads the macOS versions an aarch64-macos target names" {
     setUnsupported(&wasm, "{s}", arena.allocator(), .{unsupported_flags.get("-fno-entry").?});
     checkTarget(&wasm, arena.allocator(), testing.io, "wasm32-freestanding");
     try testing.expectStringStartsWith(wasm.unsupported.?, "bs does not support the target 'wasm32-freestanding'");
+    // It also comes before a library that bs cannot find for it.
+    const env: std.process.Environ.Map = .init(arena.allocator());
+    const windows = try parseOptions(arena.allocator(), testing.io, &env, .modes, .build_exe, &.{ "a.zig", "-target", "x86_64-windows-gnu", "-lole32" });
+    try testing.expectStringStartsWith(windows.unsupported.?, "bs does not support the target 'x86_64-windows-gnu'");
+    try testing.expectEqual(null, windows.link_error);
     // The native target on a Mac: this system's version, both minimum and
     // maximum, as upstream's.
     if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
