@@ -27,8 +27,9 @@ pub fn main() void {
 //   | asm volatile ("" ::: anon);
 //   note std/lang/assembly.zig:2:38: struct declared here: .x86_16, .x86, .x86_64 => packed struct {
 //   ref: main asm_clobbers.zig:17:10 (+3 std frames)
-// asm_clobbers.zig:12:27: error[comptime-required]: unable to resolve comptime value
+// asm_clobbers.zig:12:27: error[comptime-required]: unable to evaluate comptime expression
 //   | asm volatile ("" ::: .{ .rbx = b });
+//   note asm_clobbers.zig:12:30: operation is runtime due to this operand
 //   note asm_clobbers.zig:12:27: clobber must be comptime-known
 //   ref: main asm_clobbers.zig:18:10 (+3 std frames)
 // 3 errors

@@ -64,6 +64,7 @@ Changes a user of bs notices, newest first, in the
 - A switch prong that captures a `u8` or an `i8` field, as in `.a, .b => |v|`, is a compile error at the capture, as zig's is, also when the union is comptime-known.
 - An inline switch prong takes a range of more than 4,096 values, as in `inline 0...4999 => |v|`. The branch quota bounds it, as in zig.
 - `comptime switch (x)` of a run-time `x` is a compile error also when one prong takes every value.
+- An operation on run-time values in a `comptime` block, such as `comptime @memset(buf, 0);`, is a compile error where zig's is. bs dropped it silently.
 
 ## [0.2.2] - 2026-12-25
 

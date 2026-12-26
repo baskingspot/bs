@@ -5763,6 +5763,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 if (sema.isUndef(v)) break :blk .fromInterned(try sema.undefValue(int_ty));
                 break :blk .fromInterned(sema.ip.keyPayload(.enum_tag, v).int);
             }
+            if (tag == .int_from_enum) try sema.requireRuntime(block, src);
             break :blk sema.addTyOp(block, .bitcast, int_ty, operand);
         },
         .from_backing_int_arg_ty => blk: {
@@ -5843,7 +5844,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 // A string literal, as upstream.
                 break :blk .fromInterned(try sema.stringLiteral(sema.ip.stringSlice(sema.ip.keyPayload(.err, v).name)));
             }
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             break :blk sema.addUnOp(block, .error_name, operand);
         },
         .type_info => sema.zirTypeInfo(block, inst),
@@ -6282,7 +6283,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 } })),
                 else => .fromInterned(try sema.undefValue(dest_ty)),
             };
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             break :blk sema.addTyOp(block, .bitcast, dest_ty, operand);
         },
         .typeof_peer => blk: {
@@ -6310,7 +6311,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const src = block.nodeSrc(@fromBackingInt(@as(i32, @bitCast(ext.operand))));
             if (sema.func == .none or !sema.ip.keyPayload(.func_type, sema.ip.typeOf(sema.func)).is_var_args or block.inlining != null)
                 break :blk sema.fail(block, src, "'@cVaStart' only allowed in variadic functions", .{});
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             break :blk sema.addInst(block, .{ .tag = .c_va_start, .data = .{ .ty = try sema.stdLangType(block, src, "VaList") } });
         },
         .c_va_arg => blk: {
@@ -6321,14 +6322,14 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const ty = try sema.resolveType(block, ty_src, extra.rhs);
             try sema.resolveLayout(block, ty_src, ty);
             try sema.checkExtern(block, ty_src, ty, .param_ty, "cannot get '{f}' from variadic argument", .{FmtType{ .ip = sema.ip, .ty = ty, .decl_note = false }});
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             break :blk sema.addTyOp(block, .c_va_arg, ty, list);
         },
         .c_va_copy => blk: {
             const extra = sema.code.extraData(Zir.Inst.UnNode, ext.operand).data;
             const src = block.nodeSrc(extra.node);
             const list = try sema.vaListPtr(block, src, extra.operand);
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             break :blk sema.addTyOp(block, .c_va_copy, try sema.stdLangType(block, src, "VaList"), list);
         },
         // Ending a `VaList` does nothing on x86_64.
@@ -6383,8 +6384,9 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             break :blk sema.addTyOp(block, .bitcast, if (to_int) .u16_type else .anyerror_type, operand);
         },
         .ret_addr, .frame_address => blk: {
-            // Zero at comptime, as upstream.
-            if (block.is_comptime) break :blk .fromInterned(.zero_usize);
+            // As upstream, zero at comptime.
+            if (block.is_comptime and ext.opcode == .ret_addr) break :blk .fromInterned(.zero_usize);
+            try sema.requireRuntime(block, block.nodeSrc(@fromBackingInt(@bitCast(ext.operand))));
             break :blk sema.addInst(block, .{ .tag = if (ext.opcode == .ret_addr) .ret_addr else .frame_addr, .data = .{ .no_op = {} } });
         },
         .error_return_trace => blk: {
@@ -6812,7 +6814,10 @@ fn analyzeBitOp(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operand
         }
         return .fromInterned(try sema.bigToValue(ty, mut.toConst()));
     }
-    try sema.requireRuntime(block, src);
+    switch (tag) {
+        .clz, .ctz, .pop_count => try sema.requireRuntime(block, src),
+        else => try sema.requireRuntimeOrDrop(block, src),
+    }
     return sema.addTyOp(block, switch (tag) {
         .clz => .clz,
         .ctz => .ctz,
@@ -7590,7 +7595,12 @@ fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
         .release, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 2), "@atomicLoad atomic ordering must not be release or acq_rel", .{}),
         else => {},
     }
-    if (block.is_comptime or Type.abiSize(sema.ip, elem_ty) == 0) return sema.analyzeLoad(block, src, ptr);
+    if (Type.abiSize(sema.ip, elem_ty) == 0) return sema.analyzeLoad(block, src, ptr);
+    if (block.is_comptime) {
+        const val = try sema.analyzeLoad(block, src, ptr);
+        if (sema.resolveValue(val) == null) try sema.requireRuntime(block, src);
+        return val;
+    }
     return sema.addTyOp(block, .atomic_load, elem_ty, ptr);
 }
 
@@ -7957,7 +7967,7 @@ fn fieldPtrParent(sema: *Sema, block: *Block, op: PtrCast, field_ptr: Ref, ty: I
             .@"extern", .@"packed" => return .fromInterned(try sema.ptrSubtract(block, op.operand_src, k, offset, ty)),
         }
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     const addr = try sema.addUnOp(block, .int_from_ptr, field_ptr);
     const parent_addr = if (offset == 0) addr else try sema.addBinOp(block, .sub_wrap, addr, .fromInterned(try sema.intValue(.usize_type, offset)));
     return sema.addTyOp(block, .ptr_from_int, ty, parent_addr);
@@ -9621,8 +9631,9 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
             const fits = if (s.signedness == d.signedness) d.bits >= s.bits else s.signedness == .unsigned and d.bits > s.bits;
             // The walker knows every value the evaluator does: a coercion
             // it makes when the value fits, the evaluator checks.
-            if (fits or sema.bc != null) return try sema.addTyOp(block, .intcast, dest_ty, inst);
-            return null;
+            if (!fits and sema.bc == null) return null;
+            try sema.requireRuntime(block, src);
+            return try sema.addTyOp(block, .intcast, dest_ty, inst);
         } else if (sc == .float or sc == .comptime_float) {
             const v = val orelse {
                 if (dc == .comptime_int) return sema.failNeededComptime(block, src, "value casted to 'comptime_int' must be comptime-known");
@@ -9640,8 +9651,9 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                     return .fromInterned(r);
                 }
                 if (dc == .comptime_float) return sema.failNeededComptime(block, src, "value casted to 'comptime_float' must be comptime-known");
-                if (Type.floatBits(ip, dest_ty) >= Type.floatBits(ip, src_ty)) return try sema.addTyOp(block, .float_cast, dest_ty, inst);
-                return null;
+                if (Type.floatBits(ip, dest_ty) < Type.floatBits(ip, src_ty)) return null;
+                try sema.requireRuntime(block, src);
+                return try sema.addTyOp(block, .float_cast, dest_ty, inst);
             },
             .int, .comptime_int => {
                 const v = val orelse {
@@ -9684,6 +9696,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
             const payload = (try sema.coerceInner(block, child, inst, src)) orelse return null;
             if (sema.resolveValue(payload)) |pv| return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = pv } }));
             try sema.resolveLayout(block, src, dest_ty);
+            try sema.requireRuntime(block, src);
             return try sema.addTyOp(block, .wrap_optional, dest_ty, payload);
         },
         .error_union => {
@@ -9692,6 +9705,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 const err = (try sema.coerceInner(block, eu.error_set_type, inst, src)) orelse return null;
                 if (sema.resolveValue(err)) |ev| return .fromInterned(try sema.intern(.{ .error_union = .{ .ty = dest_ty, .val = .{ .err_name = ip.keyPayload(.err, ev).name } } }));
                 try sema.resolveLayout(block, src, dest_ty);
+                try sema.requireRuntime(block, src);
                 return try sema.addTyOp(block, .wrap_errunion_err, dest_ty, err);
             }
             // An error union that does not coerce in memory may be the
@@ -9700,6 +9714,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
             const payload = (try sema.coerceInner(block, eu.payload_type, inst, src)) orelse return null;
             if (sema.resolveValue(payload)) |pv| return .fromInterned(try sema.intern(.{ .error_union = .{ .ty = dest_ty, .val = .{ .payload = pv } } }));
             try sema.resolveLayout(block, src, dest_ty);
+            try sema.requireRuntime(block, src);
             return try sema.addTyOp(block, .wrap_errunion_payload, dest_ty, payload);
         },
         .pointer => switch (sc) {
@@ -9828,7 +9843,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 for (info.field_types) |ft| {
                     if (Type.hasRuntimeBits(ip, ft) or Type.class(ip, ft) == .noreturn) break;
                 } else {
-                    try sema.requireRuntime(block, src);
+                    try sema.requireRuntimeOrDrop(block, src);
                     return try sema.addTyOp(block, .bitcast, dest_ty, tag);
                 }
             }
@@ -9966,7 +9981,7 @@ fn enumFromInt(sema: *Sema, block: *Block, src: Src, operand_src: Src, ty: Index
     const operand = if (any_int and uncasted_ty != int_ty) operand: {
         // Checked above to fit.
         if (sema.resolveValue(uncasted)) |v| break :operand Ref.fromInterned(try sema.retypeInt(v, int_ty));
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         if (block.want_safety) try sema.intRangeCheck(block, uncasted, int_ty, .invalid_enum_value);
         break :operand try sema.addTyOp(block, .intcast, int_ty, uncasted);
     } else try sema.coerce(block, int_ty, uncasted, operand_src);
@@ -9981,7 +9996,7 @@ fn enumFromInt(sema: *Sema, block: *Block, src: Src, operand_src: Src, ty: Index
         return .fromInterned(val);
     }
     if (try sema.onePossibleValue(ty)) |v| return .fromInterned(v);
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (!info.nonexhaustive and block.want_safety and info.field_defaults.len < std.math.maxInt(u16))
         try sema.addSafetyCheck(block, try sema.namedTagOk(block, operand, info), .invalid_enum_value, .none, .none);
     return sema.addTyOp(block, .bitcast, ty, operand);
@@ -10105,7 +10120,7 @@ fn unionTag(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError!Ref
             if (!Type.hasNoPossibleValue(sema.ip, ft)) return .fromInterned(try sema.unionFieldTagValue(union_ty, @intCast(i)));
         }
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyOp(block, .get_union_tag, tag_ty, operand);
 }
 
@@ -10435,7 +10450,7 @@ fn coercePtr(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Ref) Co
             // Without the check for null that `coercePtrTo` makes of an
             // allowzero pointer, as upstream.
             const ptr = if (s.flags.is_allowzero and sema.resolveValue(inst) == null) ptr: {
-                try sema.requireRuntime(block, src);
+                try sema.requireRuntimeOrDrop(block, src);
                 break :ptr try sema.addTyOp(block, .bitcast, many_ty, inst);
             } else try sema.coercePtrTo(block, inst, many_ty);
             return try sema.makeSlice(block, dest_ty, ptr, .fromInterned(try sema.intValue(.usize_type, a.len)));
@@ -11196,15 +11211,22 @@ fn vectorOverflow(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Extended, l
     const result = try sema.vectorMap(block, src, len, ty, &.{ lhs, rhs }, Field{ .op = op, .index = 0 });
     const bits = try sema.vectorMap(block, src, len, bits_ty, &.{ lhs, rhs }, Field{ .op = op, .index = 1 });
     const tuple_ty = try sema.intern(.{ .tuple_type = .{ .types = &.{ ty, bits_ty }, .values = &.{ .none, .none } } });
-    return sema.aggregate(block, src, tuple_ty, &.{ result, bits });
+    return sema.initAggregate(block, src, tuple_ty, &.{ result, bits });
 }
 
 fn overflowTupleType(sema: *Sema, ty: Index) !Index {
     return sema.intern(.{ .tuple_type = .{ .types = &.{ ty, .u1_type }, .values = &.{ .none, .none } } });
 }
 
+/// The operation at `src` needs its runtime-known operands.
 fn requireRuntime(sema: *Sema, block: *Block, src: Src) CompileError!void {
-    if (block.is_comptime and !block.discards_runtime) return sema.failComptimeExpr(block, src);
+    if (block.is_comptime) return sema.failComptimeExpr(block, src);
+}
+
+/// `requireRuntime` for the operations that upstream drops in a `comptime`
+/// block of a runtime function (`discards_runtime`), such as `x + 1`.
+fn requireRuntimeOrDrop(sema: *Sema, block: *Block, src: Src) CompileError!void {
+    if (!block.discards_runtime) return sema.requireRuntime(block, src);
 }
 
 fn failComptimeExpr(sema: *Sema, block: *Block, src: Src) CompileError {
@@ -11396,7 +11418,10 @@ fn analyzeArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, un
         }
         return .fromInterned(try sema.foldArithmetic(block, src, tag, ty, lv, rv));
     };
-    try sema.requireRuntime(block, src);
+    switch (tag) {
+        .bit_and, .bit_or, .xor => try sema.requireRuntime(block, src),
+        else => try sema.requireRuntimeOrDrop(block, src),
+    }
     if (class == .comptime_int) return sema.fail(block, src, "unable to resolve comptime value", .{});
 
     const safety = block.want_safety;
@@ -11577,7 +11602,7 @@ fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr:
             } }));
         }
     };
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     const offset = if (is_add) n else try sema.addBinOp(block, .sub_wrap, .fromInterned(.zero_usize), n);
     return sema.addTyPlBin(block, .ptr_add, ptr_ty, ptr, offset);
 }
@@ -11929,6 +11954,7 @@ fn analyzeBoolNot(sema: *Sema, block: *Block, src: Src, uncasted: Ref) CompileEr
         if (sema.isUndef(v)) return .fromInterned(v);
         return .fromInterned(boolValue(v != .bool_true));
     }
+    try sema.requireRuntime(block, src);
     return sema.addTyOp(block, .not, .bool_type, operand);
 }
 
@@ -11973,7 +11999,7 @@ fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Ext
             1 => if (op == .mul_with_overflow) other else continue,
             else => continue,
         };
-        return sema.aggregate(block, src, tuple_ty, &.{ result, .fromInterned(.zero_u1) });
+        return sema.initAggregate(block, src, tuple_ty, &.{ result, .fromInterned(.zero_u1) });
     }
     if (op == .sub_with_overflow and sema.isUndefRef(rhs)) return .fromInterned(try sema.undefValue(tuple_ty));
     if (sema.resolveValue(lhs)) |lv| if (sema.resolveValue(rhs)) |rv| {
@@ -11995,7 +12021,7 @@ fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Ext
         const result = try sema.bigToValue(ty, r.toConst());
         return .fromInterned(try sema.intern(.{ .aggregate = .{ .ty = tuple_ty, .storage = .{ .elems = &.{ result, if (overflowed) .one_u1 else .zero_u1 } } } }));
     };
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyPlBin(block, switch (op) {
         .add_with_overflow => .add_with_overflow,
         .sub_with_overflow => .sub_with_overflow,
@@ -12032,12 +12058,12 @@ fn analyzeShlWithOverflow(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncast
     // amount or a zero left operand cannot overflow.
     if (rv) |v| {
         if (sema.isUndef(v)) return sema.failUndefAt(block, src.operandSrc(1));
-        if (sema.intSign(v) == 0) return sema.aggregate(block, src, tuple_ty, &.{ lhs, .fromInterned(.zero_u1) });
+        if (sema.intSign(v) == 0) return sema.initAggregate(block, src, tuple_ty, &.{ lhs, .fromInterned(.zero_u1) });
     } else if (sema.resolveValue(lhs)) |lv| {
         if (sema.isUndef(lv)) return sema.failUndefAt(block, src.operandSrc(0));
-        if (sema.intSign(lv) == 0) return sema.aggregate(block, src, tuple_ty, &.{ lhs, .fromInterned(.zero_u1) });
+        if (sema.intSign(lv) == 0) return sema.initAggregate(block, src, tuple_ty, &.{ lhs, .fromInterned(.zero_u1) });
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (block.want_safety and rv == null and !std.math.isPowerOfTwo(info.bits)) {
         const ok = try sema.addBinOp(block, .cmp_lt, rhs, .fromInterned(try sema.intValue(shift_ty, info.bits)));
         try sema.addSafetyCheck(block, ok, .shift_rhs_too_big, .none, .none);
@@ -12045,7 +12071,7 @@ fn analyzeShlWithOverflow(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncast
     const result = try sema.addBinOp(block, .shl, lhs, rhs);
     const back = try sema.addBinOp(block, .shr, result, rhs);
     const bit = try sema.addUnOp(block, .int_from_bool, try sema.addBinOp(block, .cmp_neq, back, lhs));
-    return sema.aggregate(block, src, tuple_ty, &.{ result, bit });
+    return sema.initAggregate(block, src, tuple_ty, &.{ result, bit });
 }
 
 // ---------------------------------------------------------------------------
@@ -12189,7 +12215,7 @@ fn analyzeFloatArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Ta
 
     if (tag == .min or tag == .max) {
         if (lv != null and rv != null) return .fromInterned(sema.minMaxValue(tag, lv.?, rv.?));
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         return sema.addBinOp(block, if (tag == .min) .min_float else .max_float, lhs, rhs);
     }
 
@@ -12264,7 +12290,7 @@ fn analyzeFloatArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Ta
         }
         if (i == 1 and !allow_div_zero and sema.isFloatZero(v)) return sema.fail(block, src.operandSrc(1), "division by zero here causes illegal behavior", .{});
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (ty == .comptime_float_type) return sema.fail(block, src, "unable to resolve comptime value", .{});
     if (block.float_optimized and (is_div or tag == .rem or tag == .mod) and rv == null and block.want_safety) {
         const ok = try sema.addBinOp(block, .cmp_neq, rhs, .fromInterned(try sema.floatValue(ty, @as(f128, 0))));
@@ -12963,8 +12989,10 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
             return sema.analyzeCmp(block, src, op, try sema.coerce(block, other_ty, lhs, src.operandSrc(0)), try sema.coerce(block, other_ty, rhs, src.operandSrc(1)));
         }
         if (Type.class(ip, other_ty) == .null) return .fromInterned(boolValue(op == .eq));
-        if (Type.class(ip, other_ty) == .pointer and Type.ptrInfo(ip, other_ty).flags.size == .c)
+        if (Type.class(ip, other_ty) == .pointer and Type.ptrInfo(ip, other_ty).flags.size == .c) {
+            if (block.discards_runtime and sema.resolveValue(other) == null) return sema.runtimeDummy(.bool_type);
             return sema.analyzeCmp(block, src, op, other, try sema.coerce(block, other_ty, if (lc == .null) lhs else rhs, src));
+        }
         if (Type.class(ip, other_ty) != .optional) return sema.fail(block, src, "comparison of '{f}' with null", .{sema.fmtType(other_ty)});
         const non_null = try sema.analyzeIsNonNull(block, src, other);
         return if (op == .neq) non_null else sema.boolNot(block, non_null);
@@ -13225,7 +13253,7 @@ fn zirBoolBr(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_or: bool) Com
         const rhs = try sema.resolveInlineBody(parent, body, inst);
         return sema.coerce(parent, .bool_type, rhs, src.operandSrc(1));
     }
-    try sema.requireRuntime(parent, src);
+    try sema.requireRuntimeOrDrop(parent, src);
     const block_inst = try sema.reserveInst();
     var rhs_block = parent.condChild(src.operandSrc(0));
     defer rhs_block.deinitInsts();
@@ -15848,7 +15876,7 @@ fn fieldVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, name: []const u8) Co
             if (!Type.hasRuntimeBits(ip, field_ty) and !Type.isComptimeOnly(ip, field_ty))
                 if (try sema.onePossibleValue(field_ty)) |v| return .fromInterned(v);
             if (sema.resolveValue(lhs)) |v| return .fromInterned(try sema.fieldValue(v, i));
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             if (Type.isPackedStruct(ip, ty) and sema.bc == null) {
                 try sema.resolveLayout(block, src, ty);
                 const backing = ip.structInfo(ty).tag_type;
@@ -15877,7 +15905,7 @@ fn fieldVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, name: []const u8) Co
             }
             if (Type.isPacked(ip, ty)) {
                 // Any field: the backing integer's bits.
-                try sema.requireRuntime(block, src);
+                try sema.requireRuntimeOrDrop(block, src);
                 const field_ty = ip.structInfo(ty).field_types[i];
                 return sema.packedFromBits(block, try sema.packedToBits(block, lhs), field_ty);
             }
@@ -17136,7 +17164,7 @@ fn elemPtrOfSlice(sema: *Sema, block: *Block, src: Src, slice: Ref, uncasted_ind
     if (sema.resolveValue(slice)) |sv| {
         if (iv) |v| return .fromInterned(try sema.ptrElemPtrVal(sema.ip.keyPayload(.slice, sv).ptr, sema.ip.intValue(u64, v).?));
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (sema.escapesComptimeVar(slice)) try sema.validateRuntimeValue(block, indexableSrc(src), slice);
     return sema.addTyPlBin(block, .slice_elem_ptr, elem_ptr_ty, slice, index);
 }
@@ -17162,7 +17190,7 @@ fn vectorElemPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: u64) Com
         .packed_offset = .{ .host_size = @intCast(v.len) },
     });
     if (sema.resolveValue(ptr)) |pv| return .fromInterned(try sema.retypePtrValue(pv, result_ty));
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     try sema.runtimeElemAccess(block, src, v.child);
     if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
     return sema.addTyOp(block, .bitcast, result_ty, ptr);
@@ -17248,7 +17276,7 @@ fn elemPtrOfArrayPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref)
         try sema.resolveLayout(block, src, elem_ty);
         if (try sema.addressAt(result_ty, pv, sema.ip.intValue(u64, iv).? *% Type.abiSize(sema.ip, elem_ty))) |elem_ptr| return elem_ptr;
     };
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     try sema.runtimeElemAccess(block, src, elem_ty);
     if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
     return sema.addTyPlBin(block, .ptr_elem_ptr, result_ty, ptr, index);
@@ -17267,7 +17295,7 @@ fn elemPtrOfManyPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref) 
         try sema.resolveLayout(block, src, p.child);
         if (try sema.addressAt(result_ty, pv, sema.ip.intValue(u64, iv).? *% Type.abiSize(sema.ip, p.child))) |elem_ptr| return elem_ptr;
     };
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     // CodeGen scales the index by the element's size.
     try sema.resolveLayout(block, src, p.child);
     if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
@@ -17294,7 +17322,7 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
                     if (try sema.comptimeLoadOrNull(block, src, ep)) |v| return .fromInterned(v);
                 };
                 if (block.is_comptime) if (try sema.indexedOnePossibleValue(ty)) |v| return .fromInterned(v);
-                try sema.requireRuntime(block, src);
+                try sema.requireRuntimeOrDrop(block, src);
                 try sema.runtimeElemAccess(block, src, p.child);
                 if (sema.escapesComptimeVar(lhs)) try sema.validateRuntimeValue(block, src, lhs);
                 return sema.addBinOp(block, .slice_elem_val, lhs, index);
@@ -17338,7 +17366,7 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
             if (safety or sema.resolveValue(index) != null) try sema.boundsCheck(block, src, index, .fromInterned(try sema.intValue(.usize_type, a.len)), a.sentinel != .none, .array);
             if (sema.resolveValue(lhs)) |v| if (sema.resolveValue(index)) |iv| return .fromInterned(try sema.elemValue(v, ip.intValue(u64, iv).?));
             if (!Type.hasRuntimeBits(ip, a.child) and !Type.isComptimeOnly(ip, a.child)) if (try sema.onePossibleValue(a.child)) |v| return .fromInterned(v);
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             try sema.runtimeElemAccess(block, src, a.child);
             if (sema.escapesComptimeVar(lhs)) try sema.validateRuntimeValue(block, src, lhs);
             return sema.addBinOp(block, .array_elem_val, lhs, index);
@@ -17350,7 +17378,7 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
             if (safety or sema.resolveValue(index) != null) try sema.boundsCheck(block, src, index, .fromInterned(try sema.intValue(.usize_type, v.len)), false, if (sema.resolveValue(lhs) != null) .array else .vector);
             if (Type.isInt(ip, v.child) and Type.intInfo(ip, v.child).bits == 0) return .fromInterned(try sema.intValue(v.child, 0));
             if (sema.resolveValue(lhs)) |val| if (sema.resolveValue(index)) |iv| return .fromInterned(try sema.elemValue(val, ip.intValue(u64, iv).?));
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             return sema.addBinOp(block, .array_elem_val, lhs, index);
         },
         // One with names is an anonymous struct type.
@@ -17448,7 +17476,7 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
             ptr_sentinel = a.sentinel;
             len = .fromInterned(try sema.intValue(.usize_type, a.len));
             // A runtime pointer (to a runtime object's field, in a comptime block).
-            if (sema.resolveValue(ptr) == null) try sema.requireRuntime(block, src.operandSrc(0));
+            if (sema.resolveValue(ptr) == null) try sema.requireRuntimeOrDrop(block, src.operandSrc(0));
             base = try sema.coercePtrTo(block, ptr, try sema.ptrType(.{ .child = a.child, .flags = .{ .size = .many, .is_const = is_const, .address_space = address_space } }));
         },
         .ptr_type => |cp| {
@@ -17640,9 +17668,15 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     };
     const many_ty = sema.typeOf(base);
     const base_val = sema.resolveValue(base);
-    // A runtime pointer (a field pointer of a runtime object in a comptime
-    // block) or start.
-    if (base_val == null or start_val == null) try sema.requireRuntime(block, src);
+    // Upstream drops only a slice of known length, not one of a slice or
+    // single-item pointer between two bounds.
+    if (base_val == null or start_val == null or end_val == null) {
+        const known = if (slice_len != .none) sema.resolveValue(slice_len) != null else start_val != null and end_val != null;
+        if (known and len_of == .array)
+            try sema.requireRuntimeOrDrop(block, src)
+        else
+            try sema.requireRuntime(block, src);
+    }
     const new_ptr: Ref = if (start_val != null and ip.intValue(u64, start_val.?).? == 0)
         base
     else if (base_val != null and sema.isUndef(base_val.?))
@@ -17857,7 +17891,7 @@ fn analyzeIsNonNull(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileE
         if (try sema.runtimeWeakExtern(block, v)) |rt| return sema.addUnOp(block, .is_non_null, rt);
         return .fromInterned(boolValue(sema.ip.keyPayload(.opt, v).val != .none));
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addUnOp(block, .is_non_null, operand);
 }
 
@@ -17927,7 +17961,7 @@ fn optionalPayload(sema: *Sema, block: *Block, src: Src, operand: Ref, safe: boo
     }
     // A payload type with no values (`?error{}`): null, known from the type.
     if (block.is_comptime and !block.is_typeof and try sema.payloadHasNoValue(block, src, child)) return sema.fail(block, src, "unable to unwrap null", .{});
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (safe and block.want_safety) {
         const ok = try sema.addUnOp(block, .is_non_null, operand);
         try sema.addSafetyCheck(block, ok, .unwrap_null, .none, .none);
@@ -17972,7 +18006,7 @@ fn optionalPayloadPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, safe: bool
     };
     // A payload type with no values (`?error{}`): null, known from the type.
     if (safe and !set and block.is_comptime and !block.is_typeof and try sema.payloadHasNoValue(block, src, child)) return sema.fail(block, src, "unable to unwrap null", .{});
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     if (safe and block.want_safety) {
         const loaded = try sema.analyzeLoad(block, src, ptr);
         const ok = try sema.addUnOp(block, .is_non_null, loaded);
@@ -17996,7 +18030,7 @@ fn analyzeIsNonErr(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileEr
         if (sema.isUndef(v)) return .fromInterned(.undef_bool);
         return .fromInterned(boolValue(sema.ip.keyPayload(.error_union, v).val == .payload));
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addUnOp(block, .is_non_err, operand);
 }
 
@@ -18034,7 +18068,7 @@ fn errUnionPayload(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileEr
             .err_name => |n| return sema.fail(block, src, "caught unexpected error '{s}'", .{sema.ip.stringSlice(n)}),
         }
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyOp(block, .unwrap_errunion_payload, payload_ty, operand);
 }
 
@@ -18049,7 +18083,7 @@ fn errUnionPayloadPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, set: bool)
         if (set) try sema.comptimeStore(block, src, pv, try sema.intern(.{ .error_union = .{ .ty = p.child, .val = .{ .payload = try sema.undefValue(payload_ty) } } }));
         return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = 0 } } } }));
     };
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyOp(block, if (set) .errunion_payload_ptr_set else .unwrap_errunion_payload_ptr, result_ty, ptr);
 }
 
@@ -18064,7 +18098,7 @@ fn errUnionCode(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError
             .payload => return sema.fail(block, src, "expected error, found payload", .{}),
         }
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyOp(block, .unwrap_errunion_err, set_ty, operand);
 }
 
@@ -19277,19 +19311,20 @@ fn switchAsCondBrs(sema: *Sema, block: *Block, src: Src, cases: []const SwitchCa
 // ---------------------------------------------------------------------------
 // Struct and array initialization
 
-/// Builds an aggregate value from its elements (including an array's
-/// sentinel), comptime-known if every element is.
-/// An array or anonymous struct literal. As upstream, in a comptime block
+/// An array or anonymous struct literal, or the elements of a vector
+/// operation. As upstream, in a comptime block
 /// one with a runtime-known element is no error of its own: it is
 /// runtime-known, and what needs it comptime-known reports it (a comptime
 /// argument at the argument), so only its type can be used.
 fn initAggregate(sema: *Sema, block: *Block, src: Src, ty: Index, elems: []const Ref) CompileError!Ref {
-    if (block.is_comptime and !block.discards_runtime) for (elems) |e| {
+    if (block.is_comptime) for (elems) |e| {
         if (sema.resolveValue(e) == null) return sema.runtimeDummy(ty);
     };
     return sema.aggregate(block, src, ty, elems);
 }
 
+/// Builds an aggregate value from its elements (including an array's
+/// sentinel), comptime-known if every element is.
 fn aggregate(sema: *Sema, block: *Block, src: Src, ty: Index, elems: []const Ref) CompileError!Ref {
     const vals = try sema.arena.alloc(Index, elems.len);
     var all_comptime = true;
@@ -19300,7 +19335,7 @@ fn aggregate(sema: *Sema, block: *Block, src: Src, ty: Index, elems: []const Ref
         };
     }
     if (all_comptime) return .fromInterned(try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = vals } } }));
-    if (block.is_comptime and !block.discards_runtime) {
+    if (block.is_comptime) {
         const err = sema.fail(block, src, "unable to evaluate comptime expression", .{});
         const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
         try sema.zcu.addNote(sema.file, sema.initElemSrc(src, ty, std.mem.findScalar(Index, vals, .none).?).span(tree), "operation is runtime due to this operand", .{});
@@ -20304,7 +20339,7 @@ fn bitCastUnchecked(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operan
             try big.truncate(&big, d.signedness, d.bits);
             return .fromInterned(try sema.bigToValue(dest_ty, big.toConst()));
         }
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         return sema.addTyOp(block, .bitcast, dest_ty, operand);
     }
     // Integers, floats, and arrays of them without padding bits: the same
@@ -20322,7 +20357,7 @@ fn bitCastUnchecked(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operan
             try sema.valueBits(v, bits, 0);
             return .fromInterned(try sema.bitsValue(dest_ty, bits, 0));
         }
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         return sema.addTyOp(block, .bitcast, dest_ty, operand);
     };
     // Vectors of elements with padding bits (`@Vector(4, f80)`,
@@ -20346,7 +20381,7 @@ fn bitCastUnchecked(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operan
             try sema.valueBits(v, bits, 0);
             return .fromInterned(try sema.bitsValue(dest_ty, bits, 0));
         }
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         if (d_bits > std.math.maxInt(u16)) return sema.failUnsupported(block, src, "@bitCast of more than 65535 bits with padded elements");
         const host_ty = try sema.intType(.unsigned, @intCast(d_bits));
         const host = try sema.packLogicalBits(block, src, operand, .fromInterned(try sema.intValue(host_ty, 0)), 0);
@@ -20373,7 +20408,7 @@ fn reinterpretBits(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operand
         try sema.valueBits(v, bits, 0);
         return .fromInterned(try sema.bitsValue(dest_ty, bits, 0));
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     return sema.addTyOp(block, .bitcast, dest_ty, operand);
 }
 
@@ -20679,7 +20714,7 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = 0 } }));
             }
         } else if (block.want_safety and !az) {
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             try sema.addSafetyCheck(block, try sema.addUnOp(block, .is_non_null, operand), .cast_to_null, .none, .none);
         }
         return sema.ptrCastInner(block, op, dest_ty, try sema.optionalPayload(block, src, operand, false));
@@ -20701,7 +20736,7 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = 0 } }));
             }
         } else if (block.want_safety and (to_slice or Type.class(ip, dest_ty) == .pointer and !dest_az)) {
-            try sema.requireRuntime(block, src);
+            try sema.requireRuntimeOrDrop(block, src);
             const ok = try sema.addUnOp(block, .is_non_null, operand);
             try sema.addSafetyCheck(block, ok, .cast_to_null, .none, .none);
         }
@@ -20743,7 +20778,7 @@ fn addTyOpOrFold(sema: *Sema, block: *Block, ty: Index, operand: Ref) CompileErr
         const payload = sema.ip.keyPayload(.opt, v).val;
         return .fromInterned(if (payload == .none) try sema.intern(.{ .ptr = .{ .ty = ty, .base = .int, .byte_offset = 0 } }) else payload);
     }
-    try sema.requireRuntime(block, block.nodeSrc(.zero));
+    try sema.requireRuntimeOrDrop(block, block.nodeSrc(.zero));
     return sema.addTyOp(block, .optional_payload, ty, operand);
 }
 
@@ -20989,7 +21024,7 @@ fn ptrCastInner(sema: *Sema, block: *Block, op: PtrCast, dest_ty: Index, operand
             if (bytes % dsize != 0) return sema.fail(block, src, "slice length '{d}' does not divide exactly into destination elements", .{ip.intValue(u64, lv).?});
             return sema.makeSlice(block, dest_ty, many, .fromInterned(try sema.intValue(.usize_type, bytes / dsize)));
         }
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         const bytes = try sema.addBinOp(block, .mul_wrap, len, .fromInterned(try sema.intValue(.usize_type, ssize)));
         const new_len = try sema.addBinOp(block, .div_trunc, bytes, .fromInterned(try sema.intValue(.usize_type, dsize)));
         if (block.want_safety and ssize % dsize != 0) {
@@ -22068,7 +22103,7 @@ fn analyzeCall(
                 break :blk @as(Ref, .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = extern_func, .orig_ty = ptr_ty } } } })));
             break :blk try sema.addInst(block, .{ .tag = .extern_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(name) } } });
         };
-        try sema.requireRuntime(block, src);
+        try sema.requireRuntimeOrDrop(block, src);
         if (modifier == .always_tail) try sema.bcRefuse();
         if (modifier == .always_tail and sema.zcu.backend != .stage2_llvm) return sema.failTailCall(block, src, ret_ty);
         if (fn_ty.cc == .auto) sema.has_error_trace = true;
@@ -22139,7 +22174,7 @@ fn analyzeCall(
             return .fromInterned(sema.callComptime(block, src, func, vals) catch |err| return sema.noteCallSite(block, src, n, err, .@"comptime"));
         }
     }
-    try sema.requireRuntime(block, src);
+    try sema.requireRuntimeOrDrop(block, src);
     // Arguments of runtime parameters, by their position in `args`.
     const inst_comptime_args = ip.keyPayload(.func, callee_func).comptime_args;
     for (args, 0..) |a, i| {
@@ -24828,7 +24863,7 @@ fn vectorMap(sema: *Sema, block: *Block, src: Src, len: u32, result_ty: Index, o
         });
         break :ty try sema.vectorType(0, sema.typeOf(try op.call(sema, block, src, scalars)));
     } else try sema.vectorType(len, sema.typeOf(results[0]));
-    return sema.aggregate(block, src, ty, results);
+    return sema.initAggregate(block, src, ty, results);
 }
 
 /// Runtime vectors at least this long are mapped with a loop instead of
@@ -25064,6 +25099,7 @@ fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         else => return sema.fail(block, operand_src, "@reduce operation '{s}' requires integer or {s} operand; found '{f}'", .{ op, if (bitwise) "boolean" else "float", sema.fmtType(ty) }),
     }
     if (len == 0) return sema.fail(block, operand_src, "@reduce operation requires a vector with nonzero length", .{});
+    if (sema.resolveValue(operand) == null) try sema.requireRuntime(block, src);
     const tag: Zir.Inst.Tag = if (std.mem.eql(u8, op, "And"))
         .bit_and
     else if (std.mem.eql(u8, op, "Or"))
@@ -25157,7 +25193,8 @@ fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     // As `vectorNative`; a runtime predicate selects between comptime-known
     // vectors too.
     const runtime = sema.resolveValue(pred) == null or sema.resolveValue(a) == null or sema.resolveValue(b) == null;
-    if (runtime and !block.is_comptime and sema.bc == null and vector.native(&sema.zcu.cpu, ip, .select, vec_ty) and
+    if (runtime) try sema.requireRuntime(block, src);
+    if (runtime and sema.bc == null and vector.native(&sema.zcu.cpu, ip, .select, vec_ty) and
         !try sema.hasUndefElem(pred) and !try sema.hasUndefElem(a) and !try sema.hasUndefElem(b))
     {
         const payload = try sema.addExtra(Ir.Select{ .pred = pred, .a = a, .b = b });
