@@ -410,8 +410,10 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, global: []const u8) !st
     const hash_path = try Io.Dir.path.join(arena, &.{ dir, "translate-c.hash" });
     const use = try cache.makeTool(io, dir);
     errdefer if (use) |f| f.close(io);
-    // Use the build runner's mode for both modules. `-O` applies to the
-    // module that follows it.
+    // Upstream's mode for both modules. translate-c reads the token after a
+    // macro's last where one ends in `->`, as ncurses' `CUR`: with safety
+    // checks it panics. `-O` applies to the module that follows it.
+    const mode = "-OReleaseFast";
     const compile_args: []const []const u8 = &.{
         "bs",
         "build-exe",
@@ -423,11 +425,11 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, global: []const u8) !st
         global,
         "--global-cache-dir",
         global,
-        BuildRunner.tool_mode,
+        mode,
         "--dep",
         "aro",
         try arena.print("-Mroot={s}/compiler/translate-c/main.zig", .{lib}),
-        BuildRunner.tool_mode,
+        mode,
         try arena.print("-Maro={s}/compiler/aro/aro.zig", .{lib}),
     };
     const root = try arena.print("{s}/compiler/translate-c/main.zig", .{lib});

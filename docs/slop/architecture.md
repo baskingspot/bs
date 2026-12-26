@@ -6416,7 +6416,7 @@ upstream.
   these, as upstream's does. Output matches upstream's byte for byte.
 - **The binary** is upstream's `<zig lib>/compiler/translate-c/main.zig` with
   `aro`, on Aro and so without LLVM. bs compiles it into `<global
-  cache>/bs/o/<hash>/` in the build runner's mode
+  cache>/bs/o/<hash>/` as ReleaseFast, as upstream does
   (`BuildRunner.compileTool`), so every project shares it.
 - **Records** (`ToolRecord.zig`, `<local cache>/bs/tc/<key>`): each
   translation's record holds the output's content hash and every file Aro read

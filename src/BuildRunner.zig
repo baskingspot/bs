@@ -24,7 +24,7 @@ const Incremental = @import("Incremental.zig");
 const options = @import("options.zig");
 const toolchain = @import("toolchain.zig");
 
-pub const tool_mode = if (builtin.mode == .debug) "-ODebug" else "-OReleaseSafe";
+const tool_mode = if (builtin.mode == .debug) "-ODebug" else "-OReleaseSafe";
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();
