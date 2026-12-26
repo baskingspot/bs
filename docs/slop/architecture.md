@@ -2310,9 +2310,6 @@ user branches are coverage points and are only learned from.
   at that `br`. Knowledge that holds only where an instruction ran (an
   overflow operation's `exact`, read through the term of a later equal
   one) so never reaches a path where it did not.
-  `exact` itself is set only by a check that follows its operation with
-  no branch between, as Sema's do, and not in the check's failing side: a
-  program may test the bit of `@subWithOverflow` anywhere.
 - **Facts.** A branch's condition (a compare, `not`, the `and` of two
   in its true side, the `or` of two in its false side) holds in the
   side it leads to, negated in the other. A `switch` case whose items are
@@ -3290,8 +3287,7 @@ symbol or a local becomes (section atom, value + addend).
   GD's 16 bytes to `mov rax, fs:0; lea rax, [rax + x@tpoff]`; LD's
   `lea rdi, [rip + x@tlsld]; call __tls_get_addr` to the 12-byte padded
   `mov rax, fs:0`, with each DTPOFF32 becoming `x86_64_tpoff32` on the
-  offset (both also with `-fno-plt`'s call through the GOT);
-  IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
+  offset; IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
   (`x86_64_tpoff32`); TPOFF32 as is. TLS descriptors
   (`-mtls-dialect=gnu2`, GCC's default in nixpkgs):
   GOTPC32_TLSDESC's `lea rax, [rip + x@tlsdesc]` becomes `mov rax,
@@ -3720,7 +3716,7 @@ against glibc
 as x86_64-linux-gnu's: abilists' aarch64-linux-gnu symbols (`Glibc.arch`;
 the oldest version is 2.17), the loader `/lib/ld-linux-aarch64.so.1` as
 interpreter and DT_NEEDED soname, bs's start code
-(`Builtin.glibcStart`, sysdeps/aarch64/start.S: the
+(`Builtin.glibc_start_aarch64`, sysdeps/aarch64/start.S: the
 destructors' function arrives in x0), and libc_nonshared.a built with
 glibc's aarch64 include directories. The Zig code's extern slots to
 imports become R_AARCH64_ABS64 against the symbol, and copies
@@ -6257,513 +6253,335 @@ overflow behind a `key=bs!` prefix after 3 to 14 M runs, upstream after 6 to
 9 M. `zig build test-build` plants a crash that needs no coverage, and
 `compile_tests/driver.zig` checks the counters and their addresses.
 
-## C interop (milestone 9; designed 2026-11-03, for review)
+## C interop
 
-Goal, in order: `-lc` (dynamically linked executables against glibc on
-x86_64-linux, `builtin.link_libc` on both targets, std's tests with `-lc`
-as a conformance number); C headers translated to Zig; C sources, objects
-and archives. Programs that use none of them must not get slower to
-compile.
+bs links glibc, musl and macOS's libSystem, translates C headers to Zig, and
+takes C, C++, Objective-C, assembly and LLVM IR sources, objects, archives
+and shared libraries. It compiles none of those languages itself: upstream
+zig's Clang does. A program that uses none of this pays nothing for it. The
+builtin text, the start code, the symbol lists and the dynamic link run only
+when the command line asks for them, and the static relocation loop compiles
+without them (a comptime flag).
 
-### What upstream 0.17.0 does (checked on the orb, 2026-11-03)
+`@cImport` does not exist in Zig 0.17. A build translates headers with
+`b.addTranslateC`, which runs `translate-c <flags> <file.h> --listen=-` and
+gives the output to the compile steps as an ordinary module. So Sema has
+nothing for C but a migration hint for `@cImport`.
 
-- **`@cImport` no longer exists.** 0.17.0's AstGen has no `c_import`,
-  and `const c = @cImport(@cInclude("stdio.h"));` fails with `error:
-  invalid builtin function: '@cImport'`. Headers become Zig through `zig
-  translate-c` (Aro, `lib/compiler/translate-c`), which `b.addTranslateC`
-  runs as `zig translate-c <flags> <file.h> --listen=-`: the step's output
-  is `<local cache>/o/<digest>/<name>.zig`, and the compile steps that use
-  it import it as an ordinary module (`-M<name>=<that path>`). So the
-  second goal is `bs translate-c`, not a Sema feature: Sema does not
-  change, and bs keeps its migration hint for `@cImport`. Upstream builds
-  translate-c with LLVM in ReleaseFast the first time it runs (53 s on
-  the orb); bs builds it in Debug in 1.35 s (corpus, cold local cache).
-- **`-lc`, native target** (no `-target`; `--verbose-link`): upstream asks
-  the system C compiler (`LibCInstallation.findNative`, which runs `cc`)
-  and links the system's `crt1.o crti.o crtbegin.o crtend.o crtn.o`,
-  `libm.so`, `libc.so` (a linker script: `libc.so.6`, `libc_nonshared.a`,
-  `ld-linux-x86-64.so.2`) and the empty `libpthread.a libdl.a librt.a
-  libutil.a`, with C headers from `/usr/include`. Without a system C
-  compiler it falls back to the next case.
-- **`-lc -target x86_64-linux-gnu[.version]`** (and native without `cc`):
-  upstream provides glibc itself. It compiles `crt1.o` and
-  `libc_nonshared.a` from glibc sources bundled in `lib/libc/glibc` with
-  Clang, generates stub `libc.so.6`, `libm.so.6`, `libpthread.so.0`,
-  `libdl.so.2`, `librt.so.1`, `libutil.so.1`, `libresolv.so.2` and
-  `ld-linux-x86-64.so.2` from `lib/libc/glibc/abilists` (every exported
-  symbol of every glibc version, with its library, kind, size and symbol
-  versions), and takes headers from `lib/libc/include`
-  (`std.zig.LibCDirs.detectFromBuilding`). No crti/crtn/crtbegin/crtend.
-  Its crt1.o for glibc 2.31 defines `_start` (calling
-  `__libc_start_main(main, argc, argv, __libc_csu_init, __libc_csu_fini,
-  rtld_fini, stack_end)`), `_IO_stdin_used`, `__data_start`; its
-  libc_nonshared.a has `atexit`, `at_quick_exit`, `__pthread_atfork`,
-  `__stack_chk_fail_local`, the stat and mknod wrappers of glibc ≤ 2.32,
-  and `__libc_csu_init`/`__libc_csu_fini` (glibc ≤ 2.33).
-- **The output** in both cases: ET_EXEC, not PIE, base 16 MiB, PT_INTERP
-  `/lib64/ld-linux-x86-64.so.2`, DT_NEEDED for libc and ld-linux (and
-  libm with the system's files, libpthread with the bundled 2.31 stubs
-  for a hello world), `.gnu.version` and
-  `.gnu.version_r` (each import bound to the version it had in the
-  target's glibc: `GLIBC_2.2.5`, `GLIBC_2.34`, ...), BIND_NOW.
-- **`builtin`** for `-lc` on glibc (`--show-builtin`): `link_mode =
-  .dynamic`, `abi = .gnu`, the target's glibc version (native: the
-  system's, 2.36 on the orb; `x86_64-linux-gnu`: 2.31), `dynamic_linker =
-  "/lib64/ld-linux-x86-64.so.2"`, `link_libc = true`, and
-  `position_independent_code = true` (upstream's `requiresPic`: linking
-  glibc), `position_independent_executable = false`. Without `-lc` the
-  native target's `abi` is `.gnu` too and `link_mode` static.
-  `-target x86_64-linux -lc` is static musl (the default ABI of
-  `x86_64-linux` is musl) and `x86_64-linux-none -lc` fails ("unable to
-  provide libc"). On aarch64-macos `link_libc` is always true (Darwin
-  requires libc), which the aarch64-codegen branch's builtin already says.
-- **C in Debug**: upstream runs `zig clang` per C source with
-  `-fsanitize=undefined` (recoverable, so it links its Zig `ubsan_rt`),
-  `-O0 -fno-omit-frame-pointer -mred-zone -fno-stack-protector -fPIC
-  -fno-PIE -gdwarf-4 -fasynchronous-unwind-tables`, the target and CPU
-  features, `-nostdinc` and `-isystem` for the libc headers,
-  `-D__GLIBC_MINOR__=N`, and `-MD -MV -MF <depfile>`, whose header list
-  goes into its cache manifest (`man.addDiscoveredDepFile`). translate-c
-  gets the same include and target flags (`addCommonCCArgs(.aro)`) and the
-  same depfile. The stack protector is off only because x86_64-linux
-  Debug Zig code goes through the self-hosted backend (`Module.create`):
-  C of a release build, an aarch64 target, `-fllvm`, or C only gets
-  `-fstack-protector-strong --param ssp-buffer-size=4` in Debug and
-  ReleaseSafe. ReleaseSafe's trapping UBSan adds
-  `-fno-sanitize=function`. libc_nonshared.a's sub-compilation has
-  `-ffunction-sections -fdata-sections` and, on x86_64, glibc's
-  `x86-linux-gnu` and `x86-linux-any` headers. The build.zig checks
-  "bs --verbose-cc ... passes upstream's C flags" hold bs to these.
+### Linking glibc
 
-### Decision 1: where crt1.o, libc_nonshared.a and libc.so come from
+For `-lc`, upstream on a native target links the system's crt files and
+`libc.so`, which it finds with the system's C compiler. For `-target
+x86_64-linux-gnu[.version]`, it compiles crt1.o and libc_nonshared.a from the
+sources in `lib/libc/glibc` and generates stub libraries from
+`lib/libc/glibc/abilists`. bs does the second for both, for the glibc version
+the target names (2.31 by default) or the native system has. The program
+gets the same libraries, symbols and versions at run time, needs nothing from
+the system, and cross-compiles from macOS. Two alternatives lost:
 
-Options:
+- *The system's files* need a C compiler and libc6-dev on the host, and
+  the other way as the fallback that upstream has too.
+- *Upstream zig's own crt files and stubs* have no command that makes them.
+  Every `-lc` program, also one of Zig only, would need a full upstream
+  compile first.
 
-1. *The system* (upstream's native default): find the files with `cc`,
-   read `crt*.o` and `libc_nonshared.a` as relocatable objects, parse the
-   `libc.so` linker script, and read `libc.so.6`'s `.dynsym` and version
-   definitions. Needs a C compiler and libc6-dev on the host (and option 3
-   anyway as the fallback upstream has), and an ELF object, archive and
-   linker-script reader in step 1.
-2. *Upstream zig*: have upstream produce its crt1.o, libc_nonshared.a and
-   stubs (there is no command for it; scraping `--verbose-link` of a dummy
-   build). Needs upstream zig for every `-lc` program, even pure Zig ones,
-   and a full upstream compile the first time.
-3. *bs, from the zig lib directory* (recommended): what upstream does for
-   `-target x86_64-linux-gnu`, without Clang:
-   - **No libc.so.** The linker resolves imports against `abilists` (the
-     data upstream generates its stubs from; the parser is upstream's
-     `src/libs/glibc.zig`, copied with its notice): a name neither the
-     compilation nor compiler_rt exports is looked up in the target's
-     glibc version, giving its library and the newest symbol version at
-     or below the target's (upstream's `-lc` executables keep compiler_rt's
-     `fmod` too). The library gets a DT_NEEDED (libc.so.6 always, others
-     when used) and the import its `.gnu.version_r` entry. Strong names in
-     none of them are undefined, as today.
-   - **No crt1.o, crti.o, crtn.o.** bs's own glibc start file, Zig with
-     inline assembly in std.start's style (`.cfi_undefined %rip`, `%[x:P]`
-     symbol operands), generated like `builtin.zig` and added as an
-     analysis root when linking glibc: it exports `_start`, which does what
-     glibc's `sysdeps/x86_64/start.S` does (clear rbp, argc, argv, align the
-     stack, `__libc_start_main(main, argc, argv, init, fini, rtld_fini =
-     rdx, stack_end)`, hlt), and `_IO_stdin_used`. For glibc ≥ 2.34, init
-     and fini are null, as glibc's own crt1.o passes; for older targets
-     init runs the init array. std's
-     start code then exports `main`, as upstream.
-   - **libc_nonshared.a** members are Zig functions in a second file,
-     resolved by name only when something references them (the
-     compiler_rt mechanism, `Zcu.requestCompilerRtKey`): `atexit` and
-     `at_quick_exit` (calling `__cxa_atexit`/`__cxa_at_quick_exit` with
-     `__dso_handle`, which the file defines hidden), `__pthread_atfork`,
-     `__stack_chk_fail_local`, and the stat/mknod wrappers for glibc ≤
-     2.32. std references none of them; C objects may. *As built*
-     (C++ milestone): bs compiles libc_nonshared.a from upstream's own
-     glibc sources with upstream `zig cc`, as it does libc++, and links
-     it into every glibc executable and shared library, as upstream (see
-     "Runtime libraries" in the C++ section).
-   - **Headers** for translate-c and C sources: `lib/libc/include` for the
-     target (`std.zig.LibCDirs.detectFromBuilding`, which bs calls as it
-     is) and `-D__GLIBC_MINOR__=N`, as upstream's bundled glibc. System
-     headers of other libraries still come from the native include and
-     library paths (`std.zig.system.NativePaths.detect`, as upstream does
-     when a step links system libraries). *As built* (native-libc): for
-     the native ABI (no `-target`, or `native`), libc's headers are the
-     system's, as upstream's `LibCDirs.detect` takes them from
-     `LibCInstallation.findNative`: `CSource.libcIncludeDirs` runs `$CC`
-     (else `cc`) with `-E -Wp,-v -xc /dev/null` and, from the last search
-     directory back, takes the first with `stdlib.h` and the first with
-     `sys/errno.h` (on the orb `/usr/include` and
-     `/usr/include/x86_64-linux-gnu`). It asks `-print-file-name` for
-     `crt1.o` and `crtbeginS.o` too and fails as upstream does
-     ("failed to find libc installation") without them, though bs links
-     neither. A compiler that cannot run or lists no directories falls
-     back to the lib directory's headers, as upstream's. The answer is
-     kept in `<global>/bs/libc/<key>`, keyed by the compiler's argv and
-     its file's stat and by `PATH`, `CPATH`, `C_INCLUDE_PATH`,
-     `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `NIX_CFLAGS_COMPILE` and
-     `NIX_CC`, so that a build runs no compiler (a 0.1 ms read); the
-     directories go into the arguments, hence into every C record's and
-     translation record's key, and the headers read under them into
-     their file lists, as before. `-target x86_64-linux-gnu[.version]`
-     keeps the lib directory's headers, as upstream's. On macOS the
-     native libc installation is the SDK (upstream's `findNative` and
-     `std.zig.system.darwin`): when `xcode-select --print-path` answers
-     (so that no Command Line Tools prompt opens), `xcrun --sdk macosx
-     --show-sdk-path` names it, and the headers are `<sdk>/usr/include`
-     with `-iframework <sdk>/System/Library/Frameworks`; without either,
-     `any-darwin-any`, as upstream. The SDK path is kept in the same
-     records, keyed by `xcode-select -s`'s link, `DEVELOPER_DIR`,
-     `SDKROOT` and `PATH`. The native target's macOS version is the
-     running system's, as upstream's, so the translations match
-     upstream's byte for byte. Linking does not
-     change: crt code, libc_nonshared.a and the glibc imports stay this
-     option's.
-   - **glibc version**: `-target x86_64-linux-gnu.2.28` says it; for the
-     native target, upstream's detection (`std.zig.system`, which reads
-     the system's `libc.so.6`). It is part of the compilation key.
+What bs links:
 
-   Native `-lc` then builds what upstream builds for
-   `-target x86_64-linux-gnu.<the system's version>`: the same libraries,
-   symbols and versions at run time; crt code and headers from the zig
-   lib directory instead of `/usr`. It needs no C compiler and no files
-   from the system, cross-compiles from macOS, and step 1 needs no object
-   reader. The cost: bs owns about a hundred lines of start code, and
-   musl stays `[unsupported]`. If the owner prefers option 1, step 1
-   grows by the object, archive, script and shared-object readers that
-   step 3 needs anyway, and option 3 remains its fallback.
-
-**`builtin`** follows upstream's text for the target (`abi`, `link_mode`,
-glibc version, `dynamic_linker`, `link_libc`,
-`position_independent_code = true`). bs's code stays executable code
-(local-exec thread-locals, absolute addresses), as it is for
-`build-exe -fPIE`: the output is a non-PIE executable, where that changes
-nothing a program means. `-lc` on aarch64-macos changes nothing (libSystem
-is always linked); `-target x86_64-linux[-musl] -lc` links musl
-statically (step 5), and `x86_64-linux-none -lc` is `[unsupported]`,
-naming the gnu and musl targets.
-
-**The link** (`Elf.Options.dynamic` with an executable kind, on the `pic`
-branch's `ElfDynamic`): ET_EXEC at bs's usual base (upstream's 16 MiB
-changes nothing a program means); PT_PHDR, PT_INTERP,
-the three PT_LOADs, PT_DYNAMIC, PT_TLS, PT_GNU_RELRO, PT_GNU_EH_FRAME,
-PT_GNU_STACK. Zig code reaches every extern through an 8-byte slot
-(`Emit.lowerExternSlots`), so an import needs only a `R_X86_64_GLOB_DAT`
-on its slot: no PLT, no copy relocations. Slots, and any `.rodata` atom
-with an absolute relocation to an import, go to `.data.rel.ro` under
-RELRO, the `pic` branch's rule. `.dynsym` holds the imports (versioned
-through `.gnu.version`, `.gnu.version_r` per library) and no exports
-(upstream exports none without `-rdynamic`, which exports all, as bs
-does); `.dynamic` gets DT_NEEDED,
-DT_VERSYM, DT_VERNEED(NUM), DT_DEBUG (for debuggers; upstream's
-self-hosted linker leaves it out), DT_FLAGS BIND_NOW, DT_FLAGS_1 NOW, and
-the tables `ElfDynamic` writes for shared objects (no DT_INIT/DT_FINI
-without crti/crtn).
-The executable's own thread-locals stay local-exec, in the static TLS
-block the loader sets up; std's start code no longer sets up TLS itself
-(it does not run `_start`). The relocation loop keeps its comptime flag,
-so static links compile as before.
-
-### Decision 2: how translated files and headers enter the cache
-
-- **The translate-c binary** is built by bs like the build runner:
-  `<zig lib>/compiler/translate-c/main.zig` with the `aro` module, Debug,
-  into `<global cache>/bs/o/<hash>/translate-c`, the hash taken from
-  bs's identity and the zig lib directory, compiled through bs's own
-  cache from a fixed directory, so every project shares it and a later
-  use costs a stat. It runs as a child, `--zig-integration` (errors come
-  back as an ErrorBundle on stdout), with upstream's arguments.
-- **A translation record** per translation, `<local cache>/bs/tc/<key>`
-  (small, one file; written through a temporary file and renamed). The
-  key hashes the translate-c binary's contents (not bs's identity: a
-  new bs that builds the same binary keeps the records), the source path and the arguments that reach Aro (target, glibc version,
-  include directories, defines, flags, in order); file contents are not
-  in it. The record holds every file Aro read (the source and each header
-  from its `-MD` depfile) with its stat (inode, size, ctime, under the
-  frontend index's racy-ctime rule) and content hash, the paths Aro
-  would have read had they existed (see "Files that must not exist"),
-  and the output's content hash.
-- **The output** is `<local cache>/o/<key>/<name>.zig` and the digest
-  bs reports is the key, so it does not move when a header changes. The
-  compile step that imports it keeps its command line, hence its
-  compilation key, and builds an edit build of one changed file (upstream
-  reports a digest of the contents; its compile step then sees a new
-  path).
-- **A build of the step**: stat every recorded file; if all match, answer
-  with the digest and `cache_hit` without running translate-c. If stats
-  changed but contents did not, update the record and hit. Otherwise run
-  translate-c; if the output's bytes are unchanged, leave the file alone
-  (its stat stays, so the compile step's no-edit check holds), else
-  replace it atomically. `file_system_inputs` lists the source and every
-  header, so `--watch` and the runner see header edits.
-- **In the Zig compilation** the translated file is an ordinary input:
-  its ZIR is cached by content, its declarations have `src_hash`es, and a
-  header edit that changes one macro re-analyzes the declarations that
-  use it. Nothing new in the manifest, the store or the donor key: a
-  donor's translated module is matched by its file key (`<module>:` for a
-  root) and compared by content like any file.
-- **C objects** (step 3) use the same record shape (`<local cache>/bs/cc/
-  <key>` with the object next to it), keyed by the upstream zig binary's
-  identity instead of translate-c's. The compilation's manifest lists the
-  objects among its inputs (path and content hash), so a no-edit build
-  stats them like sources; how a relink reads their sections is the
-  linker's (step 3).
-- **For the cache thread** (it owns the formats): the manifest must keep
-  a dynamic executable's imports with their library and version, its
-  DT_NEEDED list and interpreter, so a relink without Sema writes the same
-  dynamic tables; the compilation key gains the glibc version (native:
-  detected, cached by the stat of the system's `libc.so.6`). The donor key
-  needs nothing: `-lc` changes `builtin.zig`, which replay checks like
-  any input, and import resolution happens at link time.
-
-### Decision 3: how `bs build` routes C
-
-- **Compile steps stay bs's.** A step whose command line has C sources
-  (`-cflags ... --`, `.c`, `.S`, `.s` files, modules without a Zig root),
-  objects or archives (`.o`, `.a`), or libraries (`-lc`, `-l<name>`) is
-  built by the same `bs build-*`: Zig through bs, each C source by
-  spawning upstream `zig clang` with the flags upstream's `addCCArgs`
-  builds (copied: the list above, for bs's target and baseline CPU), up
-  to the job count at once and while Sema runs, then one link by bs.
-  Debug C calls `__ubsan_handle_*`, which bs provides from upstream's
-  `lib/ubsan_rt.zig`, analyzed lazily as a module like compiler_rt.
-  Libraries of C only (libyaml, BearSSL, cmark-gfm) are `build-lib`
-  steps: bs compiles their sources and writes the archive with
-  `Archive.zig`, indexing the objects' global symbols.
-- **TranslateC steps** run `bs translate-c ... --listen=-`, served as
-  above. The CLI form prints the file to stdout, as upstream.
-- **`bs cc`, `bs c++`, `bs ar`, `bs ranlib`** (build scripts run them
-  as `b.graph.zig_exe`, which is bs under `bs build`) exec upstream
-  `zig` with the same arguments: they are Clang and LLVM tools, which bs
-  never runs itself. `objcopy` stays `[unsupported]` until needed.
-- **Finding upstream zig**: `BS_ZIG`, else the first `zig` on PATH that
-  is not bs (a link to a `bs`, a copy of the running one, or a script
-  whose `--version` says so), else
-  `~/.cache/bs/zig-<host>-0.17.1/zig` (`toolchain.findZig`), accepted
-  only if it reports 0.17.1 (`zig version`, when something must
-  compile). Without
-  one, a step with C fails with one `[unsupported]` diagnostic saying C
-  sources need upstream zig 0.17.1 and where bs looked. Pure Zig and
-  `-lc`-only programs never look.
-- **The config message** reports `link_libc` and `link_mode = .dynamic`
-  for such steps, as upstream.
-- **System libraries** (`-l<name>` other than glibc's) follow upstream's
-  search: `-L` directories and the native library paths, `lib<name>.so`
-  before `lib<name>.a`. Shared ones need a reader of `.dynsym` and version
-  definitions; static ones are archives of objects (step 3). C++
-  (`-lc++`, `.cpp` sources; upstream builds libc++ from source with
-  Clang) stays `[unsupported]` until an acceptance target needs it.
-
-### Linker split
-
-This thread builds step 1's link (dynamic executables on `ElfDynamic`:
-the executable kind, abilists imports with versions, PT_INTERP, DT_NEEDED,
-`.gnu.version*`) on top of the `pic` branch, with the link thread
-reviewing. The link thread takes, after its PIE work, the input side of
-step 3: ELF relocatable objects and archives as link inputs (their
-sections become atoms; their relocations, including GOTPCREL(X), PLT32
-and TLS models, against bs's and other objects' symbols; PLT stubs and
-copy relocations for C code that calls or reads imports directly;
-`.init_array`, COMDAT groups, mergeable strings, `.eh_frame`), and shared
-libraries as inputs. To be agreed with that thread.
-
-### Cost
-
-- Nothing runs unless the command line has `-lc`, C sources, objects or
-  libraries: the builtin text, the start file, abilists and the dynamic
-  link are all behind that, and the static relocation loop compiles as
-  before (comptime flag). Each step reports std's compile time against
-  main (`BS_CACHE=off bs test lib/std/std.zig --zig-lib-dir upstream/lib
-  --test-no-exec`, interleaved runs) and the compile time of `-lc`
-  programs against upstream (on the orb, upstream's native `-lc` hello:
-  4.3 s with an empty global cache, 0.38 s warm).
-- abilists is 247 KiB; parsing it for one target is a one-time cost per
-  build that links glibc, cached per (zig lib, version) in the global
-  cache as the resolved name table if it shows in profiles.
-
-### Step 1 as built (2026-11-04)
-
-- **Options** (`options.parseOptions`): `-lc`, `-lm`, `-lpthread`, `-ldl`,
-  `-lrt`, `-lutil` and `-lresolv` (upstream's `isLibCLibName` for glibc)
-  set `link_libc`; `-target x86_64-linux-gnu[.version]` names the glibc
-  version (2.31 by default, as upstream), the native target detects the
-  system's (`std.zig.system.resolveTargetQuery`, only for `-lc`); other
-  targets with `-lc` are `[unsupported]`. `-dynamic` on an executable is
-  accepted with `-lc`. Objects and static libraries with `-lc` are
-  ordinary ones, as upstream's (static `link_mode`, no start code, externs
-  left to the final link), but position-independent (upstream's
-  `requiresPIC` for glibc), as their builtin says. `build-lib -dynamic
-  -lc` (built 2026-11-04) links glibc as an executable does, as an
-  ET_DYN: DT_NEEDED libc.so.6 and the other glibc libraries it uses,
-  imports versioned through .gnu.version and .gnu.version_r
-  (`Glibc.sharedObjectOptions`), no PT_INTERP or DT_DEBUG, no copies
-  (data goes through the GOT), and imports through PLT stubs and GOT
-  slots as in any bs shared object; a name neither its shared libraries
-  nor glibc define is imported unversioned, for the program that loads
-  it. A glibc newer than abilists' newest links against the newest,
-  with upstream's warning. Over `--listen=-`, the config message reports
-  `link_libc` and a dynamic link mode.
-- **`builtin`** (`Builtin.generate` with `glibc`): upstream's text for
-  `x86_64-linux-gnu.<version> -lc` (checked line by line against
-  `--show-builtin`), plus one line, `comptime { _ = @import
-  ("glibc_start.zig"); }`, which is not a declaration, so
-  `@typeInfo(builtin)` stays upstream's. The start file sits next to
+- **No libc.so.** `src/link/Glibc.zig` reads `abilists` with upstream's
+  parser (`src/libs/glibc.zig`, copied with its notice). It keeps, per name,
+  the first library in upstream's link order (m, c, ld, resolv, then the
+  libraries merged into libc in 2.34, only for older targets) with a version
+  at or below the target's, and its newest such version. A name that neither
+  the compilation nor compiler_rt exports resolves to it
+  (`Emit.exportTarget`), in upstream's order: compiler_rt's `fmod` stays in
+  the executable. A strong name nothing defines is an error. A glibc newer
+  than abilists' newest links against the newest, with upstream's warning.
+- **No crt1.o, crti.o or crtn.o.** bs's start code is Zig
+  (`Builtin.glibc_start`, `glibc_start_aarch64`): a naked `_start` passes the
+  stack pointer and the loader's `rtld_fini` to `startMain`, which calls
+  `__libc_start_main`, and the file exports `_IO_stdin_used`. It sits next to
   builtin.zig in its content-addressed directory, whose hash covers both.
-  With or without `-lc`, a Linux target (x86_64 or aarch64) resolves as upstream's
-  (`options.checkTarget` calls `std.zig.system.resolveTargetQuery`), and
-  builtin states its ABI (the system's for the native target, musl for
-  `x86_64-linux`, none for `x86_64-linux-none`), kernel and glibc
-  versions and dynamic linker. A native OS's resolved values go into the
-  compilation's key (`--bs-native=`), since the arguments do not spell
-  them.
-- **Start code** (`Builtin.glibcStart`): a naked `_start` (CFI
-  undefined rip) passes the stack pointer and rdx to `startMain`, which
-  calls `__libc_start_main(main, argc, argv, init, null, rtld_fini,
-  sp)`; it also exports `_IO_stdin_used`. glibc 2.34 and later run the
-  executable's init array when `init` is null. For an earlier target it is
-  `runInitArray`, which does what `__libc_csu_init` did, without needing
-  libc_nonshared.a. Every version runs the fini array itself.
-- **Imports** (`src/link/Glibc.zig`, `Emit.exportTarget`): the abilists
-  parser keeps, per name, the first library in upstream's link order
-  (m, c, ld, resolv, then the libraries merged into libc in 2.34, only
-  for older targets) with a version at or below the target's, and its
-  newest such version. A name neither the compilation nor compiler_rt
-  exports resolves to it, as upstream's order (its `fmod` stays in the
-  executable). `Emit.link` sorts the imports by name, lists
-  libc.so.6 and the libraries used in DT_NEEDED, and gives each import
-  its version. A hello world's 96 imports bind to the same versions as
-  upstream's native `-lc` build on the orb (upstream imports three more:
-  `__tls_get_addr`, `getrandom`, `sendfile`, which bs's lazy analysis
-  does not reach).
-- **Elf** (`Options.dynamic` with `interp`): imports take stand-in
-  addresses outside the image (`exe_import_base`), so an absolute
-  relocation to one becomes `R_X86_64_64` against its symbol and a
-  PC-relative one overflows. Layout counts and the copy pass write
-  .rela.dyn records only for absolute relocations to imports (a sorted
-  key list, binary-searched per absolute relocation), and only .rodata
-  atoms with one go to .data.rel.ro. No PLT, no GOT; the
-  names of .interp, .gnu.version and .gnu.version_r extend the section
-  name table, whose shorter prefixes the other outputs keep. A dynamic
-  image's tables at the start of the file have the first section
-  headers, in file order, or patchelf adds a program header over .dynsym.
-- **Cached (step 1b).** A `-lc` executable uses the on-disk cache like
-  any other; `-lc` objects and libraries are position-independent and
-  skip it as other pic builds do. The manifest needs nothing new: it
-  already lists every import with its flags (`.import` link symbols), and
-  the dynamic tables follow from their names and the glibc version, so a
-  relink (`Incremental.linkFrom`) rebuilds them with the function
-  `Emit.link` uses (`Glibc.dynamicOptions`: imports sorted by name, each
-  with its library and version; DT_NEEDED; the interpreter) and numbers
-  the imports for the numbered link (`Elf.Symbols.dynamic_imports`; the
-  i-th import's address-table entry is `import_tag + i`, standing for the
-  key-based stand-in address outside the image, and which absolute
-  relocations need the loader is still decided by the targets' keys,
-  which numbered atoms keep; a unit test links an executable keyed and
-  numbered, compares the bytes and runs it under ld.so). It
-  takes the glibc the build loaded, or reads abilists (0.6 ms) for a
-  relink without CodeGen. `Job.compile_args` gains `--bs-glibc=<version>`
-  (not `full_args`), so the compilation key covers the native version,
-  and `donorKey` hashes it: CodeGen resolves names glibc defines to
-  imports. The store seed stays: store entries match by their atoms'
-  hashes. Tests: test/run/libc_edit.zig (edit builds with
-  `BS_CACHE_VERIFY`, then a relink from the manifest after the output
-  is deleted, which reads abilists, compared byte for byte with a full
-  build) and test/run/libc_donor.zig (`donor-libc`: static and `-lc`
-  builds of one program into one global cache, in both orders, and
-  neither replays the other). Edit builds of the corpus thread's `-lc`
-  projects (`bs build test`, a one-line body edit, compile step):
-  libxev 0.20 → 0.03 s, zio 0.69 → 0.06 s, zedis 0.31–0.38 → 0.05 s,
-  tokamak 1.0 → 0.035 s (upstream 0.7, 1, 1 and 2 s).
-- **Checks**: `run.py --std --libc` 3350/3350 (upstream 3350 pass, 37
-  skip; compiled in 8.5 s against upstream's 17.8 s);
-  test/run/libc.zig (functions, a variadic call, libm, `environ` and
-  `stdout`, a callback, malloc, threads and thread-locals, an exit
-  status), compared with upstream's `-target x86_64-linux-gnu -lc`
-  build; a panic's stack trace through libc's frames matches upstream's,
-  with bs's start code as the outermost frame.
-- **Found on the way**: bs passes a slice to a variadic function, which
-  upstream rejects ("cannot pass '[:0]const u8' to variadic function"):
-  bs has no extern-type validation (`validateExtern`) for variadic
-  arguments or C-callconv parameters. It accepts more than upstream;
-  it is Sema's to fix.
+  builtin.zig imports it from a `comptime` block, which is not a declaration,
+  so `@typeInfo(builtin)` stays upstream's. std's start code exports `main`,
+  as upstream.
+- **libc_nonshared.a** is compiled from upstream's sources ("C++ and the
+  runtime libraries").
+- **Dynamic tables.** `Glibc.dynamicOptions` sorts the imports by name and
+  gives each its library and version. As upstream's linker does, an
+  executable with Zig code needs libm, libc and ld.so always, before the
+  given libraries; one of C only, which upstream links with lld, needs them
+  after those and only when used. The build and the relink use the same
+  function.
 
-### Step 2 as built (2026-11-04)
+*Known defect:* the start code passes null `init` and `fini` to
+`__libc_start_main` for every version. Only glibc 2.34 and later run an
+executable's init arrays then. On an older glibc, C and C++ constructors and
+destructors do not run, where upstream passes `__libc_csu_init` and
+`__libc_csu_fini`.
+
+**Options.** `-lc`, `-lm`, `-lpthread`, `-ldl`, `-lrt`, `-lutil` and
+`-lresolv` (upstream's `isLibCLibName` for glibc) set `link_libc`. The native
+target's version is the system's (`std.zig.system.resolveTargetQuery`). bs
+links glibc only dynamically and musl only statically; `-static` with glibc,
+`-dynamic` with musl, and `-lc` with the `none` ABI are `[unsupported]`, each
+naming what to do. On aarch64-macos `-lc` changes nothing, since libSystem is
+always linked. Objects and static libraries with `-lc` have no start code and
+leave externs to the final link, but are position-independent (upstream's
+`requiresPIC` for glibc), as their builtin says. Over `--listen=-`, the
+config message reports `link_libc` and a dynamic link mode.
+
+**`builtin`** (`Builtin.generate`) has upstream's text for the target: the
+ABI (the system's for the native target, musl for `x86_64-linux`, none for
+`x86_64-linux-none`), kernel and glibc versions, dynamic linker and link
+mode, with or without `-lc` (`options.checkTarget` resolves the target with
+`std.zig.system.resolveTargetQuery`). `position_independent_code` is true
+with glibc, as upstream's. bs's executables are still non-PIE, with local-exec
+thread-locals and absolute addresses, which changes nothing a program means.
+A native system's resolved values go into the compilation's key
+(`--bs-native=`), since the arguments do not spell them.
+
+**The link** is an ET_EXEC at bs's usual base, with PT_INTERP, PT_DYNAMIC and
+PT_GNU_RELRO; immediate binding; and the tables `ElfDynamic` writes for shared
+objects ("Position-independent code and shared libraries"). Upstream's 16 MiB
+base changes nothing a program means. Zig code reaches every extern through
+an 8-byte slot (`Emit.lowerExternSlots`), so an import of Zig code needs one
+`R_X86_64_GLOB_DAT` on its slot: no PLT, no GOT, no copy relocation. C objects
+get all three where they need them ("Object, archive and shared-library
+inputs"). Imports take stand-in addresses outside the image
+(`exe_import_base`), so an absolute relocation to one becomes `R_X86_64_64`
+against its symbol, and a PC-relative one overflows. Only .rodata atoms with
+an absolute relocation to an import go to .data.rel.ro. DT_DEBUG is there for
+debuggers; upstream's self-hosted linker leaves it out. A dynamic image's
+tables at the start of the file have the first section headers, in file order,
+or patchelf adds a program header over .dynsym.
+
+A shared library with `-lc` (`Glibc.sharedObjectOptions`) differs in three
+ways: it has no PT_INTERP or DT_DEBUG, it copies nothing (data goes through
+the GOT), and a name nothing defines is imported unversioned, for the program
+that loads it.
+
+**Cache.** A `-lc` executable uses the on-disk cache like any other. The
+manifest already lists every import with its flags, and the dynamic tables
+follow from the names and the glibc version, so a relink
+(`Incremental.linkFrom`) rebuilds them and numbers the imports for the
+numbered link (`Elf.Symbols.dynamic_imports`; the i-th import's address-table
+entry is `import_tag + i`). A relink without CodeGen reads abilists (0.6 ms).
+`Job.compile_args` gains `--bs-glibc=<version>`, so the compilation key covers
+the native version, and `donorKey` hashes it, because CodeGen resolves the
+names glibc defines to imports. The store seed does not need it: store entries
+match by their atoms' hashes.
+
+### libc's headers
+
+Translated headers and C sources see the same libc headers
+(`CSource.libcIncludeDirs`), as upstream's `LibCDirs.detect` chooses them:
+
+- *A target with an ABI or a version* takes `lib/libc/include`
+  (`std.zig.LibCDirs.detectFromBuilding`), and `-D__GLIBC_MINOR__=N` for
+  glibc.
+- *The native ABI on Linux* (no `-target`, or `native`) takes the system's.
+  bs runs `$CC` (else `cc`) with `-E -Wp,-v -xc /dev/null` and, from the last
+  search directory back, takes the first with `stdlib.h` and the first with
+  `sys/errno.h`. It asks `-print-file-name` for `crt1.o` and `crtbeginS.o` too
+  and fails without them as upstream does ("failed to find libc
+  installation"), though bs links neither. When the compiler cannot run or
+  lists no directory, bs takes the lib directory's headers, as upstream.
+- *The native ABI on macOS* takes the SDK's. When `xcode-select
+  --print-path` answers (so that no Command Line Tools prompt opens), `xcrun
+  --sdk macosx --show-sdk-path` names it, and the headers are
+  `<sdk>/usr/include` with `-iframework <sdk>/System/Library/Frameworks`.
+  Without either, the lib directory's, as upstream.
+
+The answer is kept in `<global>/bs/libc/<key>`, so a build runs no compiler.
+On Linux the key covers the compiler's argv, its file's stat, and `PATH`,
+`CPATH`, `C_INCLUDE_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH`,
+`NIX_CFLAGS_COMPILE` and `NIX_CC`. On macOS it covers `xcode-select -s`'s
+link, `DEVELOPER_DIR`, `SDKROOT` and `PATH`. The directories go into the
+arguments, hence into the key of every record below, and the headers read
+under them into its file list.
+
+A native build without `--sysroot` that names system libraries (`-l<name>`
+other than libc's and libc++'s) also gives C, C++ and translate-c the
+`std.zig.system.NativePaths` include directories right after libc's, ahead of
+the user's flags (upstream's `native_system_include_paths`). So a system
+header shadows one of the same name in a user's `-isystem` directory, as
+upstream.
+
+### Translating headers
 
 - **`bs translate-c`** (`src/TranslateC.zig`): the CLI prints the
   translation, as upstream; `--listen=-` answers each update with
   `file_system_inputs` (the source and every header) and `emit_digest`,
-  or with translate-c's ErrorBundle, passed through as it came. Options:
-  `-target`, `-lc` and glibc's other `-l` names, `-I`/`-isystem`/
-  `-iquote`/`-idirafter`/`-D`/`-U` and the like (passed to Aro in order),
-  the cache and lib directories; `-O` is ignored (headers see Debug's
-  macros, as the code they go into), `-cflags ... --` too, as upstream.
-  Targets: an x86_64-linux host only, since bs builds the translate-c
-  binary with its x86_64 backend; it translates for x86_64-linux and
-  aarch64-linux (`aarch64-linux-none`, or `aarch64-linux-gnu` with
-  `-lc`; the generic CPU), whose output matches upstream's.
-- **Aro's arguments** are upstream's (`Compilation.translateC`, read from
-  the argv upstream's zig passes its translate-c binary) for bs's
-  target: `-mcpu` is bs's CPU (`options.resolveCpu`: the clamped host CPU
-  for the native target, else the target's default, unless `-mcpu` says
-  otherwise),
-  so CPU feature macros are its; the triple is the native
-  one without `-target` (glibc's
-  ABI and detected version, with or without `-lc`, as upstream's native
-  target), `x86_64-linux-none` for `-target x86_64-linux`. `-lc` adds
-  `-fPIC`, `-D__GLIBC_MINOR__` and libc's headers: the system's for the
-  native ABI, else glibc's from the zig lib directory (decision 1,
-  `CSource.libcIncludeDirs`); the binary itself still adds
-  the native include paths (`/usr/include`) after all of these, as
-  upstream's does. A native `-l<name>` other than libc's and libc++'s
-  also puts them right after libc's headers, ahead of the user's flags
-  (upstream's `native_system_include_paths`), so a system header shadows
-  one of the same name in a user's `-isystem` directory, as upstream.
-  Output
-  matches upstream's byte for byte for `-mcpu=baseline` (tokamak's
-  `c.h` without `-lc`) and for `-target x86_64-linux-gnu.2.36 -lc`
-  (stdio.h).
-- **The binary**: `<zig lib>/compiler/translate-c/main.zig` with `aro`,
-  compiled by bs into `<global cache>/bs/o/<hash>/` in the build runner's
-  mode (`BuildRunner.tool_mode`: ReleaseSafe, or Debug by a Debug bs) (`BuildRunner.compileTool`, `toolUnchanged`).
-- **Records** (`<local cache>/bs/tc/<key>`): a header (magic
-  `ZAPTC006`, the output's hash, counts), one 48-byte entry per file
-  (inode, size, ctime or racy, path length, content hash), then the
-  absolute paths, then the files that must not exist
-  (`CInclude.Missing`), which bs's lists of inputs mark with byte 1
-  (`ToolRecord.missing_mark`). The key (`ToolRecord.key` over the binary's content
-  hash, kept in `translate-c.hash` beside it and recomputed when the
-  binary's stat stamp changes, Aro's arguments and the source's absolute
-  path, the working directory and the zig lib directory; not bs's
-  identity, since bs's code generation reaches the output only through
-  the binary) names the output,
-  `<local cache>/o/<key>/<stem>.zig`, and is the digest. A hit stats the
-  files, rehashes those whose stats changed, and rewrites the record when
-  only stats changed, else touches it (its mtime is its last use, for
-  trimming). A miss translates into `bs/tmp`, moves the output into
-  place only when its bytes changed, then replaces the record. Trimming
-  `bs/tc` and `o/<key>` under the local cache's cap is the cache
-  thread's (maintain), by the record's mtime.
-- **Checks**: test/build/hello's `shape` step (a `b.addTranslateC` with
-  `-lc`, an include directory and a macro, imported by a `-lc`
-  program): a header edit translates again, a touched header is
-  `translate-c cached`.
+  or with translate-c's ErrorBundle, passed through as it came. `-O` is
+  ignored (headers see Debug's macros, as the code they go into), and so is
+  `-cflags ... --`, as upstream. `-target`, `-mcpu`, glibc's `-l` names and
+  the include and macro options reach Aro.
+- **Aro's arguments** are upstream's (`Compilation.translateC`) for the CPU
+  and target bs compiles for, so CPU feature macros are the program's. The
+  triple is the native one without `-target` (glibc's ABI and detected
+  version, with or without `-lc`) and `x86_64-linux-musl` for `-target
+  x86_64-linux`. `-lc` adds libc's headers, and with glibc `-fPIC` and
+  `-D__GLIBC_MINOR__`. The binary itself adds the native include paths after all of
+  these, as upstream's does. Output matches upstream's byte for byte.
+- **The binary** is upstream's `<zig lib>/compiler/translate-c/main.zig` with
+  `aro`, on Aro and so without LLVM. bs compiles it into `<global
+  cache>/bs/o/<hash>/` in the build runner's mode
+  (`BuildRunner.compileTool`), so every project shares it.
+- **Records** (`ToolRecord.zig`, `<local cache>/bs/tc/<key>`): each
+  translation's record holds the output's content hash and every file Aro read
+  (the source and each header from its `-MD` depfile) with its stat (inode,
+  size, ctime, under the frontend index's racy-ctime rule) and content hash,
+  and the files that must not exist (below), which bs's lists of inputs mark
+  with byte 1 (`ToolRecord.missing_mark`). The key covers the binary's content
+  hash, Aro's arguments, the source's absolute path, the working directory
+  and the zig lib directory, not the files' contents. It leaves out bs's
+  identity, since bs's code generation reaches the output only through the
+  binary, so a new bs that builds the same binary keeps the records.
+- **The output** is `<local cache>/o/<key>/<stem>.zig`, and the digest is the
+  key, so it does not move when a header changes. The compile step that
+  imports it keeps its command line, hence its compilation key, and makes an
+  edit build of one changed file. Upstream's digest covers the contents, and
+  its compile step then sees a new path. A hit stats the files, rehashes those
+  whose stats changed, and rewrites the record when only stats changed, else
+  touches it: its mtime is its last use, for trimming. A miss translates into
+  `bs/tmp`, moves the output into place only when its bytes changed, then
+  replaces the record.
+- **In the Zig compilation** the translated file is an ordinary input: its
+  ZIR is cached by content, its declarations have `src_hash`es, and a header
+  edit that changes one macro analyzes again the declarations that use it.
 
-### Step 3, C sources, as built (2026-11-04)
+### C, C++ and assembly sources
 
+bs builds a step with C sources, objects, archives or libraries with the same
+`build-*` commands: Zig through bs, each source through upstream's `zig
+clang`, then one link by bs. `CSource.zig` runs the compiles.
+
+- **Languages** (`CSource.Lang`), by upstream's `FileExt`: C; C++ (`.C`,
+  `.cc`, `.cpp`, `.cxx`, `.c++`, `.stub`); Objective-C (`.m`) and
+  Objective-C++ (`.mm`, `.M`), which take C's arguments; `.S` and `.s`
+  assembly; and LLVM IR (`.ll`, `.bc`). Clang picks the language from the
+  extension (no `-x`), as upstream. The Objective-C runtime and frameworks
+  come from the step's own `-lobjc` and `-framework` options.
 - **Options** (`options.parseOptions`), as upstream's: `-I`, `-isystem`,
   `-idirafter`, `-iwithsysroot`, `-iframework`, `-iframeworkwithsysroot`
   (also a `-F` for the link, as upstream's), `--embed-dir=` (each
   directory once per group and module, as `ClangSearchSanitizer`) and
   `-D` collect in
-  `cc_argv`, which the next `-M` takes together with the `.c` files given
+  `cc_argv`, which the next `-M` takes together with the C files given
   since the last `-M` and the module's C options (`-fsanitize-c[=trap|
   full]`, `-fno-sanitize-c`, `-m[no-]red-zone`, `-f[no-]builtin`,
-  `-f[no-]PIC`; unset ones take the root module's, then Debug's
-  default). A root file given by position takes what is left; else what
-  is left is `global_cc_argv`. `-cflags ... --` applies to the C files
+  `-f[no-]stack-protector`, `-f[no-]PIC`; unset ones take the root module's,
+  then the mode's default). A root file given by position takes what is left;
+  else what is left is `global_cc_argv`. `-cflags ... --` applies to the C files
   after it. `-ffunction-sections`, `-fdata-sections`, `-fPIE` and
   `--verbose-cc` are global.
-- **Relocatable links** (`build-obj` with object inputs or C sources,
-  built 2026-11-04; `link/ElfMerge.zig`), as upstream's `flushObject`:
+- **Clang's arguments** (`CSource.appendArgs`, one function for every
+  language) are upstream's `addCCArgs`, in its order, for bs's target and CPU:
+  the triple (the native target's glibc version is the detected one, with or
+  without `-lc`), `-fPIC` with glibc (`requiresPic`), libc's headers,
+  the sanitizer flags of `sanitize_c`, every CPU feature, then
+  `global_cc_argv`, the module's `cc_argv` and the file's `-cflags`.
+  bs leaves out `--serialize-diagnostics` and reads Clang's text
+  errors instead (`-fno-caret-diagnostics`: `path:line:col: error:`,
+  with notes), which become ordinary diagnostics. The objects are byte
+  for byte upstream's for the same target and `-mcpu=baseline`.
+- **Stack protector**: as upstream's `Module.create`, a C or C++ source
+  gets `-fstack-protector-strong --param ssp-buffer-size=4` when the
+  compilation links libc and its Zig code has no self-hosted backend: a
+  library, executable or shared library of C only (`c_only`, `c_root`), or
+  the LLVM backend (`Options.llvmBackend`). A module's
+  `-fstack-protector`/`-fno-stack-protector` wins. Otherwise
+  `-fno-stack-protector`: upstream's self-hosted backend has none, which turns
+  it off for the compilation's C too.
+- **Assembly.** `.S` takes C's arguments
+  up to the code generation flags, without the C-only ones
+  (`-fno-caret-diagnostics`, `-fno-spell-checking`, the sanitizer, `-O`),
+  and both the compiler's and the assembler's CPU features. `.s`
+  takes only the target, PIC, debug-info and LTO flags and
+  the assembler's CPU features, and writes no depfile, so its record
+  holds the source alone (an `.include` it reads is not an input, as
+  upstream's cache has none either).
+- **LLVM IR** takes C's arguments without the
+  preprocessor's (no defines, `-isystem` directories,
+  `-fno-spell-checking` or `-Werror=date-time`) but with the sanitizer,
+  `-O` and the CPU features, and no depfile, so the record holds the
+  source alone. `-cflags` still apply (Clang accepts `-std=c++20` on
+  IR).
+- **Finding upstream zig**: `toolchain.findZig` ("Finding the zig lib
+  directory at run time"), accepted only if it reports 0.17.1 (`zig version`,
+  5 ms, only when something must compile). Without one, a step with C fails
+  with one `[unsupported]` diagnostic that says C sources need upstream zig
+  0.17.1 and where bs looked.
+- **Running.** The compiles start before the frontend, on up to the CPU
+  count of tasks (`Io.Group.concurrent`, each running `zig clang`), and
+  the first `Emit.sync` (the end of the main analysis) waits for them
+  and adds their objects to `ElfInput`, so archive members and
+  compiler_rt are pulled for them as for `.o` inputs. C sources root ubsan_rt
+  and ssp (`Frontend.Options.c_runtimes`) as object inputs do, since Debug C
+  calls `__ubsan_handle_*`.
+- **Records** are translate-c's (`ToolRecord.zig`): the key
+  covers upstream zig's path and stat, Clang's arguments without the
+  depfile and output paths, the source's absolute path, the working
+  directory and the zig lib directory, and not bs's identity, so a new
+  bs keeps the objects (SDL3's 473 took 37 s to compile again). bs
+  writes no file Clang reads: everything else Clang reads (the source,
+  every header, libc's and libc++'s from the lib directory included) is
+  in the depfile, so in the record by content. The object
+  is `<local cache>/o/<key>/<stem>.o`, the record `bs/tc/<key>`, so the
+  cache's trimming covers both. A build whose C files and headers all
+  stat as recorded runs no Clang; a header edit recompiles the files
+  that read it.
+- **Cache.** The records' objects are link-only manifest inputs
+  (`Incremental.link_objects`), after the `.o`/`.a` arguments, as
+  `ElfInput` takes them; their paths stay out of the compilation key,
+  since a record's object path is not part of the program. An edited
+  source keeps its object's path, so while any record missed
+  (`Batch.misses`) the build cannot take its object for the last
+  build's. When nothing but link objects changed
+  (`onlyLinkInputsMayChange`), the build waits for Clang and relinks
+  with the last build's atoms, as after an edited object; else Clang runs
+  while the Zig code replays eagerly (`Incremental.link_objects_pending`). A
+  build whose records all hit and whose inputs are unchanged skips the link,
+  and a Zig edit can then build lazily. On a hit the build
+  reports the C sources and headers as its inputs, not the objects.
+- **Files that must not exist** (`CInclude.missing`): Clang's and Aro's
+  depfiles name the headers they read, not the earlier places they
+  looked, so a new header that hides an included one would leave a stale
+  object. After a compile, bs reads the text of every file it read for
+  `#include`, `#include_next`, `#import`, `#embed`, `__has_include` and
+  macros that name a header, and records each path the search would have
+  taken first. A search directory that does not exist is one entry. A
+  record (`Missing`) holds each name once with a bit for each search
+  directory it is not in, and a batch expands rows that several records
+  share once: fizzy's SDL3 has 47 `-I` directories, and a list of paths
+  took 5 MB for each of its 473 sources. The records, the batch summary and
+  the driver's own input record hold these paths, any of which appearing is a
+  miss; the build runner gets them as inputs too. Not seen: a `__has_include`
+  that found nothing and whose name macros paste together.
+- **Batch summary** (`CSource.Summary`, `<local>/bs/cb/<key>`): when
+  every source's object is done, the build writes the objects' paths
+  and the distinct files all records list, each with its stat, and the paths
+  that must not exist. The key
+  covers bs's identity (bs turns the options into the records' keys),
+  upstream zig's, the working and lib directories, the target's common
+  Clang arguments, the options and every source. A build whose files
+  all stat as summarized takes the objects without computing Clang's
+  arguments or reading a record; any difference falls back to the
+  records. Input files newer than the racy window keep the summary
+  from being written (objects are renamed into place, so their inodes
+  change), and a summary older than an hour is ignored, so that the
+  records' mtimes, by which the cache trims, get renewed. An executable
+  whose link is unchanged reports the records' inputs without reading
+  the objects. SDL3's lib step went from 47 ms to 13 ms.
+
+`src/compile_tests/edits.zig` builds C, C++, assembly and LLVM IR sources
+through the cache: cold, a source written again unchanged, edits of each and
+of their headers, and a Zig edit. `--verbose-cc` prints the command lines, which
+equal upstream's for the same CPU.
+
+### Libraries, objects and programs of C
+- **Relocatable links** (`build-obj` with object inputs or C sources;
+  `link/ElfMerge.zig`), as upstream's `flushObject`:
   the Zig object (written by `ElfObject` as before), then the object
   inputs, then the C objects, merged as `ld -r` merges them. Inputs stay
   ELF, not Atoms: sections with the same name (and COMDAT group) are
@@ -6784,8 +6602,7 @@ libraries as inputs. To be agreed with that thread.
   C++ COMDATs and exceptions, and bs's) and keeps C and Zig lines in
   traces. The cache relinks the Zig object and merges again
   (`Incremental.linkFrom`; `src/compile_tests/edits.zig`).
-- **Mach-O relocatable links** (2026-11-05, for zine's 400+ C-only
-  tree-sitter `build-obj` steps; `link/MachOMerge.zig`), as upstream's
+- **Mach-O relocatable links** (`link/MachOMerge.zig`), as upstream's
   `MachO/relocatable.zig`: a single input (one C source, no Zig code) is
   copied as it is, debug info included, as upstream copies it, since
   merging drops `__DWARF`. Several are merged as ElfMerge merges them:
@@ -6809,7 +6626,7 @@ libraries as inputs. To be agreed with that thread.
   MH_SUBSECTIONS_VIA_SYMBOLS only if every input has it (bs's own
   objects do not set it).
 - **Shared libraries with inputs** (`build-lib -dynamic` with object or
-  archive inputs or C sources, built 2026-11-04), as upstream's: the
+  archive inputs or C sources), as upstream's: the
   objects are converted and linked as an executable's are
   (`ElfInput.Inputs.shared`), archive members pulled as for an
   executable, C sources compiled `-fPIC` (`CSource.Options.pic`), and
@@ -6825,7 +6642,7 @@ libraries as inputs. To be agreed with that thread.
   symbol gives it, reference or definition (`Inputs.visibility`, the
   gABI's rule and lld's): libc++'s inline functions are hidden in its
   archive and default in the user's objects, so they stay unexported
-  and bind locally (test/link_input/so_hidref.c; 2026-11-05).
+  and bind locally (test/link_input/so_hidref.c).
   Thread-locals keep the dynamic models: TLSGD addresses a 16-byte
   (module, offset) pair the loader completes (R_X86_64_DTPMOD64,
   `x86_64_dtpmod64`), TLSLD the module's pair, and a TLS descriptor
@@ -6838,7 +6655,7 @@ libraries as inputs. To be agreed with that thread.
   preempts it (test/link_input/so_preempt.c); hidden, protected and
   static ones bind the library's own. The objects' functions and data
   of default visibility bind through their exports the same way (lld's
-  default, no -Bsymbolic; 2026-11-04, fmt's exceptions, whose typeinfo
+  default, no -Bsymbolic; fmt's exceptions need it, whose typeinfo
   the executable defines too): a PLT32 call goes through a stub and a
   slot, a GOT load reads a slot, unrelaxed, and an R_X86_64_64 in data
   stays one against the symbol (`x86_64_abs64_sym`, the addend in the
@@ -6853,25 +6670,7 @@ libraries as inputs. To be agreed with that thread.
   descriptors, and another module's thread-locals. Upstream also
   exports ubsan_rt's handlers (weak); bs does not. Shared libraries
   are not cached, so there is no relink (test/link_input/so_*).
-- **Assembly sources** (2026-11-04, libsodium's `addAssemblyFile`), as
-  upstream's `FileExt`: `.S` (`assembly_with_cpp`) takes C's arguments
-  up to the code generation flags, without the C-only ones
-  (`-fno-caret-diagnostics`, `-fno-spell-checking`, the sanitizer, `-O`),
-  and both the compiler's and the assembler's CPU features; `.s`
-  (`assembly`) takes only the target, PIC, debug-info and LTO flags and
-  the assembler's CPU features, and writes no depfile, so its record
-  holds the source alone (an `.include` it reads is not an input, as
-  upstream's cache has none either). The command lines equal upstream's
-  `--verbose-cc` apart from the CPU (bs's baseline).
-- **LLVM IR sources** (2026-11-05, evm.zig's mcl `.ll` files), as
-  upstream's `FileExt` `.ll` and `.bc`: C's arguments without the
-  preprocessor's (no defines, `-isystem` directories,
-  `-fno-spell-checking` or `-Werror=date-time`) but with the sanitizer,
-  `-O` and the CPU features, and no depfile, so the record holds the
-  source alone. `-cflags` still apply (Clang accepts `-std=c++20` on
-  IR). The command lines equal upstream's `--verbose-cc` apart from the
-  CPU.
-- **Static libraries** (2026-11-04), as upstream's: the archive holds
+- **Static libraries**, as upstream's: the archive holds
   the Zig object (`<root stem>.o`), then the object inputs (named after
   their files, as given), then one member per C source (`<stem>.o`),
   with one symbol index over all of them (`Archive.write` takes the
@@ -6879,38 +6678,33 @@ libraries as inputs. To be agreed with that thread.
   as upstream leaves them (a missing one is an error). Object inputs
   and C sources of `build-obj` are merged into the object (above). A
   cached library relinks as its Zig object plus the
-  other members read again (`Incremental.linkFrom`); it does not link
-  them as an executable's inputs (built 2026-11-04). A module without a root source
-  file (`-M<name>`, which `zig build` passes for a library of C only)
-  holds C sources and no Zig module, and `--dep`s on it are dropped; as
-  the root module, or with C files and no module at all, it makes a
-  library of C only (`Options.c_only`): bs compiles the C, analyzes no
-  Zig, and writes the archive of the objects, named after `--name` or
-  the first C file. Object inputs alone, with no root and no C (libvaxis's
-  C API library, 2026-11-04), make the same kind of library or object:
-  the archive holds them, or the object merges them, named after the
-  first object, and every build writes it again from them, so there is
-  no cache entry to relink. Libraries do not root ubsan_rt or ssp; an executable
-  that links them does. The member headers' mode is `0` and odd sizes are
-  padded with a zero byte, as upstream's (bs wrote `644` and `\n`
-  before), so an archive of C is upstream's byte for
-  byte for the same CPU with upstream's own linker (`-fno-llvm
-  -fno-lld`); a library of C only under `zig build` links with LLD by
-  default, which writes llvm-ar's format (a 32-bit `/` index) and names
-  each member after its object's path in upstream's cache
-  (`.zig-cache/o/<hash>/altsvc.o`, curl's libcurl.a), where bs keeps
-  the basename. The paths could not match: bs's cache lays its objects
-  out differently. A rootless module other than the root
-  contributes its C files to any build. A rootless root module of
-  `build-lib -dynamic` (libsodium's shared library) makes a shared
-  library of C, linked from bs's root file as an executable of C only
-  is (below, `Options.c_root`), for compiler_rt and ubsan_rt; it is
-  position-independent, so it has no cache entry, and each build links
-  it again from the C objects' records (built 2026-11-04).
+  other members read again (`Incremental.linkFrom`). Libraries do not root
+  ubsan_rt or ssp; an executable that links them does. The member headers'
+  mode is `0` and odd sizes are
+  padded with a zero byte, as upstream's, so an archive of C is upstream's
+  byte for byte for the same CPU with upstream's own linker (`-fno-llvm
+  -fno-lld`). By default upstream's `zig build` writes a library of C only
+  with LLD, in llvm-ar's format (a 32-bit `/` index), and names each member
+  after its object's path in upstream's cache, where bs keeps the basename.
+  The paths could not match: bs's cache lays its objects out differently.
+- **Modules without a Zig root** (`-M<name>`, which `zig build` passes for a
+  library of C only) hold C sources and no Zig module, and `--dep`s on them
+  are dropped. One that is not the root contributes its C files to any
+  build. As the root module, or with C files and no module at all, it makes a
+  library or object of C only (`Options.c_only`): bs compiles the C, analyzes
+  no Zig, and writes the archive of the objects, named after `--name` or the
+  first C file. Object inputs alone, with no root and no C, make the same kind
+  of library or object. It has no Zig to cache and stays outside
+  `Incremental`. When no source compiles, it keeps its archive if the archive
+  and every object stat as when it was written (`CSource.archiveStamp`), as
+  upstream's cache hit does: writing SDL3's 70 MB archive took most of an
+  unchanged `bs build`'s 0.85 s, now 0.07 s. A shared library of C is linked
+  from bs's root file as an executable of C only is, for compiler_rt and
+  ubsan_rt; it is position-independent, so each build links it again.
 - **Executables of C only** (libxml2's xmllint): a rootless root
   module, or C files and no module, in `build-exe` or `run` with `-lc`
   (`Options.c_root`). Upstream analyzes no Zig and links glibc's crt1.o;
-  bs's start code is Zig (`Builtin.glibcStart`), so the root file is
+  bs's start code is Zig (`Builtin.glibc_start`), so the root file is
   bs's `Builtin.c_main` (`<global>/bs/c_main/<hash>/c_main.zig`),
   which declares `_start` so that std's start code exports neither
   `_start` nor `main`. glibc_start.zig calls C's `main`, and the build
@@ -6923,12 +6717,12 @@ libraries as inputs. To be agreed with that thread.
   their undefined symbols, as upstream's archive of ubsan_rt is pulled
   only by a reference). On aarch64-macos such plain C roots neither
   ubsan_rt nor ssp either (libSystem has `__stack_chk_fail`): hello
-  is 33 KB instead of 1.29 MB, a dylib of `sin` and `cos` 34 KB instead
-  of 1.31 MB. Its names bind to libSystem before compiler_rt as glibc's
+  is 33 KB instead of 1.29 MB. Its names bind to libSystem before compiler_rt
+  as glibc's
   do (`Emit.libsystem`: the names lib/libc/darwin/libSystem.tbd, upstream's
   stub, exports to arm64, read by link/Tbd.zig; matched as spelled, so
-  `reallocarray$DARWIN_EXTSN` and not `reallocarray`), so the dylib
-  imports `_sin` and `_cos` as upstream's does (2026-11-05). The root then
+  `reallocarray$DARWIN_EXTSN` and not `reallocarray`), so a dylib
+  imports `_sin` and `_cos` as upstream's does. The root then
   sets `panic = std.debug.no_panic`: upstream's crt1.o and compiler_rt
   (built with no safety) have none either. Otherwise compiler_rt's
   `__stack_chk_fail` and the std functions it shares with the program
@@ -6951,135 +6745,11 @@ libraries as inputs. To be agreed with that thread.
   `__stack_chk_fail` before 2.4) pulls upstream's member in, all of
   its functions override glibc's, and bs keeps importing glibc's,
   which are faster than bs's compiler_rt (memset 25 GB/s against 2.5,
-  2026-11-05). Without `-lc` it stays `[unsupported]`, since C has no
+  2026-11-05). On Linux without `-lc` it stays `[unsupported]`, since C has no
   `_start` of its own.
-- **Clang's arguments** (`CSource.zig`) are upstream's `addCCArgs` for
-  bs's target and the baseline CPU, in Debug: the triple from the glibc
-  version (native: detected, with or without `-lc`, as upstream's native
-  target; `x86_64-linux`: no libc), `-fPIC` with `-lc`
-  (`requiresPic`), libc's headers as translate-c's (decision 1: the
-  system's for the native ABI), `-fno-stack-protector` (upstream's Debug
-  backend for Zig has none, which turns it off for the compilation's C
-  too; step 4 has the exceptions), the sanitizer flags of `sanitize_c`, every CPU feature, then
-  `global_cc_argv`, the module's `cc_argv` and the file's `-cflags`.
-  bs leaves out `--serialize-diagnostics` and reads Clang's text
-  errors instead (`-fno-caret-diagnostics`: `path:line:col: error:`,
-  with notes), which become ordinary diagnostics. The objects are byte
-  for byte upstream's for `-target x86_64-linux-gnu.2.36 -lc
-  -mcpu=baseline` and for the native target with and without `-lc`
-  (with `-mcpu=baseline`, since the native target's CPU is the host's,
-  which bs clamps).
-- **Running**: upstream zig is `BS_ZIG`, else `zig` on PATH, else
-  `~/.cache/bs/zig-0.17.1/zig` or `zig-<host>-0.17.1/zig`; its
-  version is checked (`zig version`, 5 ms) only when something must
-  compile. The compiles start before the frontend, on up to the CPU
-  count of tasks (`Io.Group.concurrent`, each running `zig clang`), and
-  the first `Emit.sync` (the end of the main analysis) waits for them
-  and adds their objects to `ElfInput`, so archive members and
-  compiler_rt are pulled for them as for `.o` inputs.
-- **Records**: as translate-c's (`ToolRecord.zig`, shared): the key
-  covers upstream zig's path and stat, Clang's arguments without the
-  depfile and output paths, the source's absolute path, the working
-  directory and the zig lib directory, and not bs's identity, so a new
-  bs keeps the objects (SDL3's 473 took 37 s to compile again). bs
-  writes no file Clang reads: everything else Clang reads (the source,
-  every header, libc's and libc++'s from the lib directory included) is
-  in the depfile, so in the record by content. The runtime libraries
-  (libc++, libunwind, libc_nonshared) have no records: their archives
-  are keyed by upstream zig's identity and their compiles' arguments,
-  trusting the lib directory's sources by path as the build runner does;
-  the object
-  is `<local cache>/o/<key>/<stem>.o`, the record `bs/tc/<key>`, so the
-  cache's trimming covers both. A build whose C files and headers all
-  stat as recorded runs no Clang; a header edit recompiles the files
-  that read it.
-- **Cached**: the records' objects are link-only manifest inputs
-  (`Incremental.link_objects`), after the `.o`/`.a` arguments, as
-  `ElfInput` takes them; their paths stay out of the compilation key,
-  since a record's object path is not part of the program. An edited
-  source keeps its object's path, so while any record missed
-  (`Batch.misses`) the build cannot take its object for the last
-  build's. When nothing but link objects changed
-  (`onlyLinkInputsMayChange`), the build waits for Clang and relinks
-  with the last build's atoms, as after an edited object (googletest's
-  C++ edit: 0.23 s to 0.15 s, a comment-only one to 0.05 s since the
-  object keeps its bytes; upstream 0.15–0.17 s); else Clang runs while the
-  Zig code replays eagerly (`Incremental.link_objects_pending`). A build
-  whose records all hit and whose inputs are unchanged skips the link, and a Zig edit can then build lazily. On a hit the build
-  reports the C sources and headers as its inputs, not the objects.
-  A library of C only (`c_only`) has no Zig to cache and stays outside
-  `Incremental`; when no source compiles, it keeps its archive if the
-  archive and every object stat as when it was written (a stamp of
-  their paths, inodes, sizes and ctimes at `<local>/bs/car/<key>`),
-  as upstream's cache hit does: SDL3's unchanged `bs build` went from
-  0.85 s to 0.07 s (upstream 0.06 s), since writing its 70 MB archive
-  dominated. The records' checks share one stat per file
-  (`ToolRecord.Stats`; SDL3's 473 records list 190k headers), and a
-  build reports each file the C read once.
-- **Files that must not exist** (`CInclude.missing`): Clang's and Aro's
-  depfiles name the headers they read, not the earlier places they
-  looked, so a new header that hides an included one would leave a stale
-  object. After a compile, bs reads the text of every file it read for
-  `#include`, `#include_next`, `#import`, `#embed`, `__has_include` and
-  macros that name a header, and records each path the search would have
-  taken first. A search directory that does not exist is one entry. A
-  record (`Missing`) holds each name once with a bit for each search
-  directory it is not in, and a batch expands rows that several records
-  share once: fizzy's SDL3 has 47 `-I` directories, and a list of paths
-  took 5 MB for each of its 473 sources. The records, the batch summary and the driver's own input record hold these
-  paths, any of which appearing is a miss; the build runner gets them as
-  inputs too. Not seen: a `__has_include` that found nothing and whose
-  name macros paste together.
-- **Batch summary** (`CSource.Summary`, `<local>/bs/cb/<key>`): when
-  every source's object is done, the build writes the objects' paths
-  and the distinct files all records list, each with its stat. The key
-  covers bs's identity (bs turns the options into the records' keys),
-  upstream zig's, the working and lib directories, the target's common
-  Clang arguments, the options and every source. A build whose files
-  all stat as summarized takes the objects without computing Clang's
-  arguments or reading a record; any difference falls back to the
-  records. Input files newer than the racy window keep the summary
-  from being written (objects are renamed into place, so their inodes
-  change), and a summary older than an hour is ignored, so that the
-  records' mtimes, by which the cache trims, get renewed. An executable
-  whose link is unchanged reports the records' inputs without reading
-  the objects. SDL3's lib step went from 47 ms to 13 ms, and its
-  unchanged `bs build example` from 0.09 s to 0.023 s (upstream
-  0.042 s). The summary keeps the records' paths that must not exist.
-  "edits of C, assembly and LLVM IR sources" in `src/compile_tests/edits.zig`
-  checks a program with a C and a `.S` source: cold, a source written
-  again unchanged, edits of each and of their headers, and a Zig edit.
-- **Runtime**: Debug C calls `__ubsan_handle_*` and, with `-lc`,
-  glibc; C sources root ubsan_rt and ssp (`Frontend.Options.c_runtimes`)
-  as object inputs do, and their glibc references resolve as an object's
-  (the link thread's `obj-inputs2`).
-- **Cost** (ReleaseFast, test/link_input's `libc_main.zig` with
-  `libc.c` and `-lc`), medians against upstream's with warm global
-  caches: unchanged 0.003 s (upstream 0.35 s); a C edit 0.085 s (0.35 s),
-  since Clang runs while the Zig code replays; a Zig edit 0.084 s
-  (0.33 s); a new local cache 0.086 s (0.35 s), from a donor. Before
-  the cache took C objects these were 0.14 to 0.19 s, full Zig builds.
-  A build with empty caches pays the recording, 0.33 s against 0.29 s
-  without it. std's compile time does not change (5.93 s against main's
-  5.83 s, within noise).
-- **Checks**: `src/compile_tests/edits.zig` builds C and assembly sources
-  through the cache, and `zig build test-link` a C-only program with ubsan
-  on.
+### C++ and the runtime libraries
 
-### Step 4: C++, as built (2026-11-04; approved in AGENTS.md aba67e5)
-
-bs compiles no C++ either: `.C`, `.cc`, `.cpp`, `.cxx`, `.c++` and
-`.stub` sources (upstream's `FileExt.cpp`) go to upstream `zig clang`
-like C sources (`CSource.Lang`), with the same records, cache inputs and
-diagnostics. Objective-C (`.m`) and Objective-C++ (`.mm`, `.M`; added
-2026-11-05 for fizzy's macOS platform code) go the same way and take C's
-arguments: as upstream, clang picks the language from the extension (no
-`-x`), and only C++ proper adds `-nostdinc++`. The Objective-C runtime
-and frameworks come from the step's own `-lobjc` and `-framework`
-options, as upstream's.
-
-- **Arguments** (`CSource.appendArgs`, one function for C, C++ and
-  libunwind's assembly, in upstream's `addCCArgs` order): C++ adds
+- **Arguments**: C++ adds
   `-nostdinc++`; with `-lc++`, every source (C too, as upstream) gets
   `-isystem` libcxx/include and libcxxabi/include and libc++'s
   configuration (`libcxx.addCxxArgs`: ABI version and namespace,
@@ -7087,25 +6757,7 @@ options, as upstream's.
   hardening, `_LIBCPP_HARDENING_MODE_NONE` with the `IGNORE` assertion
   semantic, since upstream derives it from `compilerRtOptMode`, which is
   ReleaseFast on this target even in Debug), then libunwind's include
-  directory after libc's. All 83 command lines of a `-lc++` executable
-  (libc++, libc++abi, libunwind and the user's source) equal upstream's
-  `--verbose-cc` for `-target x86_64-linux-gnu -lc++` apart from the
-  CPU features (bs's baseline) and, natively, the libc include
-  directories (decision 1); monstar's simdutf, highway and ghostty-vt's
-  `src/simd/*.cpp` match the same way.
-- **Stack protector**: as upstream's `Module.create`, a C or C++ source
-  gets `-fstack-protector-strong --param ssp-buffer-size=4` when the
-  compilation links libc and its Zig code has no self-hosted backend: a
-  library of C only (`c_only`), an executable or shared library of C only
-  (`c_root`: upstream has no Zig for it), or the LLVM backend
-  (`Options.llvmBackend`); a module's `-fstack-protector`/`-fno-stack-protector` wins.
-  Otherwise `-fno-stack-protector`, as before.
-- **Native include directories** (upstream's
-  `native_system_include_paths`): a native build without `--sysroot`
-  that names system libraries (`-l<name>` other than libc's and libc++'s)
-  gives its C and C++ sources the `std.zig.system.NativePaths` include
-  directories after libc's, as it already searched their library
-  directories. This was a gap of step 3's C sources too.
+  directory after libc's.
 - **`-lunwind`**, and `-lgcc_s` and `-lgcc_eh`, which Rust's static
   libraries ask for, imply `-lc` and link libunwind.a alone (libSystem's
   on macOS); `-lgcc`, `-latomic`, `-lssp` and `-lcompiler_rt` name what
@@ -7113,8 +6765,8 @@ options, as upstream's.
 - **`-lc++`**, and `-lstdc++`, `-lc++abi`, `-lsupc++` (upstream's
   `is_libcpp_lib_name`), imply `-lc` and set `builtin.link_libcpp` and
   the `--listen=-` configuration's `link_libcpp`/`link_libunwind`. An
-  executable (and `bs test`/`run`) and a shared library (fmt's libfmt.so,
-  test/link_input/so_cxx.cpp, 2026-11-04) link libc++.a, libc++abi.a and
+  executable (and `bs test`/`run`) and a shared library
+  link libc++.a, libc++abi.a and
   libunwind.a; a static library or object only takes the flags, as
   upstream links the runtime libraries only into executables and shared
   libraries. Like C sources, `-lc++` roots ubsan_rt and ssp.
@@ -7136,7 +6788,7 @@ options, as upstream's.
   Upstream links them as `libunwind libc++ <objects> libc++abi`; bs's
   archives resolve as one group (`ElfInput.pull` loops until nothing more
   is pulled), so the order does not change which members load.
-- **aarch64-macos** (2026-11-05, for fizzy): `-lc++` builds libc++ and
+- **aarch64-macos**: `-lc++` builds libc++ and
   libc++abi the same way, without libunwind, which is libSystem's
   (upstream's `libCxxNeedsLibUnwind`), and without
   `_LIBCPP_HAS_TIME_ZONE_DATABASE` (Linux only in `addCxxArgs`); a
@@ -7144,14 +6796,8 @@ options, as upstream's.
   Darwin's (`Archive.writeDarwin`), and MachOInput pulls their members.
   libc++ is built with `-fvisibility=hidden`, so its definitions are
   private externals: `writeDarwin` indexes them, as upstream's
-  `Object.updateArSymtab` and ranlib do (it indexed only plain externals
-  before, so a hidden definition could not be pulled). The throws need
-  `__unwind_info`'s personalities and LSDAs (see "Unwind (stage A2)").
-  Checked on the Mac against upstream: a Zig program calling C++ that
-  throws through four frames with destructors, catches by type, catches
-  `vector::at`'s `out_of_range` with `catch (...)` and rethrows it, and
-  prints with iostream and stringstream gives the same output and exit
-  status, and so does a C++-only `main`.
+  `Object.updateArSymtab` and ranlib do, or a hidden definition could not be
+  pulled. The throws need `__unwind_info`'s personalities and LSDAs.
 - **libc_nonshared.a** (`CSource.nonshared_lib`, from upstream's
   `src/libs/glibc.zig`): `atexit`, `at_quick_exit`, `pthread_atfork`,
   `__stack_chk_fail_local`, and for older glibc the stat and mknod
@@ -7162,42 +6808,22 @@ options, as upstream's.
   name its functions too (`atexit`, and before glibc 2.33 `stat` and
   `fstatat`; upstream's test/standalone/glibc_compat). A build of Zig
   only whose upstream zig is missing or not 0.17.1 links without it
-  rather than failing. It is a link input, and a first build that
-  replays a donor with link inputs does so eagerly and records in full,
-  since a log keeps the donor's paths: hello with `-lc` from a fresh
-  local cache took about 80 ms instead of 25. The runtime libraries are
-  the exception (`Incremental.donorSharesLinkInputs`, 2026-11-05): their
+  rather than failing. It is a link input. A first build that replays a donor
+  with link inputs does so eagerly and records in full, since a log keeps the
+  donor's paths; the runtime libraries are
+  the exception (`Incremental.donorSharesLinkInputs`): their
   paths under `<global>/bs/o/` name their contents, so a donor that
   links the same ones (the C++ runtime's three and libc_nonshared.a)
-  and nothing else replays lazily. Hello with `-lc` takes 15–19 ms
-  again, Zig with `-lc++` 24–31 ms instead of 96–108; a project's
+  and nothing else replays lazily. That takes hello with `-lc` from about
+  80 ms to 15–19 ms in a fresh local cache. A project's
   objects, archives and shared libraries, and C objects, which are in
-  the local cache, keep the donor eager. SDL's
-  `libSDL3.a` calls `atexit`;
-  a shared library whose C calls `atexit` imported it unversioned
-  before, which no loader resolves (test/link_input/so_libc.c).
-- **Exceptions** need the objects' `.eh_frame` and `.gcc_except_table`
-  and `__dso_handle`, which are the link thread's stage B (`c-frames`).
-  test/link_input/cxx.cpp throws through three frames with a
-  `std::string` cleanup, catches by type, reads `typeid(...).name()`,
-  and has a static constructor and `thread_local` values with dynamic
-  initializers; build.zig's "bs build-exe -lc++ with a C++ source"
-  expects upstream's output.
-- **Cost** (ReleaseFast, test/link_input's `cxx_main.zig` with `cxx.cpp`,
-  `-lc++ -target x86_64-linux-gnu`, against upstream): empty caches
-  11.7 s (upstream 41.7 s, which also builds compiler_rt, glibc's stubs
-  and its own Zig); a new local cache with a warm global one 0.75 s
-  (1.04 s); unchanged 0.007 s (0.39 s); a `.cpp` edit 0.62–0.68 s
-  (0.90–1.07 s), nearly all of it Clang on libc++'s headers; a Zig edit
-  0.12 s (0.39 s). Builds without C++ do not change.
+  the local cache, keep the donor eager.
 
-### Step 5: musl, as built (2026-11-05)
+### musl
 
 `-lc` with a musl target (`-target x86_64-linux-musl`, and plain
 `x86_64-linux` and `aarch64-linux`, whose default ABI is musl) links
-musl statically, as upstream does; flow (neurocyte's editor) defaults
-to it. `-dynamic` with musl is `[unsupported]`. The glibc paths do not
-change.
+musl statically, as upstream does.
 
 - **libc.a and crt1.o** (`src/Musl.zig`, copied from upstream's
   `src/libs/musl.zig` with its notice): the source list (generated
@@ -7227,13 +6853,11 @@ change.
   with libc.a and crt1.o as link inputs, and donors: one whose builtin
   differs only in musl's `link_libc` (`-target x86_64-linux-musl`
   against `-target x86_64-linux-musl -lc`, or the native target against
-  either) shares the donor key. Before two fixes it replayed wrong code:
-  `Io.Threaded.addBuf` kept its `usize` iovlen where musl's is `u32`
-  (a function's body now depends on its declaration's value,
-  `Graph.addOwnNav`), and std's `Syscall.fail` instances kept the
-  donor's offset into `Thread` from their inlined `finish` (an inline
-  result now covers the layouts the body read, `inline.hashBody`), so
-  every write to stderr panicked ("builds whose builtin differs" in `src/compile_tests/edits.zig` has both shapes).
+  either) shares the donor key. That relies on two rules: a function's body
+  depends on its declaration's value (`Graph.addOwnNav`), and an inline
+  result covers the layouts the body read (`inline.hashBody`). Without them a
+  donor without libc replayed its `usize` iovlen where musl's is `u32`
+  ("builds whose builtin differs" in `src/compile_tests/edits.zig`).
 - **C and C++ sources** target `<arch>-linux-musl` without `-fPIC`.
   libc++ adds `-D_LIBCPP_HAS_MUSL_LIBC=1` and, as upstream, no
   `HAVE___CXA_THREAD_ATEXIT_IMPL`, which glibc gets only from 2.18.
@@ -7241,28 +6865,6 @@ change.
   or without `-lc`), and with `-lc` musl's headers from the lib
   directory and `-fno-PIC`, without `__GLIBC_MINOR__`. Output matches
   upstream's for stdio, pthread, errno and socket on both targets.
-- **Conformance**: `run.py --std --musl` builds std's tests with
-  `-lc -target <arch>-linux-musl` against `baseline/std-<arch>-linux-musl-libc.json`:
-  3369/3369 on x86_64, and 3330/3331 on aarch64 under qemu, where bs
-  skips `process.lockMemoryAll`, whose `mlockall` upstream's test
-  binary passes (a small program passes with both). `--cases` no longer maps `link_libc` cases to
-  gnu, so hello_world links musl, as upstream's does.
-- **flow** builds with its default target, renders the same screens
-  as upstream's build in a terminal (tmux captures with colors, before
-  and after editing and searching), and passes its tests (658/660, 2
-  skipped, as upstream).
-- **Cost** (ReleaseFast bs, against upstream 0.17.1, x86_64): hello
-  in Zig with `-lc -target x86_64-linux-musl`, empty caches: 6.1 s
-  (upstream 21.3 s, which also builds compiler_rt and its own zigc).
-  With a warm global cache and a new local one: 0.25 s (0.42 s), since
-  without a donor the build analyzes zigc and std in full. Unchanged:
-  0.027 s (0.37 s). A Zig edit: 0.045 s (0.43 s). std's tests with
-  `--musl`: 16.6 s cold (41.2 s). flow (`zig build`, its default
-  `<native>-linux-musl`, a warm global cache): new local cache 137 s
-  (161 s), unchanged 1.6 s (2.2 s), a Zig edit 1.8 s (11.8 s), a `.cpp`
-  edit in thespian 3.0 s (13.6 s). Builds without musl do not change:
-  std without libc took 6.12 s against main's 6.05 s, within the noise.
-
 ## Hand-off to upstream zig
 
 `Options.handOff` decides, and upstream zig compiles these:
