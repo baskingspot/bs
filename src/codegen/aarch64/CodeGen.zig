@@ -1704,10 +1704,11 @@ const Hfa = struct { n: u8, size: u8 };
 /// struct or union of floats of one width (f16, f32, f64, f128), nested
 /// structs, unions, and arrays of them included, each struct field at the
 /// offset the members before it fill, at most 4 members, and no padding.
-/// Upstream has no arrays here; Clang and AAPCS64 do.
+/// Upstream has no arrays here; Clang and AAPCS64 do. As in Clang, a member
+/// that is a struct of nothing does not count, but one that is an array of no
+/// elements rules the aggregate out.
 fn cHfa(cg: *CodeGen, ty: Index) ?Hfa {
     const ip = cg.ip;
-    if (!Type.hasRuntimeBits(ip, ty)) return .{ .n = 0, .size = 0 };
     switch (Type.class(ip, ty)) {
         .float => return switch (Type.floatBits(ip, ty)) {
             16, 32, 64, 128 => |bits| .{ .n = 1, .size = @intCast(bits / 8) },
@@ -1726,11 +1727,15 @@ fn cHfa(cg: *CodeGen, ty: Index) ?Hfa {
     const info = ip.structInfo(ty);
     var r: Hfa = .{ .n = 0, .size = 0 };
     for (info.field_types, 0..) |ft, i| {
+        if (!Type.hasRuntimeBits(ip, ft)) {
+            var elem = ft;
+            while (ip.keyAs(.array_type, elem)) |a| : (elem = a.child) if (a.len == 0) return null;
+            continue;
+        }
         if (!is_union and Type.fieldOffset(ip, ty, i) != @as(u64, r.size) * r.n) return null;
         const f = cg.cHfa(ft) orelse return null;
-        if (r.n == 0 and r.size == 0) {
-            r.size = f.size;
-        } else if (r.size != f.size) return null;
+        if (r.n == 0) r.size = f.size;
+        if (r.size != f.size) return null;
         if (is_union) {
             r.n = @max(r.n, f.n);
         } else {

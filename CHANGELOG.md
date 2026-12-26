@@ -53,6 +53,7 @@ Changes a user of bs notices, newest first, in the
 - `extern "c++"` and `extern "unwind"` are errors without `-lc++` and `-lunwind`, and `extern "c"` without `-lc` for a musl target, also in the first build of a program after one that names the library. bs reused that program's functions and accepted them.
 - A program that reads an `extern threadlocal` variable links in its first build when another object or library defines the variable than in a program built before. The link failed with `InvalidRelocation`.
 - bs builds again when a response file (`bs build-exe @args`) has changed. It kept the program built with the old arguments. `bs run @args` with the program's arguments in the file no longer panics.
+- On aarch64, a C struct of floats with a member of no bytes, such as `struct { float a; struct {} b; }` or `struct { int a[0]; float b; }`, goes in the registers where C has it.
 
 ## [0.2.2] - 2026-12-25
 

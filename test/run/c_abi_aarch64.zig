@@ -45,6 +45,19 @@ fn floatsLowered(a: f32, b: f32, y: f32) callconv(.c) FloatPair {
     return .{ .a = 4, .b = 5 };
 }
 
+// Nor does a struct of nothing among them count, but an array of no elements
+// makes the aggregate one of integers.
+const Padded = extern struct { a: f32, _: extern struct { _: [0]u32 = .{} } = .{}, b: f32 };
+const Counted = extern struct { _: [0]f32 = .{}, a: f64 };
+fn nothing(x: Padded, y: Counted, z: f32) callconv(.c) Padded {
+    check(x.a == 1 and x.b == 2 and y.a == 3 and z == 4);
+    return .{ .a = 5, .b = 6 };
+}
+fn nothingLowered(a: f32, b: f32, y: u64, z: f32) callconv(.c) FloatPair {
+    check(a == 1 and b == 2 and y == @as(u64, @bitCast(@as(f64, 3))) and z == 4);
+    return .{ .a = 5, .b = 6 };
+}
+
 // A vector of up to 4 bytes is a u32.
 fn small(a: V(4, u8), b: V(1, f32), c: V(3, u8), d: i64) callconv(.c) void {
     check(a[0] == 1 and a[3] == 4 and b[0] == 5 and c[2] == 6 and d == 7);
@@ -159,6 +172,11 @@ pub fn main() void {
     check(f.a == 4 and f.b == 5);
     const g = as(@TypeOf(floats), &floatsLowered)(.{ .a = .{ 1, 2 } }, 3);
     check(g.a[0] == 4 and g.a[1] == 5);
+
+    const h = as(@TypeOf(nothingLowered), &nothing)(1, 2, @bitCast(@as(f64, 3)), 4);
+    check(h.a == 5 and h.b == 6);
+    const k = as(@TypeOf(nothing), &nothingLowered)(.{ .a = 1, .b = 2 }, .{ .a = 3 }, 4);
+    check(k.a == 5 and k.b == 6);
 
     as(@TypeOf(smallLowered), &small)(0x04030201, @bitCast(@as(f32, 5)), 6 << 16, 7);
     as(@TypeOf(small), &smallLowered)(.{ 1, 2, 3, 4 }, .{5}, .{ 0, 0, 6 }, 7);

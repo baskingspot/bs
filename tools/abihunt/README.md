@@ -13,9 +13,9 @@ python3 tools/abihunt/hunt.py --seed 3 --count 1 --only 17  # one signature
 ```
 
 Values are integers of every size, pointers, `_Bool`, floats, `i128`, vectors,
-and structs and unions, nested, with arrays, packed, and with fields aligned to
-16. `--without vector,f16` leaves features out. The programs stay in
-`tools/abihunt/.work`.
+and structs and unions, nested, with arrays, packed, with fields aligned to 16,
+and with members of no bytes. `--without vector,f16` leaves features out. The
+programs stay in `tools/abihunt/.work`.
 
 A report says who read a wrong value: `C reads a wrong argument 2` when bs
 passed it, `bs reads …` when C did. Signatures bs refuses are left out and

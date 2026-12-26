@@ -21,7 +21,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(TOOL_DIR))
 WORK = os.path.join(TOOL_DIR, ".work")
 RESULT = 50  # the seed of a result's value; an argument's is its number
 
-FEATURES = ["vector", "wide", "union", "nested", "array", "f16", "i128", "f80", "f128", "aligned", "packed"]
+FEATURES = ["vector", "wide", "union", "nested", "array", "f16", "i128", "f80", "f128", "aligned", "packed", "empty"]
 CONVENTIONS = {
     # Name -> (C attribute, Zig calling convention).
     "c": ("", ""),
@@ -166,25 +166,33 @@ class Gen:
                 t = self.aggregate(depth - 1)
             else:
                 t = base or self.scalar()
-            n = rnd.choice([1, 2, 2, 3, 4]) if self.on["array"] and rnd.random() < 0.15 else 0
+            n = rnd.choice([1, 2, 2, 3, 4]) if self.on["array"] and rnd.random() < 0.15 else None
             align = 1 if packed else 16 if self.on["aligned"] and rnd.random() < 0.02 else 0
             fields.append((f"f{i}", t, n, align))
         # A union's value is that of one member.
         for name, t, n, _ in [rnd.choice(fields)] if union else fields:
-            for at in [f"[{j}]" for j in range(n)] or [""]:
+            for at in [f"[{j}]" for j in range(n)] if n else [""]:
                 leaves += [(f".{name}{at}{path}", leaf) for path, leaf in t.leaves]
+        if self.on["empty"] and rnd.random() < 0.1:
+            # A member of no bytes, which still has a say in how some go.
+            t = base or self.scalar()
+            struct = T(f"struct {{ {t.c} a[0]; }}", f"extern struct {{ a: [0]{t.zig} }}")
+            t, n = rnd.choice([(t, 0), (T("struct {}", "extern struct {}"), None), (struct, None)])
+            fields.insert(rnd.randint(0, len(fields)), ("e", t, n, 1 if packed else 0))
         name, word = f"S{len(self.types)}", "union" if union else "struct"
         # An `f16` field is Clang's `__fp16`, which x86_64 passes otherwise
         # than a `_Float16`.
         c = " ".join(
-            f"{'_Alignas(16) ' if a == 16 else ''}{t.c.replace('_Float16', '__fp16')} {f}{f'[{n}]' if n else ''};"
+            f"{'_Alignas(16) ' if a == 16 else ''}{t.c.replace('_Float16', '__fp16')} {f}{'' if n is None else f'[{n}]'};"
             for f, t, n, a in fields
         )
         text = " ".join(
-            f"{t.text} {f}{f'[{n}]' if n else ''}{' align 16' if a == 16 else ''};" for f, t, n, a in fields
+            f"{t.text} {f}{'' if n is None else f'[{n}]'}{' align 16' if a == 16 else ''};" for f, t, n, a in fields
         )
         self.c_decls.append(f"typedef {word}{' __attribute__((packed))' if packed else ''} {{ {c} }} {name};")
-        zig = ", ".join(f"{f}: {f'[{n}]' if n else ''}{t.zig}{f' align({a})' if a else ''}" for f, t, n, a in fields)
+        zig = ", ".join(
+            f"{f}: {'' if n is None else f'[{n}]'}{t.zig}{f' align({a})' if a else ''}" for f, t, n, a in fields
+        )
         self.zig_decls.append(f"const {name} = extern {word} {{ {zig} }};")
         return self.add(T(name, name, leaves, f"{'packed ' if packed else ''}{word} {{ {text} }}"))
 
