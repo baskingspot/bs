@@ -239,7 +239,7 @@ pub const Paths = struct {
     /// The location of byte span `start..end` (main at `main`) in `source`.
     pub fn loc(p: Paths, arena: Allocator, raw_path: []const u8, source: []const u8, start: u32, main: u32, end: u32, force_lib: bool) !Loc {
         const path, const in_lib = try p.display(arena, raw_path);
-        const lc = std.zig.findLineColumn(source, main);
+        const lc = findLineColumn(source, main);
         return .{
             .path = path,
             .line = @intCast(lc.line + 1),
@@ -260,8 +260,8 @@ pub const Paths = struct {
         if (in_lib) return null;
         const edits = try arena.alloc(Edit, raw.edits.len);
         for (edits, raw.edits) |*e, r| {
-            const a = std.zig.findLineColumn(source, r.start);
-            const b = std.zig.findLineColumn(source, r.end);
+            const a = findLineColumn(source, r.start);
+            const b = findLineColumn(source, r.end);
             e.* = .{
                 .path = path,
                 .line = @intCast(a.line + 1),
@@ -276,6 +276,18 @@ pub const Paths = struct {
         return .{ .applicability = raw.applicability, .edits = edits };
     }
 };
+
+/// `std.zig.findLineColumn`, searching for the line ends with vectors: a
+/// build with many errors in a long file looks up one place per error, note
+/// and reference.
+fn findLineColumn(source: []const u8, offset: usize) std.zig.Loc {
+    const line_start = if (std.mem.findScalarLast(u8, source[0..offset], '\n')) |i| i + 1 else 0;
+    return .{
+        .line = std.mem.countScalar(u8, source[0..line_start], '\n'),
+        .column = offset - line_start,
+        .source_line = source[line_start .. std.mem.findScalarPos(u8, source, offset, '\n') orelse source.len],
+    };
+}
 
 /// The most candidates a failed lookup lists.
 pub const max_candidates = 5;
@@ -369,7 +381,8 @@ test closeNames {
 /// file again for candidates and fixes.
 pub fn fromBundle(arena: Allocator, paths: Paths, bundle: std.zig.ErrorBundle, out: *std.ArrayList(Diagnostic)) !void {
     // The file read again most recently: a file's errors come together.
-    var reread: ?struct { path: []const u8, tree: Ast } = null;
+    // `names` starts with its `containerNames`, the first `n_shared` of them.
+    var reread: ?struct { path: []const u8, tree: Ast, names: std.ArrayList([]const u8) = .empty, n_shared: usize = 0 } = null;
     for (bundle.getMessages()) |idx| {
         const m = bundle.getErrorMessage(idx);
         const notes = try arena.alloc(Note, m.notes_len);
@@ -404,10 +417,15 @@ pub fn fromBundle(arena: Allocator, paths: Paths, bundle: std.zig.ErrorBundle, o
             }
             const tree = &reread.?.tree;
             // The file changed since AstGen read it: its offsets mean nothing.
-            if (sl.span_main > tree.source.len or !std.mem.eql(u8, std.zig.findLineColumn(tree.source, sl.span_main).source_line, bundle.nullTerminatedString(sl.source_line))) break :facts;
+            if (sl.span_main > tree.source.len or !std.mem.eql(u8, findLineColumn(tree.source, sl.span_main).source_line, bundle.nullTerminatedString(sl.source_line))) break :facts;
             if (code == .undeclared) if (quoted(msg)) |name| {
-                var names: std.ArrayList([]const u8) = .empty;
-                try scopeNames(arena, tree, sl.span_main, &names);
+                const names = &reread.?.names;
+                if (names.items.len == 0) {
+                    try containerNames(arena, tree, names);
+                    reread.?.n_shared = names.items.len;
+                }
+                names.shrinkRetainingCapacity(reread.?.n_shared);
+                try localNames(arena, tree, sl.span_main, names);
                 var close: std.ArrayList([]const u8) = .empty;
                 try closeNames(arena, name, names.items, false, &close);
                 candidates = close.items;
@@ -708,14 +726,10 @@ const primitive_names = [_][]const u8{
     "true",           "false", "null",     "undefined",
 };
 
-/// Appends the names visible at byte `offset` of `tree`, roughly: every
-/// container-level declaration of the file, the parameters of the
-/// function around `offset`, and its local constants, variables and
-/// captures declared before `offset` (block scopes are not tracked: a
-/// candidate is a hint), and the primitive names.
-fn scopeNames(arena: Allocator, tree: *const Ast, offset: u32, out: *std.ArrayList([]const u8)) !void {
+/// Appends the names visible anywhere in `tree`, roughly: the primitive
+/// names and every container-level declaration of the file.
+fn containerNames(arena: Allocator, tree: *const Ast, out: *std.ArrayList([]const u8)) !void {
     try out.appendSlice(arena, &primitive_names);
-    const tags = tree.nodes.items(.tag);
     var buf: [2]Ast.Node.Index = undefined;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -726,8 +740,14 @@ fn scopeNames(arena: Allocator, tree: *const Ast, offset: u32, out: *std.ArrayLi
             if (tree.tokenTag(name_tok) == .identifier) try out.append(arena, tree.tokenSlice(name_tok));
         }
     }
-    for (0..tree.nodes.len) |i| {
-        if (tags[i] != .fn_decl) continue;
+}
+
+/// Appends the parameters of the function around byte `offset` of `tree`,
+/// and its local constants, variables and captures declared before `offset`
+/// (block scopes are not tracked: a candidate is a hint).
+fn localNames(arena: Allocator, tree: *const Ast, offset: u32, out: *std.ArrayList([]const u8)) !void {
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .fn_decl) continue;
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const first = tree.firstToken(node);
         const last = tree.lastToken(node);

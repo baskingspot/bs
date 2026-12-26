@@ -7,6 +7,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Changed
 
+- A build with thousands of errors in one file reports them 2 to 5 times as fast, and undeclared names in a tenth of the memory.
 - An edit that moves lines builds in time proportional to the number of files, also when one function inlines calls from thousands of them: 0.1 s instead of 0.8 for 6,000 files.
 - The first build of a program that has the string `"memcpy"` or `"memset"` somewhere, but does not define the function, takes half the time. bs compiled it twice. Compilers, such as bs and zig, are such programs.
 - On x86_64, `@sqrt`, `@floatFromInt` and a cast between `f32` and `f64` no longer wait for the loop iteration before. A loop that converts an array of `u32` to `f64` runs 3 times as fast.
