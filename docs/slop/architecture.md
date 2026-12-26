@@ -6886,14 +6886,13 @@ minus bs's own (`--error-format`), so zig serves `--listen=-` itself and its
 cache entries sit beside bs's in the same directories. What bs compiles for
 itself never goes: the build runner and translate-c
 (`BuildRunner.compileTool`, `Options.Codegen.own`), which bs's backend
-compiles in ReleaseSafe.
+compiles in `BuildRunner.tool_mode`.
 
 A user sees it: on the command line zig's compilation follows `note:
 upstream zig compiles '<name>' (-fllvm): <zig>` on stderr. A build step
 cannot print (a compiler's stderr fails the step), so it leaves its name,
 with the flag in the file, in the directory `BS_HANDOFF_DIR` names, which `bs build` makes under
-the global cache for its runner (`BuildRunner.startHandoffs`; the runner
-is now bs's child instead of its replacement) and
+the global cache for its runner (`BuildRunner.startHandoffs`) and
 reads when the runner ends: `note: upstream zig 0.17.1 compiled 3
 steps: a (-fllvm), b (-OReleaseFast), c (-ffuzz)`. upstream's
 `zig build` writes nothing there, so a step that runs a nested build
@@ -6916,40 +6915,18 @@ Why the line is `-fllvm` and not what a program does: programs branch on
 operands, LLVM intrinsics as externs) and their tests compare LLVM's
 instructions, and `-fllvm` is how a Debug build says it wants that.
 
-Cost, measured 2026-11-14, when
-`BS_FALLBACK=off` compiled them with bs's backend (bs ReleaseFast, fresh project cache, a warm
-global cache; "edit" appends a comment to the root file):
-
-- bench/runtime's fib, fmt, hash and sieve in ReleaseFast, each: handed
-  off, 16.3 to 17.2 s cold and the same after an edit on x86_64-linux
-  (orb), 17.6 to 18.2 s for aarch64-linux, 3.4 to 3.5 s on aarch64-macos
-  (Mac satellite); bs itself, 244 to 275 ms cold and 26 to 36 ms after an
-  edit on x86_64, 445 and 41 ms for aarch64-linux, 76 and 19 ms on the
-  Mac. Upstream's release build has no incremental compilation, so an
-  edit costs a cold build: 45 to 600 times bs's. Its executables are
-  3.9 MB against bs's 1.8 MB on x86_64-linux (both with debug info) and
-  379 KB against 1.1 MB on the Mac.
-- Ghostty 6d95777 on the Mac, `zig build -Demit-bench -Demit-exe=false
-  -Dapp-runtime=none` (its build.zig hard-codes ReleaseFast for the bench
-  tools and their C and C++ libraries; 18 steps go to zig): 83.7 s cold,
-  37.3 s after an edit of src/terminal/Terminal.zig, 0.47 s with nothing
-  changed; upstream zig alone takes 152.6, 46.8 and 0.62 s (the
-  difference is presumably the build runner, which upstream compiles
-  with LLVM and bs itself; not broken down). With
-  `BS_FALLBACK=off` the build does not finish: bs's Mach-O link of
-  ghostty-bench fails on libglslang.a's members (`relocation addend
-  -9223372036854775655 out of range`) after 33.9 s.
-- An executable with `.use_llvm = true` in Debug (fastmem's consumer
-  program, x86_64): 11.0 s cold and 3.0 s after an edit, against bs's
-  own 3.9 s and 52 ms.
+The cost is upstream's: its release build has no incremental compilation, so
+an edit costs a cold build. bench/runtime's programs in ReleaseFast took 16
+to 17 s in upstream, cold and after an edit alike (2026-11-14, orb), where
+bs's own backend took 0.25 s and 0.03 s for them.
 
 ## `builtin` and conformance
 
 - bs generates the `builtin` module itself (`src/Builtin.zig`).
   `zig_backend` is the backend that compiles (**Backend flags**):
   `.stage2_x86_64` on x86_64-linux, `.stage2_llvm` on aarch64-macos
-  (decided 2026-11-03) and aarch64-linux, `.stage2_aarch64` there with
-  `-fno-llvm` (since 2026-11-14). std and `test/behavior` then take the
+  and aarch64-linux, `.stage2_aarch64` there with
+  `-fno-llvm`. std and `test/behavior` then take the
   paths they take upstream in Debug, and the conformance baseline stays
   comparable. Where upstream's semantics depend on the backend, Sema
   follows the target's (a packed field pointer's host size, for one); the
@@ -6984,7 +6961,7 @@ global cache; "edit" appends a comment to the root file):
   aarch64-linux, when qemu is on PATH. Binaries linking glibc (`--libc`,
   run tests with `libc: true`) run with the aarch64 glibc as qemu's
   sysroot (`-L /usr/aarch64-linux-gnu`), and are not run without it.
-- The baseline is a floor (2026-11-14). When bs passes fewer tests than
+- The baseline is a floor. When bs passes fewer tests than
   upstream in the behavior measure, `--std` (with `--libc` or `--musl`
   too) or `--c-abi`, `run.py` lists what fell short under the target's
   summary line (a file that did not build, with its log; else each test
@@ -6996,18 +6973,15 @@ global cache; "edit" appends a comment to the root file):
   holds for a partial run (`--files`) over the tests that ran. Named
   exceptions, `HOST_OUTCOMES` in `run.py`: a std test with an outcome
   that is the host's in upstream's build too is not held against bs for
-  that outcome, and the summary line still counts it. Two today.
-  `process.decltest.lockMemoryAll`, which aarch64-linux's baseline
-  passed, skips itself under qemu-user, where `mlockall` returns `NOMEM`
-  (3329/3330). `Io.test`'s `tasks spawned in group after Group.cancel
+  that outcome, and the summary line still counts it.
+  `process.decltest.lockMemoryAll`
+  skips itself under qemu-user, where `mlockall` returns `NOMEM`.
+  `Io.test`'s `tasks spawned in group after Group.cancel
   are canceled` (left out below 4 CPUs, `FEW_CPU_HANGS`) may time out:
-  on a 4-CPU orb with four loops spinning, bs's build of std's tests
-  hung there in 2 of 10 runs and upstream's in 1 of 9. The other
+  on a busy 4-CPU host both compilers' builds of std's tests hang there now
+  and then. The other
   measures (`--compile-errors`, `--cases`, `--standalone`, `--langref`,
-  `--incremental`) report and exit 0. One failure is not explained: `os.linux.test.test.timer` failed
-  once (`TestUnexpectedResult`) on x86_64-linux in CI's eight runs
-  before the floor, and in none of 60 runs of bs's build in an orb. It
-  fails the job if it recurs.
+  `--incremental`) report and exit 0.
 - Each file `behavior.zig` imports is its own unit: one `bs test` compile and
   one run, in parallel with the others, so a compile error, crash, or timeout
   costs only that file. The root is a generated `behavior.zig` wrapper next to
@@ -7018,13 +6992,13 @@ global cache; "edit" appends a comment to the root file):
   `--test-filter behavior.test`. The baseline run also builds all of
   `behavior.zig` at once and checks that the per-file results are identical.
 - The harness passes the compiler a test runner with `--test-runner`
-  (default `tools/conformance/test_runner.zig`; for bs on x86_64-linux,
-  `bs_runner.zig`, which has its own `_start` and system calls) and parses only the runner's
+  (default `tools/conformance/test_runner.zig`, which mirrors upstream's
+  per-test setup; for bs on x86_64-linux `bs_runner.zig`, which has its own
+  `_start` and system calls, so that less of std has to work before a test
+  runs) and parses only the runner's
   `@bs-test` line protocol on stdout, documented in that file. A test that
   crashes or times out is recorded and the binary is rerun with
-  `--start=<next>`. Until bs compiles the default runner, which mirrors
-  upstream's per-test setup (`testing.allocator`, `testing.io`), it can use a
-  smaller runner that speaks the same protocol; tests are matched to the
+  `--start=<next>`. Tests are matched to the
   baseline by name, so bs must produce upstream's test names.
 - `run.py --default-runner` measures `bs test` as a drop-in for `zig test`:
   no `--test-runner`, so bs builds upstream's own
@@ -7033,7 +7007,7 @@ global cache; "edit" appends a comment to the root file):
   parsed; after a crash or timeout, the remaining tests run one at a time
   through the runner's `--listen=-` protocol (`std.zig.Server`, as
   `zig build test` drives it). Report both numbers.
-- `run.py --std` is the next measure: upstream's std tests,
+- `run.py --std` measures upstream's std tests:
   `upstream/lib/std/std.zig` built as one `bs test` unit with the default
   runner, `--zig-lib-dir upstream/lib` (the source tree; the binary
   release's `lib/` lacks std's testdata), and the same `-target`, as
@@ -7083,8 +7057,8 @@ global cache; "edit" appends a comment to the root file):
   and anonymous type numbers taken out), a test's exit status, summary
   and first panic line. `run.py --upstream --langref` records upstream's
   outcomes in `baseline/langref-<target>.json`; the measure is the share
-  that matches, with the examples bs refuses counted apart (since
-  2026-12-24 those that ask for a release mode are among them).
+  that matches, with the examples bs refuses, those that ask for a release
+  mode among them, counted apart.
 - `run.py --incremental` runs upstream's `test/incremental` cases (49):
   each is a sequence of updates (files written or deleted) with the
   stdout or compile errors expected after each. bs builds the updates in

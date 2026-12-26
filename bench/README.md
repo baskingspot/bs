@@ -156,9 +156,10 @@ branch:
 - **Projects whose build script cannot be cached** (ziggy runs `git
   describe`, monstar pkg-config, bs's own build.zig a process) rehash
   every input of the configure script on every build; 700 of the 720 are
-  std and std.Build files of bs's pinned lib directory, which bs no
-  longer reports to the runner (docs/slop/architecture.md, "Inputs under bs's
-  own lib directory"). The runner's phase on ziggy went 58 → 8 ms.
+  std and std.Build files of bs's pinned lib directory, which bs then
+  left out of its reports. It reports them again since 2026-12-23, so that
+  `--watch` sees edits there (docs/slop/architecture.md, "Every input is
+  reported"). The runner's phase on ziggy went 58 → 8 ms.
 - What is left of the runner phase (5–6 ms on a small project, upstream's
   5–6 ms) is the runner's code, which bs compiles with its own code
   generation: std's SipHash runs 4.7x, Wyhash 3.2x and
