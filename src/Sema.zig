@@ -5623,7 +5623,8 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const ptr_ty = sema.unwrapOptEu(try sema.resolveType(block, src, extra.ptr_ty));
             if (ptr_ty == .generic_poison_type or Type.class(sema.ip, ptr_ty) != .pointer) break :blk .fromInterned(.generic_poison_type);
             const p = Type.ptrInfo(sema.ip, ptr_ty);
-            if (p.flags.size == .one) break :blk .fromInterned(p.child);
+            // As upstream, a C pointer points to one value.
+            if (p.flags.size == .one or p.flags.size == .c) break :blk .fromInterned(if (p.child == .anyopaque_type) .generic_poison_type else p.child);
             break :blk .fromInterned(try sema.intern(.{ .array_type = .{ .len = extra.elem_count, .child = p.child, .sentinel = p.sentinel } }));
         },
         .array_init_elem_type => blk: {

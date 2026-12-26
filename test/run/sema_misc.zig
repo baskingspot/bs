@@ -89,6 +89,13 @@ fn main() callconv(.c) noreturn {
     const opaque_ptr: *const anyopaque = &.{};
     const empty: *const @TypeOf(.{}) = @ptrCast(@alignCast(opaque_ptr));
     comptime if (@TypeOf(empty.*) != @TypeOf(.{})) unreachable;
+    // And `&.{ x, y }` is an untyped tuple (zig-vin's tests).
+    const opaque_pair: ?*const anyopaque = &.{ arr[1], arr[2] };
+    const pair: *const struct { u32, u32 } = @ptrCast(@alignCast(opaque_pair));
+    if (pair[0] != 20 or pair[1] != 30) rt.exit(1);
+    // A C pointer points to one value.
+    const rows: [*c]const [2]u32 = &.{ arr[3], arr[4] };
+    if (rows[0][1] != 50) rt.exit(2);
 
     // `/` on vectors of signed integers truncates, as upstream accepts it.
     var num: @Vector(2, i32) = .{ -7, 7 };
