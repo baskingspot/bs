@@ -766,7 +766,10 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
         c.whole = try arena.realloc(c.whole, o.shdrs.len);
         @memset(c.whole, false);
         for (o.shdrs, 0..) |sh, i| {
-            if (sh.sh_type == elf.SHT_REL or sh.sh_type == sht_crel) try c.fail("{s}: bs does not link the relocations of section '{s}', which are {s} rather than RELA, yet", .{ o.path, o.sectionName(i), if (sh.sh_type == elf.SHT_REL) "REL" else "CREL" });
+            // LLVM writes those of its call graph profile, an excluded
+            // section, as REL everywhere.
+            if ((sh.sh_type == elf.SHT_REL or sh.sh_type == sht_crel) and
+                (sh.sh_info >= o.shdrs.len or o.shdrs[sh.sh_info].sh_flags & elf.SHF_EXCLUDE == 0)) try c.fail("{s}: bs does not link the relocations of section '{s}', which are {s} rather than RELA, yet", .{ o.path, o.sectionName(i), if (sh.sh_type == elf.SHT_REL) "REL" else "CREL" });
             try c.section(@intCast(i));
         }
         try c.inputSections();

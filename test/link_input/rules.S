@@ -45,6 +45,10 @@ rules_unique1:
 #endif
 	leaq rules_unique(%rip), %rax
 	ret
+/* A call graph profile, whose relocations LLVM writes as REL. */
+#ifdef SECOND
+	.cg_profile rules_unique2, rules_first, 10
+#endif
 /* A weak definition and a COMMON symbol, in both orders. */
 	.data
 	.balign 4
