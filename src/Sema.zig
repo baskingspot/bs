@@ -21962,6 +21962,14 @@ fn analyzeCall(
                     // pointer's parameter types, as upstream (libxev's
                     // callbacks, whose parameters take more errors).
                     if (ip.keyTag(nv) == .func and func == .none and modifier == .always_inline) func = nv;
+                    // A function without a body of its own (`fnHasRuntimeBits`)
+                    // has no address: the function is called as that type.
+                    if (ip.keyTag(nv) == .func and func == .none and !Type.fnHasRuntimeBits(ip, p.child) and
+                        ip.keyPayload(.func_type, ip.typeOf(nv)).param_types.len == ip.keyPayload(.func_type, p.child).param_types.len)
+                    {
+                        func = try sema.retypeInMemory(nv, p.child);
+                        declared = try sema.declaredFunc(block, src, func);
+                    }
                     // At comptime, it calls the function and coerces the
                     // result, as upstream.
                     if (ip.keyTag(nv) == .func and func == .none and (block.is_comptime or modifier == .compile_time)) {

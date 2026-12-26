@@ -9,6 +9,7 @@ Changes a user of bs notices, newest first, in the
 
 - The address of an inline function compiles no body, as in `_ = &S.f;` or `std.testing.refAllDecls(S)`, which reported errors that only a call can have. A variable may hold the address of an inline or generic function. Linking stopped at `UndefinedSymbol`.
 - A value of an enum with one tag, or of another type with one possible value, is comptime-known also when it comes out of an optional, an error union, a slice or a block, so that `if (parse(s)) |tag| @field(x, @tagName(tag)) = true;` compiles.
+- A generic function is called through a constant pointer of another function type, as in `const f: *const fn (anytype) anyerror!void = g; try f(1);` for a `g` that returns `error{A}!void`. bs said that the function must be comptime-known.
 
 ## [0.2.3] - 2026-12-26
 
