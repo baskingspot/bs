@@ -2439,6 +2439,7 @@ pub fn ways() void {
     p("map", map(id(1)));
     p("columns", columns(id(3)));
     p("cut", cut(id(1)));
+    p("span", span(u16, undefined));
 }
 |
 pub fn ways() void {
@@ -2447,6 +2448,19 @@ pub fn ways() void {
     p("literal", literal(id(0)) + field());
     p("columns", columns(id(1)));
     p("cut", cut(id(0)));
+    p("span", span(v.Small, undefined));
+}
+@@
+fn span(comptime T: type, x: *const [@bitSizeOf(T) * 2]u8) usize {
+    return x.len;
+}
+|
+fn span(comptime T: type, x: *const [@bitSizeOf(T) + v.a]u8) usize {
+    return x.len;
+}
+|
+fn span(comptime T: type, x: *const [@bitSizeOf(T) * 2]u8) @Int(.unsigned, @bitSizeOf(T) + 8) {
+    return @bitSizeOf(@TypeOf(span(T, x)));
 }
 @@
 const Mode = struct {

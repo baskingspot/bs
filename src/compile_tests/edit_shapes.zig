@@ -468,8 +468,9 @@ fn sequence(arena: Allocator, shapes: *const Shapes, seed: u64, n_builds: usize,
             s.interrupted = null;
             if (i == 0) g.probes(s);
             if (i != 0) {
-                // A state that does not compile does not stay for long.
-                if (!std.meta.eql(s.*, good) and g.r.uintLessThan(u8, 3) != 0) s.* = good;
+                // A state that does not compile does not stay for long, but
+                // some edits meet only there: it does in seeds 4 to 7 of 8.
+                if (!std.meta.eql(s.*, good) and g.r.uintLessThan(u8, 6) < @as(u8, if (seed % 8 < 4) 4 else 1)) s.* = good;
                 s.evicted = 0;
                 s.interrupted = null;
                 // One edit alone first, which the seed says, and later one
