@@ -1167,7 +1167,7 @@ bytes. On 2026-11-14 bs assembled 6,099 of the 7,635 base and Advanced SIMD
 statements LLVM takes for the generic CPU, all with LLVM's meaning, and refused
 the rest. The harness is not in the tree.
 
-#### x86_64 inline assembly (built 2026-11-05)
+#### x86_64 inline assembly
 
 Templates are taken as upstream's self-hosted assembler takes them
 (`airAsm`), so that a template assembles with both or neither, to the
@@ -1201,16 +1201,15 @@ too), so a memory operand is refused with that reason, and `movq` and
 the other names upstream refuses (`pavgb`, `pcmpistri`, `mpsadbw`) are
 absent. `x` operands take xmm0-xmm7 and `{xmm0}`-`{xmm7}` constraints
 pin one (std's `sha256rnds2`); xmm8-xmm15 hold the function's values.
-`test/run/asm_x86_insns.zig` assembles 476 forms with both compilers
-and compares each with upstream's bytes; a probe of 2012 SSE forms at
-five CPUs (baseline, v2, +sha, +aes+pclmul, v3) matched upstream's
-choice and bytes, which are GNU as's. `mov`, `lea`, `push`, `pop`,
+`mov`, `lea`, `push`, `pop`,
 branches, `crc32`, AES-NI, PCLMULQDQ and the VEX forms std uses stay in
-CodeGen's `asmInst` (`asmSimd`), each on a CPU with its features. Errors point at the failing line of the template, found from
+CodeGen's `asmInst` (`asmSimd`), each on a CPU with its features.
+`test/run/asm_x86_insns.zig` compares 476 forms with upstream's bytes.
+Errors point at the failing line of the template, found from
 the last statement's position (`codegen/asm_src.zig`, which aarch64's
 errors use too).
 
-#### Container-level assembly (built 2026-11-05)
+#### Container-level assembly
 
 `comptime { asm (...); }` at container level, which upstream's
 self-hosted backends drop (only its LLVM backend assembles it, so
@@ -1218,8 +1217,8 @@ upstream's langref `test_global_assembly` needs `-fllvm`), is assembled
 into the module's code, on all three targets.
 
 - Sema records each block as an effect of the unit that ran it
-  (`Zcu.global_asm`: unit, source, and the `asm`'s location), where it
-  used to return. Emit's `finish` (`codegen/global_asm.zig`) assembles
+  (`Zcu.global_asm`: unit, source, and the `asm`'s location). Emit's
+  `finish` (`codegen/global_asm.zig`) assembles
   each block into one `.text` atom owned by that unit, before the
   extern slots: x86_64 aligned to 1, aarch64 to 4, more with `.p2align`
   or `.balign` at the block's start. Its key is the unit's stable key and
@@ -1237,8 +1236,7 @@ into the module's code, on all three targets.
   in one block may name a label or alias of another, and a block of
   directives alone has no atom. Anything else, such as
   an unknown directive, instruction or operand, a named label (on
-  aarch64, one of another block: a block's branches reach its own
-  labels since 2026-11-14) or an
+  aarch64, one of another block) or an
   external symbol as an operand, a `.set` of a number or of a symbol the
   module does not define, or alignment after the start, is a
   compile error at the `asm` (test/diag/global_asm.zig), never dropped
@@ -1253,63 +1251,35 @@ into the module's code, on all three targets.
   those; a global label after the start is an error there. On
   aarch64-macos, `_name` is the C name `name`, as LLVM's assembler has
   it. Defining a name that a Zig export also defines, or one name twice,
-  is an error. The atom is named after its first label: later labels
-  are not in `.symtab` yet, since local symbols at offsets reach the
+  is an error. The atom is named after its first label. Later labels
+  are not in `.symtab`, since local symbols at offsets reach the
   link only from converted inputs, and a relink would lose them.
 - The cache treats it like an `@export`: the unit gets an `analyze`
   reference, so an eager edit build analyzes it again rather than load
   it, and a lazy build that runs it again falls back ("container-level
   assembly ran again"). A lazy build that leaves the unit green takes its
-  atom from the pack. Checked by test/run/global_asm.zig on x86_64-linux
-  and aarch64-linux (edit builds with the block green, a relink equal to
-  a full build) and run on a Mac satellite for aarch64-macos. A removed
+  atom from the pack. A removed
   block's unit is outdated but never analyzed again (its namespace's
   scan no longer makes it), so a lazy build takes such `comptime`
-  units for gone (`Replay.dropGoneComptime`), with their effects;
-  before, it linked the assembly still (test/run/edit_global_asm_gone.zig,
-  found by tools/edithunt's assembly edits).
+  units for gone (`Replay.dropGoneComptime`), with their effects
+  (test/run/edit_global_asm_gone.zig).
 
-### Optimizing backend (designed 2026-11-03, accepted by the owner)
+### Optimizing backend
 
-What is built, and in which form, is in "Landing it". AGENTS.md fixes the goal: one optimization level, Debug
-semantics, debuggable output, and optimization sized to compile fast. This
-section fixes how: one shared SSA layer per function, a short fixed list of
-passes, linear-scan register allocation, and a lowering per architecture.
-It replaces CodeGen's internals, not its boundaries: the input is still
-one function's typed IR, and the output is still one Atom and one
-`Atom.Debug`, per function, cached as today.
-
-**What the backend before it cost.** Measured on libvaxis's text_input
-(main 8fe40fe, ReleaseFast bs): 2,432 functions, 295k IR instructions,
-3.09 MB of code, and 48–51 ms in `CodeGen.generate` with ZIR warm (the
-lead measured about 92 ms of backend in a full build). That is about
-170 ns and 10.5 bytes of code per IR instruction. Function sizes, in IR
-instructions: 493 have 4–15, 990 have 16–63, 675 have 64–255, 254 have
-256–1023, 20 have more. `Vaxis.render` is 138 KB (upstream Debug: 71
-KB), 25k instructions, and its frame is 34 KB. In it:
-
-| Pattern in `Vaxis.render` | Count | Fixed by |
-|---|---:|---|
-| a store to a slot followed by a load of the same slot | 1,033 | registers (pass 6) |
-| `setcc` to a slot, `movzx` back, `test`, `jcc` | 702 | compare/branch fusion (pass 5) |
-| `mov $imm, %ecx` and then an ALU op on rcx | 570 | immediates (pass 5) |
-| calls to a panic handler (of 636 calls) | 374 | cold-block layout (pass 4) |
-| `je` immediately followed by `jmp` | 607 | layout (pass 4) |
-| `jmp` to the next instruction | 345 | layout (pass 4) |
-| overflow bit materialized with `setb`/`seto` | 347 | overflow from flags (pass 5) |
-
-Upstream Debug's code is 1.9–2.2× smaller on the largest functions
-(`Vaxis.render`, `Parser.parse`, `sort.block.block`) and bs's binaries
-run 0.83–1.28× as long as upstream Debug's, 2.6–21.6× as long as
-upstream ReleaseSafe's (`bench/runtime.py`, below).
+AGENTS.md fixes the goal: one optimization level, Debug semantics,
+debuggable output, and optimization sized to compile fast. The backend is a
+short fixed list of passes over one function's IR, a shared SSA layer
+(`src/codegen/Ssa.zig`), linear-scan register allocation, and a lowering per
+architecture. Its input is one function's typed IR, and its output one Atom
+and one `Atom.Debug`, cached per function.
 
 #### Principles
 
-- **Per function, no interprocedural facts.** Every decision reads only
-  the function's own IR (and, once inlining lands, the bodies it inlines,
-  each through a recorded cache edge). Nothing reads a callee's register
-  usage or frame size. That keeps each Atom a function of its unit's
-  inputs, which the cache and parallel CodeGen both require.
+- **Per function, no hidden interprocedural facts.** Every decision reads only
+  the function's own IR and, through a recorded cache edge (`func_inline`),
+  the callees it inlines or whose returned length it uses. Nothing reads a
+  callee's register usage or frame size. That keeps each Atom a function of
+  its unit's inputs, which the cache and parallel CodeGen both require.
 - **Little code motion of memory operations.** Stores, calls, atomics,
   and inline assembly stay in IR order within their block, and so do
   loads, with one exception: a scalar load no write in its loop may change
@@ -1317,166 +1287,39 @@ upstream ReleaseSafe's (`bench/runtime.py`, below).
   (forward.zig), which also lets a load read a dominating store's or
   load's value. Pure values may be folded into their user (an immediate,
   an address, a compare into a branch) or removed when dead, but are not
-  hoisted or sunk across blocks. There is no memory SSA, no general alias
-  analysis, no GVN, and no LICM beyond those loads. Line tables stay in
-  source order, which is what a debugger stepping a Debug build expects. This is a rule of the default mode's pass list,
-  not of the SSA form or the allocator: nothing below assumes memory
-  operations stay put, so a later mode can relax it.
-- **A pass list per mode.** The driver runs the pass list of the build's
-  mode. There is one, which the release-mode modules of a Debug program and
-  bs's own build runner share: bs compiles Debug only (owner,
-  2026-12-24). Passes read and write only
-  the SSA, so a mode adds or drops passes without changing the others.
-- **Room for facts.** The default mode's longer-term target is Go-level
-  code, about 1.2–2× behind GCC and Clang, after inlining and a few more
-  of Go's passes (bounds-check elimination, `prove`). So the SSA can carry
-  facts that such passes use and produce, beside the values rather than
-  in their ops: a value's known range, a block that is a failing check's
-  cold path (the cold marks below), and that an operation cannot overflow
-  after a check. Step 4's cold marks are the first such fact.
-- **Safety checks stay.** Sema's checks are semantics; the backend keeps
-  every one. It only makes them cheap: the failing path moves out of line,
-  and the check reads the flags its operation set.
-- **Fixed pass list, linear time.** Each pass is one walk over the
-  function (layout and liveness walk blocks once in a precomputed order).
-  No pass iterates to a fixpoint except branch shortening, which is
-  bounded (below).
-- **One layer, two architectures.** Construction, the passes, liveness,
-  register allocation, frame layout, and debug bookkeeping are shared.
+  hoisted or sunk across blocks. There is no memory SSA, no global value
+  numbering, no scheduling, and no LICM beyond those loads: each needs
+  analysis that does not fit the budget or code motion that breaks stepping
+  in source order.
+- **Safety checks stay** unless a proof removes them ("Proving checks"). The
+  backend makes the others cheap: the failing path moves out of line, and
+  the check reads the flags its operation set.
+- **Fixed pass list, near-linear time.** Release-mode modules of a Debug
+  program and bs's own build runner run the same list.
+- **One layer, two architectures.** Block building, ordering, liveness,
+  allocation, slot sharing, inline records, and the IR passes are shared.
   Instruction selection, the ABI, register sets, and encoding are per
-  architecture, behind tables and a few hooks (see "What is per
-  architecture").
-
-#### The SSA form
-
-A function is a list of basic blocks in layout order; a block is a list
-of values, then a terminator (`jump`, `branch`, `switch`, `ret`,
-`unreachable`, or `noreturn_call`, which ends the block after an
-ordinary call: it emits `call`/`bl`, never a jump, because a panic
-handler prints the trace from its return address and needs the caller's
-frame; `unreachable` emits a trap, `ud2` or `brk #1`, except Sema's
-`unreach` in a naked function, where there is no safety and upstream
-emits nothing after the function's assembly, so a routine written in
-assembly has its own size; with safety that end is a `trap` and stays).
-A value has an op, a type class, up to three inline operands (more in an extra array), and a source
-position. Operands are value indices or constants. Phis sit at the start
-of a block, one operand per predecessor in predecessor order. All arrays
-are flat (`std.MultiArrayList`), indices are `u32`, and a function's SSA
-is allocated in one arena that is reset for the next function on the same
-worker.
-
-Type classes, chosen once per IR type by the shared layer, with the
-architecture deciding the floating-point cases:
-
-- **scalar**: integers up to 64 bits, bools, pointers, f32, f64, and an
-  error code (`u16`). One SSA value, one register. f16 is a scalar on
-  both, with native arithmetic on aarch64 (Apple Silicon has FEAT_FP16,
-  in h registers) and compiler_rt calls on x86_64 (which take f16 in
-  xmm registers). `c_longdouble` is f64 on Apple arm64.
-- **pair**: values whose ABI layout is two scalars and that the IR takes
-  apart field by field: slices, `{ T, u1 }` from the overflow
-  instructions, error unions whose payload is a scalar (or void),
-  optionals with a scalar payload and a flag (later, 128-bit integers).
-  Two SSA values; `slice_ptr`, `slice_len`, `struct_field_val` of a pair,
-  `unwrap_errunion_*`, and `optional_payload` become free renames.
-- **memory**: everything else: larger structs, arrays, unions, f80,
-  f128 (whose compiler_rt calls take it in xmm or q registers, loaded
-  from and stored to the slot by the C ABI module), vectors other than
-  those of up to 16 bytes of lanes (which are float class, in an XMM
-  register, see "Vectors") and bool vectors of up to 64 elements (which
-  are general, their bits), and integers over 128 bits. The SSA value is the address of a frame slot holding the value, which is written once by the instruction
-  that defines it and read by its users; field reads are loads from that
-  address. Wide integers and f80/f128 keep today's limb-wise and
-  compiler_rt lowerings, and longer vectors are processed 16 bytes at a
-  time, operating on these addresses.
-
-**Narrow integers.** A register holding an integer narrower than the
-register (u3, i7, u8, u16, and u32 on 64-bit registers) has unspecified
-bits above the type's width. The lowering extends where the bits matter:
-compares (aarch64 folds the extend into `cmp w, w, uxtb`), division,
-right shifts, widening casts, overflow checks, and stores to memory. At
-every boundary a value is normalized (zero- or sign-extended to its ABI
-size, as today's invariant for memory): in memory, in call arguments and
-results of both conventions (Apple's C convention requires callers to
-extend arguments narrower than 32 bits), and in returns. So a value's own
-slots (spills, results) and incoming arguments are known extended, and
-lowering tracks that to skip redundant extensions. Memory the program
-reads is not: memory written as another type of the same size (an
-unsigned twin through `@ptrCast`, a packed union's other field, a union
-built by `@bitCast`, raw bytes) may hold other bits above an integer's
-width, so a load of an integer or enum whose width is not a whole number
-of bytes extends from its width (`loadMem`; spill and argument reloads
-use `loadKnown`), as upstream's LLVM build does (its x86_64 backend
-trusts the bits). That costs one `and` or shift pair per such load:
-callgrind Ir +0.6% on `zig fmt --check std` (Token.Tag is a u7 enum),
-+0.16% on bench/runtime's fmt, within 0.02% on the others. x86_64 may use
-8- and 16-bit forms where they give the same result.
-
-Until then, x86_64 normalizes an unsigned narrow result after each
-operation that may set bits above its type, with one 32-bit `and` below
-32 bits, and leaves the normalization out where `Ssa.rawBits` bounds the
-result within the type: a shift right (never above its operand), a
-shift left, sum or product of values with few enough bits, a narrowing
-cast of such a value or past its safety check (only where Sema emitted
-the check: not under `@setRuntimeSafety(false)`). `Ssa.heldRec` bounds
-what a register holds: a load by the bytes it reads, an overflow bit by
-1, a constant by its value. Signed values are always normalized.
-hash_map's fingerprint (`@truncate(hash >> 57)`) and `used` bit, and
-vaxis's code points, lose their shift pairs.
-
-The position is the IR's statement position (line, column) and the
-innermost open inline call (an index into the function's inline table),
-copied from the last `dbg_stmt` and `dbg_inline_begin`/`end` seen.
-
-**Construction** is one forward walk over the structured IR, using Braun
-et al.'s on-the-fly SSA construction (2013). The IR is structured, so the
-walk always knows when a block's predecessors are complete: a `block`'s
-exit is sealed when the walk leaves the block, a loop header when it
-leaves the loop (after the last `repeat`). In the same walk:
-
-- **Promoted allocs (mem2reg).** An `alloc` of a scalar or pair type
-  whose pointer is used only as the address operand of `load` and
-  `store` (never stored, passed, offset, or compared) becomes an SSA
-  variable: each store defines it, each load reads it, and phis appear at
-  merges. A store of `undefined` defines it as the 0xaa pattern, so a
-  read of an undefined variable still sees what Debug semantics promise.
-  (Without runtime safety Sema emits no store or `memset` of `undefined`
-  at all, as upstream's backends make an unsafe one a no-op, so such a
-  read sees whatever the variable held.)
-  Which allocs qualify is found by one scan of the IR before the walk
-  (per alloc: any use other than load/store address disqualifies it).
-  Other allocs keep their frame slot, as today.
-- **Trivial phis** (all operands the same value, or the phi itself) are
-  removed as Braun et al. describe; this is also copy propagation.
-- **Constant folding** of an operation whose operands are all constants
-  (now possible after promotion), with the IR's exact semantics: wrapping
-  arithmetic, shifts, compares, casts. A folded overflow check folds its
-  branch, which leaves the panic block unreachable.
-- **Conditions stay virtual.** A compare, `is_non_null`, `is_non_err`, or an
-  overflow bit is a value of class *flags* when its only user is the
-  terminator of its block, or a select in it; lowering then fuses it.
-  Any other use materializes it as a bool (`setcc`), as today.
-- **Cold blocks.** A block whose terminator is a call to a noreturn
-  function (the panic handlers, `@panic`, `unreachable` in safe mode) is
-  marked cold.
+  architecture, which answers questions through hooks (`inGpr`, `fusable`,
+  `ovfFlagsOnly`).
 
 #### The pass list
 
-In this order, each with the measured reason it is there:
+On the IR, in order: inlining (on the Sema thread, `Emit.inlineProcess`),
+then on the CodeGen worker unrolling, scalar replacement, the rewrite rules
+(`Emit.rewriteIr`), forwarding, on aarch64 the folding of vectors wrapped in a
+struct (`vector.foldWrappedLoads`), proving checks, and dead blocks
+(`Emit.generateFunction`). Then `generate`, per architecture:
 
-1. **Build** (above): promotion, trivial phis, folding, conditions,
-   cold marks. Removes the bulk of the store/reload traffic before
-   register allocation sees it, because most of render's 1,033
-   store-reload pairs are named variables and IR temporaries, not spills.
-2. **Dead code.** One backward sweep with use counts: values without
-   side effects and without uses go, and a dead value's operands lose a
-   use, so chains go in the same sweep. Removes the unused halves of
-   pairs (a `slice_len` nobody reads), loads whose result is dropped, and
-   the code of unused `save_err_return_trace_index`.
-3. **Block cleanup.** Blocks that only jump are bypassed (jump
-   threading of empty blocks) and unreachable blocks (after folding) are
-   dropped. One walk in reverse postorder. Before it, `Ssa.thread`
-   (2026-11-05, not under `-ffuzz`, whose coverage points are these
+1. **`Ssa.build`** makes blocks from the structured IR: a `block`'s exit, a
+   loop header, both sides of a `cond_br`, a switch's else and cases. A value
+   is an IR instruction, and a block's result is the memory or register of the
+   `block` value, which each `br` writes. There are no phis: a variable keeps
+   one register for its whole interval (see "Register allocation").
+2. **`Ssa.place`** threads jumps, bypasses blocks that only jump, and orders
+   the blocks for emission (`Ssa.order`). A block ending in a call of a
+   noreturn function is cold and goes to the end, and a branch falls through
+   to whichever side follows.
+   `Ssa.thread` (not under `-ffuzz`, whose coverage points are these
    branches) threads three shapes. An `and`/`or` is a bool block whose
    exit only branches on its result: each `br` to it with a constant
    jumps to the branch's side, and each other `br` becomes that branch,
@@ -1484,212 +1327,237 @@ In this order, each with the measured reason it is there:
    result has other uses). A `try` or `catch` of an inlined call tests
    the error union its block yields: each `br` to it whose result is a
    wrapped payload, a wrapped error, or an error union constant jumps to
-   the side the test selects (the `br` still writes the result, which
-   both sides read), when the exit holds only the test, read by nothing
-   else. A labeled switch's `continue` that stores a
+   the side the test selects, when the exit holds only the test, read by
+   nothing else. A labeled switch's `continue` that stores a
    constant to the switched local right before its `repeat` jumps to the
    case that constant selects, when the loop header is only the load
    and the `switch_br` and nothing else reads the load (a capture does,
    so a switch with captures keeps its dispatch). The store stays. No
-   source line moves: the skipped code is the bool or error union
-   block's exit and the loop header, which hold no statements. `prove` sees the same edges:
-   it keeps the facts known at each `br` to a bool block, per result,
-   and a branch on the block assumes the facts of the matching exits.
-4. **Layout.** Blocks are placed in reverse postorder of the hot
-   successors, with each branch's cold side (the panic call, which in
-   render is 374 of 636 calls) moved to the end of the function. A
-   branch whose taken side is the next block inverts its condition so it
-   falls through. This removes jumps to the next instruction (345 in
-   render) and `je` + `jmp` pairs (607), and keeps hot loops dense. The
-   order is fixed here; later passes do not reorder blocks.
-5. **Lowering** (per architecture): instruction selection from SSA ops
-   to machine ops with virtual registers. It folds what the architecture
-   allows, asking hooks rather than assuming x86 shapes: an immediate
-   that fits the instruction (570 immediate loads in render), an address
-   into a load or store (x86_64 base + index·scale + disp; aarch64 only
-   the forms it has), a flags value into its branch, select, or `setcc`
-   user (702 materialize-and-test sequences), and an overflow bit into
-   `jo`/`jc` (347 materialized bits in render). Flags give overflow only
-   at the architecture's native widths: x86_64 8, 16, 32, and 64 bits,
-   aarch64 32 and 64 (`adds`/`subs` and `b.vs`/`b.cs`). Other widths
-   compare the result with its own extension (aarch64 `cmp w, w, uxtb`,
-   or a `tst` of the high bits) and branch on that; aarch64 32-bit
-   multiplication is `smull`/`umull` and `cmp x, w, sxtw`/`uxtw`, 64-bit
-   `smulh`/`umulh` and a compare. The (value, flag) pair from
-   construction covers all of them. Calls, divisions, shifts by a
-   register, and string instructions get their fixed-register constraints
-   and clobber sets here. A frame slot's address is "frame base plus an
-   offset known after pass 7", not a constant, so folding it into a load
-   or store is decided at emission (below). Constants are
-   rematerialized instead of spilled when the architecture says
-   recomputing costs no more than a reload (one load): most constants on
-   x86_64; on aarch64 a 64-bit constant can take four `movz`/`movk` and an
-   FP constant `adrp` + `ldr`, which spill like other values. A flags value is never
-   spilled; if something clobbers the flags between a compare and its
-   user, the compare is recomputed.
-6. **Liveness and linear-scan register allocation** (below).
-7. **Frame layout.** Spill slots, memory-class values, and the outgoing
-   argument area share the frame by lifetime: two slots whose live
-   ranges do not overlap get the same bytes (slots are assigned by the
-   same linear scan, by interval end, and each slot has its own
-   alignment: aarch64 q-register spills need 16 for the scaled form).
-   Allocs that were not promoted keep
-   their own slot for the whole function, because the IR does not mark
-   where a variable's lifetime ends and its address may escape. (With a
-   slot for every IR temporary, render's frame reached 34 KB.) The frame shape is fixed: the frame record at the top
-   (x86_64 `push rbp`; aarch64 `stp x29, x30` first, fp = CFA − 16), the
-   saved callee-saved registers right below it, then spills and slots,
-   and the outgoing argument area at the bottom, at sp. x86_64 addresses
-   slots from rbp (disp32 always fits). aarch64 addresses them from sp
-   with positive scaled offsets, as clang does (sp stays fixed after the
-   prologue, since the outgoing area is part of the frame), places small
-   and hot slots nearest sp so their offsets fit `[sp, #uimm12 × size]`,
-   and reads incoming stack arguments at `[fp, #16 + n]`.
-8. **Emission.** Machine ops are encoded in layout order. Frame-slot
-   offsets are resolved here; an aarch64 offset that does not fit its
-   access becomes `add x16, sp, #hi, lsl 12` and `[x16, #lo]` (x16 is the
-   in-instruction scratch). Line rows are written when a value's position
-   changes, as today. Branches start in
-   their short form (rel8 on x86_64; aarch64's ranges are fixed per form)
-   and are lengthened when their target is out of range; each round only
-   lengthens, so it ends after at most a few rounds (bounded by the
-   number of branches, and in practice one or two). Because that moves
-   code, line rows, `Debug.Inline` ranges, and unwind offsets are recorded
-   against instruction indices and turned into byte offsets after the
-   last round, on both architectures. The prologue, the
-   epilogue, the stack probes (`___chkstk_darwin` on macOS), and the
-   unwind record come last, once the frame size and saved registers are
-   known.
+   source line moves: the skipped code holds no statements.
+3. **`Ssa.liveness`** gives each value an interval in layout positions,
+   extended over every loop that reads it without defining it, and counts the
+   clobber points. Positions stay in the structured IR's order, not the
+   emission order: a cold block ends the function and defines nothing others
+   read, so it runs the same at the end with the registers it has in place.
+   Its values get slots of their own, because slot sharing assumes emission in
+   position order.
+4. **`Ssa.plan`** decides each value's `Fate`: dead values (nothing reads them
+   and computing them has no effect), compares, null tests and error tests
+   that only their block's branch reads (fused into the branch), and overflow
+   operations whose tuple only its two field reads use (they write the fields'
+   registers, and leave the overflow bit in the flags when only the branch
+   tests it). It also promotes variables, forwards loads of values stored
+   once, and drops dead fills.
+5. **`Ssa.allocate`** is the linear scan below.
+6. **Emission** lowers each value and terminator in emission order with
+   per-instruction code, and the encoder then settles branch lengths.
 
-Not in the list, on purpose: global value numbering, loop-invariant code
-motion, strength reduction beyond what lowering's folding does, and
-scheduling. (Bounds-check elimination by proof, which moves nothing, is
-its own pass before the SSA: "Proving checks" below.) Each needs either analysis
-that does not fit the budget or code motion that hurts debugging; they
-can be measured later against the same benchmarks.
+**Dead fills** (`Ssa.deadFills`, first in `plan`): a store of `undefined`
+(the 0xaa fill) into a local whose address only loads, stores, and
+field and element pointers see is dead when every byte it
+fills is written again before any read on every path from it, or not
+read before the function ends; nothing can observe it then. A
+backward dataflow per local (up to 16) over the blocks, to the greatest
+fixpoint, of the bytes written before they are read, in up to 64
+chunks; a load reads its value's bytes, not padding. A `for` loop over
+a counter whose every iteration writes element `i` wholly (`for (0..16)
+|j| a[j] = ...`, nested too) counts as a
+write of the elements it covers where it exits. Heap fills (`alloc`,
+`free`) and fills of locals whose address escapes stay.
+
+**Lowering choices** that hold on x86_64:
+
+- Functions start on a 64-byte boundary, so a function's speed does not
+  depend on the sizes of the functions before it. This costs about 4% of
+  .text, and without it benchmarks moved by 10% with byte-identical code.
+- An overflow operation at 8, 16, 32 or 64 bits runs at that width and the
+  branch reads its carry or overflow flag (8-bit multiplication excepted).
+  Other widths compare against the truncation.
+- Error unions get their error code written through the padding before the
+  payload (up to 8 bytes), so whole-word reads forward from the store.
+- Unsigned division by a constant is a shift and mask for a power of two, else
+  a multiply by a magic number (Granlund and Montgomery 1994, `Ssa.divMagic`),
+  with the add-and-halve fixup when the multiplier needs 65 bits. Unsigned
+  division by a variable uses the 32-bit `div`, always up to 32 bits and, as
+  LLVM's slow-divide bypass, when both 64-bit operands fit. Signed division
+  keeps the 64-bit `idiv`: Sema guards only `minInt / -1`, and a 32-bit `idiv`
+  traps on `minInt % -1`.
+- `x + 0`, `x * 1`, `x | 0`, shifts by 0 and casts that cannot change the bits
+  are moves or nothing.
+- Fills choose by size: straight stores up to 128 bytes, a loop of 64-byte
+  blocks of `movups` up to 1 KB (`fillLoop`), and `rep stos` above.
+  `rep stos` takes about 8 ns to start, and the loop fills 129 bytes in 2.7.
+  A `@splat` over 128 bytes of a larger element writes the element until it
+  spans 64 bytes, doubles that by copies up to 512, and repeats it with one
+  overlapping `rep movsb`, whose fast path needs a distance of 512 bytes. On
+  aarch64 one forward `copyMem` repeats the first 64 bytes.
+
+#### Narrow integers
+
+A register or slot holding an integer narrower than its ABI size holds it
+zero- or sign-extended. A result that may set bits above its type is
+normalized after the operation. x86_64 leaves the normalization out where
+`Ssa.rawBits` bounds the result within the type: a shift right, a shift left,
+sum or product of values with few enough bits, or a narrowing cast of such a
+value or past its safety check (only where Sema emitted the check, not under
+`@setRuntimeSafety(false)`). `Ssa.heldRec` bounds what a register holds: a load
+by the bytes it reads, an overflow bit by 1, a constant by its value. Signed
+values are always normalized.
+
+Memory the program reads is not known to be extended: memory written as another
+type of the same size (an unsigned twin through `@ptrCast`, a packed union's
+other field, raw bytes) may hold other bits above an integer's width. So a load
+of an integer or enum whose width is not a whole number of bytes extends from
+its width (`loadMem`; spill and argument reloads use `loadKnown`), as
+upstream's LLVM build does. Its x86_64 backend trusts the bits. This costs
+0.6% more instructions on `zig fmt --check std`, whose token tags are a `u7`
+enum.
 
 #### Register allocation
 
-Linear scan on SSA form (Wimmer and Franz, 2010), over the blocks in the
-layout order of pass 4:
+`Ssa.allocate` is a linear scan without splitting: a value that does not fit
+stays in memory for its whole life. When no register is free, the value that
+ends last goes to memory, unless the uses of one, weighted by loop depth (8 per
+level, `Live.weight`), weigh at most an eighth of the others': a value used a
+loop level less often goes first, so an inner loop's values keep their
+registers.
 
-- **Liveness** is one backward walk over the blocks in reverse layout
-  order. The layout keeps each loop's blocks contiguous and puts every
-  block after its dominator (cold blocks, at the end, have no
-  successors), so only loops need more:
-  a value live at a loop header is extended over the whole loop (to the
-  end of its last block), which the walk does when it reaches the header,
-  without iterating. Intervals have holes (a value live into one branch
-  and not the other), which keeps registers free in cold paths.
-- **Allocation** walks intervals by start. A value gets a register of its
-  class (general or float/vector), preferring a hint: the register of a
-  phi operand, a fixed argument or result register it is moved to, or the
-  register of the operand an x86 two-address instruction overwrites. When
-  none is free, the interval that ends last is split and its rest
-  spilled; a constant is rematerialized at its next use instead. Values
-  live across a call prefer callee-saved registers; others prefer
-  caller-saved ones, so short functions save nothing.
-- **Resolution.** Phis and split intervals become moves at block edges,
-  sequenced as parallel moves (cycles broken with a swap on x86_64, a
-  scratch register on aarch64). A critical edge that needs moves gets a
-  block.
-- **Callee-saved registers** that the function uses are saved in the
-  prologue in a fixed layout per architecture, and restored in the
-  epilogue: on x86_64 pushed right after `push rbp; mov rbp, rsp`, in
-  register order; on aarch64 in whole pairs right below the frame record,
-  in register order (what compact unwind's MODE_FRAME requires). The set
-  is the unwind record's saved mask (below).
-- **Registers.** x86_64: general rax, rcx, rdx, rsi, rdi, r8–r11
-  (caller-saved) and rbx, r12–r15 (callee-saved); float xmm0–xmm15, all
-  caller-saved. rbp is the frame pointer and rsp the stack pointer; neither
-  is allocated. aarch64 (from the Mac thread's constraints): general
-  x0–x15 (caller-saved, x8 the indirect result register) and x19–x28
-  (callee-saved); never x18 (platform), x29 (frame pointer), x30 (link
-  register), or x16/x17 (clobbered by bs's import stubs and by
-  `___chkstk_darwin`; usable only as scratch inside one lowered
-  instruction); float/vector v0–v31, of which only the low 64 bits of
-  v8–v15 are callee-saved, so a 128-bit value live across a call is
-  spilled even there.
-- **Clobbers per call kind** are written out in the architecture's table.
-  x86_64: a plain call clobbers rax, rcx, rdx, rsi, rdi, r8–r11, xmm0–15,
-  and the flags. aarch64: a plain call clobbers x0–x17, x30, NZCV, v0–v7,
-  v16–v31, and the high halves of v8–v15; a thread-local access through
-  `tlv_get_addr` clobbers only x0, x16, x17, x30, and NZCV, provided the
-  lowering loads the thunk into x16 (`ldr x16, [x0]; blr x16`; clang uses
-  x9 and so clobbers it); `___chkstk_darwin` (prologue only) clobbers x9,
-  x16, x17, and NZCV. compiler_rt calls follow the C convention.
-- **Inline assembly** keeps values in registers around it.
-  `Ssa.allocate` takes restrictions, each a register mask and per
-  position a count of the lowerings that write those registers; a value
-  takes none of a restriction's registers when such a lowering lies in
-  its interval, at its definition, or at its last use. x86_64 has one
-  per allocatable scratch register (`scratchUse`), and the registers inline assembly pins or clobbers
-  plus rsi, rdi, r8, r9 and r11, which its `r` operands and output
-  addresses may get. An asm statement is also an x86_64 clobber point.
-  aarch64 restricts the registers an asm statement names; an asm
-  statement is a clobber point there only when its template calls (`bl`,
-  `blr`; `asmCalls`), so vectors live across one keep v20-v29, which
-  its SIMD operands get only after the scratch registers.
-  Sema records every register the clobbers name, by any of its names,
-  as two masks by register number (`Ir.Asm.gpr_clobbers` and
-  `vec_clobbers`, `Ir.Asm.clobberReg`); an asm statement's `r`, `w` and
-  `x` operands take none of them, and the function saves the
-  callee-saved ones.
+- **Classes.** Scalars of up to 8 bytes in one general register
+  (`want_reg`), including aggregates of 1, 2, 4 or 8 bytes and error unions of
+  up to 8; values of 9 to 16 bytes whose parts the code takes apart (slices,
+  optional slices, optionals of 8-byte integers, error unions with an 8-byte
+  payload, 128-bit integers) in two or none (`want_pair`, `Live.reg2`); f32 and
+  f64 in a float register (`want_float`); vectors of up to 16 bytes
+  (`want_vec`). Everything else is in stack slots shared by lifetime (size
+  classes rounded to 8 bytes, up to 512).
+- **Clobber points.** Calls and lowerings that write many registers are
+  clobber points. A value whose interval crosses one needs a register that
+  survives it. A call of `std.lang.returnError`, on every error path, is not
+  one: that function is compiled without registers, so it writes only scratch
+  registers. A clobber point in a doomed block, one from which every path ends
+  the function, matters only to the uses it can reach (`Ssa.DeadArms`), so a
+  value used on a `try`'s success path does not cross the error path's call.
+- **Restrictions.** `allocate` takes a list of them, each a register mask and
+  per position a count of the lowerings that write those registers. A value
+  takes none of a restriction's registers when such a lowering lies in its
+  interval, at its definition, or at its last use. So scratch registers are
+  allocated too, last, to values that meet no lowering using them
+  (`scratchUse` answers per instruction, before allocation).
+- **Checked.** The encoder records the general registers each instruction
+  writes (`Encoder.written`), and emission compares them with what was planned
+  (`checkWrites`, always on), so a lowering that starts using one fails to
+  compile instead of corrupting a value.
+- **Promotion.** `Ssa.plan` promotes a non-volatile alloc whose type fits
+  registers and whose address is only loaded from and stored to. The variable
+  keeps one register, or pair, for its whole interval. A load shares it when no
+  store to the variable lies inside the load's interval (`Live.share`).
+- **Forwarded variables.** A `*const` alloc stored once, and a `var` whose one
+  store of a value dominates every load, is not emitted: each load is the
+  stored value (`Live.fwd`) and shares its home. A backend pass that has a
+  later instruction read a load lengthens the value's interval, not the load's.
+- **Coalescing.** A result may take the register of an operand that dies there
+  (`Live.tie`). A value whose only use stores it to a promoted variable, or is
+  its block's `br`, is computed in that register when nothing on the way reads
+  the old value. An argument prefers the register it arrives in, and a value
+  whose tied user crosses a clobber point prefers a callee-saved one
+  (`Live.hint`).
+- **Inline assembly.** The registers a statement names, pins or clobbers are a
+  restriction. Sema records every register the clobbers name, by any of its
+  names, as two masks by register number (`Ir.Asm.gpr_clobbers` and
+  `vec_clobbers`, `Ir.Asm.clobberReg`). The statement's `r`, `w` and `x`
+  operands take none of them, and the function saves the callee-saved ones. A
+  statement is a clobber point on x86_64, and on aarch64 only when its template
+  calls (`asmCalls`).
+- **Removed instructions** still request the symbols that their constant
+  operands point to (`keepSymbols`). Upstream's Debug code keeps such a load,
+  so the declaration's data is linked, and an undefined symbol it names is an
+  error.
 
-**The `.auto` calling convention** follows from this, and stays private
-to bs (nothing outside bs calls an `.auto` function, so it changes
-freely; every caller and callee is regenerated together because bs's
-identity is in every cache key):
+**x86_64.** rbx and r12-r15 are callee-saved. rsi, rdi, r8 and r9 hold values
+that cross no clobber point. r11, r10, rdx and rcx are allocated last, under
+restrictions. rax is scratch, and where a `ret` or a `br` to a `ret` takes a
+last value. xmm8-xmm15 hold floats and vectors, which cross no clobber point,
+since SysV preserves no XMM register; lowerings use xmm0-xmm5 as scratch.
 
-- Arguments are classified like the C convention's register part:
-  scalars and pairs in general registers (x86_64 rdi, rsi, rdx, rcx, r8,
-  r9; aarch64 x0–x7) and floats and vectors of at most 16 bytes of lanes
-  in vector registers (xmm0–xmm7; v0–v7, for vectors of 2 bytes or more),
-  in order; a pair takes two consecutive general registers, and a pair that
-  does not fit entirely in registers goes on the stack, never split.
-  Arguments that
-  do not fit go in the outgoing stack area. On x86_64, a memory-class
-  argument (over 16 bytes) goes by reference, as one more pointer
-  argument: memory holding the value that nothing writes during the call,
-  which the callee reads in place (`Home.ind`; a `*const` copy Sema makes
-  of the parameter is that memory too). Parameters are immutable, so this
-  is the same as a copy: the caller passes a constant's own memory (a
-  comptime table passed by value is not copied at all), a by-reference
-  parameter's pointer (also when a method call reloads it from the
-  `*const` copy Sema makes), a value's slot (values have no address anything
-  could write through, and a slot is reused only after the call), or the
-  memory of a `*const` local read in place (a method call's `last.eql(x)`
-  receiver) whose address nothing but its initializing store and loads,
-  directly or through field and element pointers, uses, so the callee
-  cannot reach it otherwise (`sealedRef`), and copies anything else, such as a load whose memory the callee might
-  write, to its outgoing area. A parameter that gets no register is
-  copied in at entry. `test/run/byref.zig` checks the aliasing cases
-  (`f(g.*)` writing `g`, `s = f(s)`) against upstream's ReleaseSafe, and
-  `test/run/arg_sealed.zig` a callee writing a `const` local's source.
-- Results: scalars and pairs in rax/rdx (x0/x1), floats and those
-  vectors in xmm0 (v0);
-  others through a result pointer passed in rdi (x8, the indirect result
-  register, as Apple's C convention). Large aggregates stay in the
-  outgoing stack area on aarch64 too (the callee reads them at
-  `[fp, #16 + n]`); only the C ABI module passes aggregates over 16 bytes
-  by reference to a caller copy, and HFAs in v registers.
-- The error return trace pointer goes in a fixed register outside the
-  argument registers: rax on x86_64 (free at a call: only variadic C
-  calls use al) and x15 on aarch64, instead of today's r9. Not x9:
-  `___chkstk_darwin` takes the frame size in x9 and counts it down, so a
-  function with a frame over 4 KiB would lose the pointer in its
-  prologue. The callee keeps
-  it as a normal SSA value (an argument), so a function that never reads
-  it frees the register at once.
-- No registers are callee-saved beyond the platform's, so `.auto` and C
-  share the clobber table and C calls (to libSystem, or exported
-  functions) need no special casing beyond argument classification. The
-  C convention stays exactly SysV / Apple arm64 (including Apple's
-  deviations: callers extend arguments narrower than 32 bits, stack
-  arguments packed at natural alignment, variadic arguments on the stack
-  in 8-byte slots), and is the architecture's ABI module's job.
+- An operand in memory is read in place at its width. A pointer or index in
+  memory goes through the result's register or rax, else through a register
+  saved with push and pop around the use (`borrowReg`).
+- Within a block, a value spilled to its slot, or stored to a variable in
+  memory, stays known in the register that was stored (`CodeGen.held`): a read
+  of that slot moves from the register until something writes the register or
+  may write the memory. It carries into the next block when that block's only
+  predecessor is the block just emitted.
+- When more values cross clobber points than callee-saved registers hold them,
+  a value may take a caller-saved register anyway and be stored before and
+  reloaded after each clobber point (`planSplits`, `genSplit`), if that costs
+  less than reading its uses from memory, both weighted by loop depth.
+- A value whose interval ends at an `.auto` call that passes it in a register
+  does not cross that call (`exemptArgs`). The call orders the argument moves
+  so that no register is written before every argument left to load has read
+  it, breaking cycles with `xchg` (`loadArgRegs`).
+- A field pointer, or an element pointer with a constant index, is folded into
+  its users' addressing (`Home.reg_addr`, `addrFoldable`), and a slice's `.ptr`
+  or `.len` is the slice's own register (`pairFoldable`).
 
-#### Vectors (built 2026-11-04, x86_64 SSE2 to SSE4.2)
+**aarch64.** x19-x28 are callee-saved, and x12-x15 hold values that cross no
+call. d8-d15 hold floats across calls (calls preserve only their low 64 bits),
+and v20-v29 hold floats and vectors that cross none. x9-x11 hold every
+lowering's operands and x16-x17 its addresses; x18 is the platform's. x12-x14
+are also scratch for the lowerings that `scratchUse` names, and x15 is
+allocated only where it does not hold the error return trace (`trace_x15`).
+
+- Every instruction not known to be call-free (`callFree`, a conservative
+  whitelist that `genBlock` checks against the calls the encoder emits) is a
+  clobber point. No value is spilled or split around a call.
+- A struct whose one runtime field is a vector of up to 16 bytes, as
+  `crypto.aes` wraps its blocks, lives in a vector register too
+  (`vector.wrappedField`). Sema reads such a field of a parameter or `const`
+  through a field pointer, which takes the local's address;
+  `vector.foldWrappedLoads` turns that into a field of a whole load, so the
+  local is promoted.
+- Each lowering writes its result register after reading every operand, so a
+  result may take the register of an operand that dies there (`tiedOperand`).
+- Block results of aggregates stay in slots.
+
+#### Copy elision
+
+`src/codegen/elide.zig` decides these for both backends, from the IR and
+`Ssa`; each backend says which types live in memory and emits what was decided.
+
+- **Initializers and results** (`elide.initializers`, `elide.resultAlloc`,
+  before liveness). A `*const` alloc stored to once with a value that always
+  lives in memory is that memory. A value initializes at most one alloc, so
+  addresses stay distinct. In a function returning through memory, a non-const
+  alloc of the result type whose load every `ret` returns is the result memory.
+  Other `ret`s may return a constant or an error, copied as usual, and an error
+  is copied as its code alone. The load may come before the `ret`'s block when
+  it is in no loop, its other users only test it for an error, and the alloc's
+  address is only loaded from, or stored to before the load (`rvoEarlyLoad`).
+- **Unwrapped payloads** (`elide.blockResults`). A variable initialized once,
+  outside loops, by `f() catch unreachable`, with every other use after that
+  store, shares one frame region with the call's error union
+  (`payload_region`), of which it is the payload. A memory-class block with
+  exactly one `br` computes its value in the block's own slot (`slot_alias`);
+  without that, inlining made nbody 26% slower.
+- **Call arguments and results** (`elide.planDeferred`). A load of a value in
+  memory whose only user is a later `.auto` call or `ret` in the same block,
+  with nothing between that writes memory, is read in place.
+- **Stored aggregates** (`elide.planDeferred`). An `aggregate_init` or
+  `union_init` whose only user is the store right after it is built in the
+  stored-to memory (`in_place`), and so is the payload of a call's error union
+  (`p.* = try f()`).
+- **Returned calls** (`elide.planRetCalls`). In a function returning through
+  memory, a call whose value a `ret` returns, as it is, through an inferred
+  error set's bitcast, or as an error union's payload (`return try f()`), gets
+  the caller's result pointer. The result holds one such value at a time: calls
+  whose chains' intervals overlap keep their slots. Without this, each level of
+  `return f(x)` held one more copy, and deep recursion overflowed the stack.
+
+std.compress.flate's `Compress.init`, a 230 KB result, is the test of this:
+its frame holds one result, as upstream's. What is left is the slot where an
+error path wraps the error, which is as large as the result.
+
+#### Vectors
 
 Explicit `@Vector` code is lowered to SIMD registers, as upstream's Debug
 backend does, not scalarized. The split has three parts:
@@ -1806,45 +1674,26 @@ bs matches.
 SSE4.2 and adds `*` and `@reduce(.Mul)` on 8-bit lanes;
 `src/codegen/aarch64/vector.zig` lowers them behind one check at the top
 of `genInst` (`vector.lowers`, `vector.gen`) and the branch-fusion hooks
-(`fusable`, `condFlags`). The IR and memory layout are the same as on
-x86_64; bool vectors are bits in memory or a general register. Every
-value still lives in a stack slot there, and vectors stay memory class,
-so each operation loads its operands' 16-byte chunks into scratch V
-registers (v0–v7, v16–v19) with `ldr q` (a shorter vector with the load
-of its size, which zeroes the rest of the register), computes, and
-stores the result's chunks. Lanes: `add`, `sub`, `mul` (no 64-bit),
-`and`/`orr`/`eor`/`mvn`, `smin`/`umin` and `smax`/`umax` (64-bit lanes
-through `cmgt`/`cmhi` and `bsl`), `fadd` ... `fdiv`, `fneg`, `fabs`,
-`fsqrt`, and `fminnm`/`fmaxnm` (the scalar lowering's NaN rule).
-Compares (`cmeq`, `cmgt`, `cmhi`, `cmge`, `cmhs`, `fcmeq`, `fcmgt`,
-`fcmge`, operands swapped for `<`) give lane masks, gathered to bits by
-an `and` with each lane's bit and `addp`/`addv`; `@select` broadcasts the
-predicate's bits (`dup`), tests them (`cmtst`) and picks with `bsl`.
-`@reduce` sets the lanes past the length to the identity and uses
-`addv`, `umaxv`/`sminv`..., or halves combined with `ext`; `@shuffle` is
-`tbl` (then `tbx`) over at most four source chunks at a time with a
-constant byte index; `@splat` is `dup`; widening `@intCast` is
-`ushll`/`sshll` per doubling and `@truncate` a tree of `uzp1`; shifts by
-a splat are `shl`/`ushr`/`sshr` by an immediate, or `ushl`/`sshl` by the
-broadcast (negated) count. Fusions, when the operand is the reduce's
-only use and the value right before it in its block (no slot is taken
-between): `@reduce(.Or/.And)` of a compare reads the lane masks with
-`umaxv`/`uminv` and makes no bits, and the select of `firstTrue` and
-`lastTrue` (below) becomes `rbit`/`clz` of the predicate's bits. A
-reduce of bits that only its block's branch reads is fused into the
-branch, as on x86_64. Not yet: deferred (in-place) loads, and keeping
-vectors in V registers, which waits for register allocation there.
+(`fusable`, `condFlags`). The IR is the same as on
+x86_64; bool vectors are bits in memory or a general register. A vector of
+at most 16 bytes may live in one of v20-v29. Each operation reads its
+operands' 16-byte chunks from their registers or loads them into scratch V
+registers (a shorter vector with the load of its size, which zeroes the
+rest), computes, and writes the result's chunks. Compares
+give lane masks, gathered to bits by an `and` with each lane's bit and
+`addp`/`addv`; `@select` broadcasts the predicate's bits, tests them
+(`cmtst`) and picks with `bsl`. `@reduce` sets the lanes past the length to
+the identity. `@shuffle` is `tbl` (then `tbx`) over at most four source
+chunks at a time with a constant byte index. Fusions: `@reduce(.Or/.And)` of
+a compare reads the lane masks with `umaxv`/`uminv` and makes no bits, the
+select of `firstTrue` and `lastTrue` (below) becomes `rbit`/`clz` of the
+predicate's bits, and a reduce of bits that only its block's branch reads is
+fused into the branch, as on x86_64.
 
-Measured on a Mac satellite (Apple M-series, mac.medium; ReleaseFast bs
-against the scalarizing parent, 64 MiB inputs, best of 5;
-2026-11-05), in ms: the ASCII decoder 46 against 690 (upstream Debug
-53, ReleaseSafe 4.3), `utf16LeToUtf8` 41 against 398 (39, 1.4),
-`mem.eql` 23 against 314 (285, 1.5), BLAKE3 1297 against 7368 (463,
-32), four `splitScalar` passes 271 against 2668 (242, 44), eight
-`indexOfScalarPos` passes 129 against 2691 (218, 10). What is left is
-mostly the slots: each operation's loads and stores, and vector copies
-through general registers. Compile time does not change (behavior, cache
-off: 0.33 s both).
+An extern function named as an LLVM NEON intrinsic
+(`llvm.aarch64.neon.tbl1.v16i8` and the others in `vector.intrinsics`) is that
+instruction, as LLVM takes it in upstream's build. One declared with
+other types than LLVM's is an error.
 
 Narrow integers (`u4`, `i24`) sit in their ABI-size lane, extended as
 in memory, so the operations that keep lanes extended treat them as
@@ -1859,134 +1708,40 @@ least the last index) into a `bsf` of the predicate's bits, and
 `splitScalar`, on `bs build`'s hot path, scan 16 bytes with
 `pcmpeqb`, `pmovmskb` and `bsf`, as upstream's Debug backend does.
 
-Measured (orb, 4 vCPU, ReleaseFast bs against main e89b24b,
-2026-11-04; best of 3):
-
-- The fuzzer's `PcBitsetIterator.next` takes 68 instructions per call
-  on its 64-byte path, against 253; the compare itself is 23. A loop of
-  25.6 M calls runs 3.1 ns per call against 11.3 (upstream Debug: 197).
-  `bs build test --fuzz=3M --seed=1` of a `key=` parser test runs 6.2 s
-  against 10.6 s (upstream LLVM, its build cached: 6.4 s).
-- `splitScalar` over 64 MiB of 40- to 120-byte lines: 26 ms per pass
-  against 137 (upstream Debug 238, ReleaseSafe 15).
-  `indexOfScalarPos` over 64 MiB: 6.4 ms against 62 (Debug 138,
-  ReleaseSafe 2.1). `indexOfScalar` and `eql` over 4 KiB: 4x.
-- An f32x4 multiply-add loop with a u32x4 accumulator: 0.08 s against
-  2.85 s (upstream Debug 0.19 s, ReleaseSafe 0.035 s).
-- Of the behavior files, only x86_64.zig runs long enough to measure:
-  178 ms against 195 ms.
-- Compile time does not change (cache off, medians of 5): std's tests
-  5.12 s against 5.16 s, x86_64.zig 8.66 s against 8.72 s, vector.zig
-  0.174 s both.
-
-#### What is per architecture
-
-Shared (in `src/codegen/`): the SSA types, construction, passes 1–4,
-liveness, linear scan, parallel-move sequencing, frame-slot assignment,
-line rows and inline records, and the driver that runs them and fills
-the Atom. Per architecture (`src/codegen/<arch>/`):
-
-- **Register info**: classes, allocatable, callee-saved and reserved
-  sets, argument and result registers per convention, clobber sets per
-  call kind, and the callee-save layout (x86_64 pushes, aarch64 pairs).
-- **ABI**: classification of parameters and results for C and `.auto`
-  (SysV; Apple arm64 with its deviations and HFAs), variadic calls, and
-  `va_list`.
-- **Lowering**: the machine op set, as a table giving each op's operand
-  constraints (defined and used registers, fixed registers, tied operands
-  for x86 two-address forms, clobbers), so the allocator is shared; and
-  the folding rules: which immediates an instruction takes, which
-  addresses fold into a load or store, and how a flags value lowers (x86 flags and `jcc`;
-  aarch64 NZCV, `b.cond`, `cbz`/`cbnz`, `tbnz w, #0` for bools, `csel`,
-  `cset`). An immediate depends on the operation and its width: aarch64 `add` against `sub` of the negation, `cmp`
-  against `cmn`, the `lsl 12` form, bitmask immediates (which differ
-  between 32 and 64 bits); `csel` takes no immediate (`csinc`, `csinv`,
-  `csneg` cover 0 and ±1). The rematerialization cost of a constant.
-  Globals: x86_64 RIP-relative; aarch64 `adrp` + `add`, or
-  `adrp` + a load or store with `pageoff12` folded in only when the
-  global's alignment is at least the access size (the linker rejects the
-  rest).
-- **Encoding**, branch shortening and relaxation (aarch64 `b.cond` and
-  `cbz` reach ±1 MiB, `tbz` ±32 KiB, so the encoder relaxes an
-  out-of-range one into an inverted branch over an unconditional one),
-  prologue and epilogue, stack probes, and the unwind record. Encoder
-  additions such as aarch64's LSE atomics (`cas`, `ldadd`, `swp`,
-  `ldar`/`stlr`, on every Apple Silicon chip, so no LL/SC loops) do not
-  touch the shared layer.
-- **Switches** lower to compare chains in the first version, as today
-  (a binary search over sorted cases when there are many). Jump tables
-  come later: they need data inside the text atom (x86_64 a RIP-relative
-  table of offsets; aarch64 `adr` to a label and label-difference words,
-  `adr x, T; ldrsw x, [x, idx, lsl 2]; add; br`), which only the aarch64
-  encoder has yet.
-
-Flags are one implicit value on both architectures, never allocatable,
-never spilled (see pass 5). Link-time values (error codes): x86_64 patches
-them into an instruction's immediate field (`value16`/`value32`); aarch64 needs an instruction form for
-them, and the cheapest is a new relocation kind that writes a link-time
-value into a `movz` imm16 field (bs links its own output, so no external
-linker must understand it), which makes an error compare `movz` + `cmp`
-instead of `adrp` + `ldr` + `cmp`. Decide before aarch64 lowering depends
-on either (relocation kinds are append-only). Decided and built as
-`aarch64_movw_value16` (`Encoder.movWideValue`): the kind writes a link-time value into imm16 (bits 5–20) of a `movz`
-(or a `movk`, with the shift taken from its `hw` field), and the linker
-checks the opcode and that the value fits 16 bits. Error codes are u16,
-so an error compare is `movz w16, #code; cmp wN, w16`, with x16 as the
-in-instruction scratch; a `movk lsl 16` kind can follow if a 32-bit
-link-time value is ever needed in code.
-
 #### Debug info
 
-- **Line rows** come from value positions, emitted in layout order when
-  the position changes, as `Encoder.line` does today. Cold blocks keep
-  their positions, so a panic call still maps to its check's line.
+- **Line rows** come from the IR's `dbg_stmt`s, written in emission order
+  (`Encoder.line`). A cold block starts with the row and the inlined calls
+  that were open where it was, so a panic call still maps to its check's line.
 - **Inlined frames.** `dbg_inline_begin`/`end` (Sema's runtime inline
   calls, and the backend's inlining, which splices calls into that
-  shape) set the position's inline
-  index. Layout can split an inline call's code (its cold blocks move to
-  the end), so emission writes one `Debug.Inline` entry per contiguous
-  range, all with the same call information, as the link thread's
-  contract already allows.
+  shape) open and close `Debug.Inline` entries. The layout can split an inline
+  call's code (its cold blocks move to the end), so emission writes one entry
+  per contiguous range, all with the same call information.
 - **CFI and unwinding.** Frame pointers stay in every function that is
   not naked, so std.debug's frame-pointer walk and every debugger keep
-  working. Saved callee-saved registers need more than today's
-  `Atom.Debug.Frame` could say, so the function's unwind information
-  became a small record (built 2026-11-03: `Atom.unwind`, an
-  `Atom.Unwind` of `kind`, `saved`, `epilogue`, and `probes`; Mach-O ORs `saved`
-  into UNWIND_ARM64_MODE_FRAME): frame kind (none, frame pointer, outermost),
-  where the epilogue's `ret` is (u16, its distance from the end of the
-  code, so the record stays 6 bytes and `Atom` 96; 0 for none), the
-  length of the stack probes that end the code (u8; 0 for none), and a
-  saved-register mask whose bits and layout each architecture fixes
-  (x86_64: rbx, r12–r15, pushed in that order below rbp, giving each a
-  `DW_CFA_offset`; aarch64: compact unwind's pair bits, x19/x20 = 0x1
-  through x27/x28 = 0x10 and d8/d9 = 0x100 through d14/d15 = 0x800, which
-  `__unwind_info` stores as is and which also give the DWARF offsets).
-  Unwind information describes the code, not its debug info, and the Mac
-  thread notes ld64 keeps `__unwind_info` in stripped links, so the
-  record moves from `Atom.Debug` into the Atom itself. Whether stripped
-  links write it is the linkers' decision. In the cache (reviewed by the
-  cache thread): the kind takes `debug_frame`'s byte in the atom record
-  header, and the mask and stack size two `u16`s of its unused bytes, so
-  records stay 64 bytes; it is written for every atom (data atoms: kind none, mask 0),
-  hashed by `contentsHash` (Incremental's function result hash stops
-  mixing in `Atom.Debug.frame`), validated by `check` (a known kind, and
-  only mask bits the architecture allows), and the pack magics are
-  bumped. The field shape is the link thread's.
-- **Variable locations** come later. Sema would emit a debug-variable
-  marker (name, value) where a variable is declared; the SSA keeps it as
-  a use that does not extend liveness; after allocation, each variable's
-  intervals give a location list (register, or frame slot), stored in a
-  new append-only `Atom.Debug` run and written as `DW_AT_location`
-  loclists by the linker. Promoted variables then stay visible in a
-  debugger; until then they are not (unpromoted ones keep their slot).
-  This is the one debuggability regression the design accepts in the
-  meantime (accepted by the owner, 2026-11-03), and it argues for landing
-  locations soon after registers.
+  working. The unwind record (`Atom.Unwind`, 6 bytes) is part of the Atom
+  rather than of its debug info, because unwind information describes the code
+  and stays in stripped links. It has the frame kind (none, frame pointer,
+  outermost), the distance of the epilogue's `ret` from the end of the code, the
+  length of the stack probes that end the code, and a mask of the saved
+  registers, whose bits and layout each architecture fixes. x86_64's rbx and
+  r12-r15 are pushed in that order below rbp, each with a `DW_CFA_offset`.
+  aarch64's bits are compact unwind's pair bits, x19/x20 = 0x1 through
+  x27/x28 = 0x10 and d8/d9 = 0x100 through d14/d15 = 0x800, which
+  `__unwind_info` stores as is and which also give the DWARF offsets. The
+  cache writes the record for every atom and hashes it (`contentsHash`).
+- **No types or variables** (owner, 2026-11-03). bs writes line tables, CFI,
+  function names and inlined frames, the debuggability the scope asks for.
+  Types and variables mostly serve interactive debugger sessions, which agents
+  rarely use, and would cost compile time. If they are picked up again: types
+  as content-addressed atoms that the linkers place in one types unit, and
+  variables as ranges in `Atom.Debug`, from Sema's markers, that neither count
+  as uses nor extend intervals.
 
 #### Inlining within a budget
 
-Built on the IR, before the SSA: Emit splices small callees' IR into the
+Emit splices small callees' IR into the
 caller's IR in the shape Sema gives runtime inline calls, so the SSA
 build, the passes, and the debug info treat them as Sema's inline calls
 (`src/codegen/inline.zig`; Emit schedules it).
@@ -2014,9 +1769,8 @@ build, the passes, and the debug info treat them as Sema's inline calls
   loads and stores through them, which the SSA promotes to registers
   (`Scanner.free`), plus each element of an
   `aggregate_init` with more than 8 (`@splat` of a runtime value has an
-  operand per element: `std.mem.zeroes` of a 1 MiB array counted as one
-  instruction, and its inlined copies cost 22 ms each in rewrite and
-  sroa), plus each asm template's lines past the first, plus the sizes of the
+  operand per element, so `std.mem.zeroes` of a 1 MiB array would count as one
+  instruction), plus each asm template's lines past the first, plus the sizes of the
   callees inlined into it (mid-stack inlining); the budget is 24, and
   twice that for a call inside a loop of the caller (`loop_factor`: its
   cost is paid each iteration, its code once), and three times for a
@@ -2130,87 +1884,31 @@ build, the passes, and the debug info treat them as Sema's inline calls
   Storing IR in the cache instead would freeze an IR encoding and add
   store bytes for every inlinable function; it is the fallback if
   edit-build profiles ever show the re-analysis.
-- **Cost and win** (4-core orb, ReleaseFast bs, cache off, medians):
-  run time against inlining off, safe / full: sort −10% / −23%, hash −7% /
-  −15%, nbody −13% / −12%, fmt 0 / +6%, fib and sieve unchanged. The zig
-  workload's cold build costs +3.3% / +4.8% (9.29 s off), std's test
-  build is within noise (7.2–7.4 s), and std's test binary grows 6% /
-  19%. On the Sema thread the scan costs 90 ms on the zig workload, the
-  body hashes 44 ms, and splicing 37 ms; the rest is CodeGen's 7% / 20%
-  more IR. A call list from Sema would not save the scan: whether a call
-  is in cold code and the hot size both need the body structure. With
-  synthetic panic frames, full costs +5.3% on the zig workload (9.13 s
-  off) and std's test binary grows 24%; run times are unchanged.
-- **The size measure** (against counting every hot instruction, on
-  main with the m7 backend stack and `planConstAliases`; run time in
-  callgrind Ir, compile time as the median of per-round ratios over
-  interleaved cold builds): leaving out blocks, `br`s and overflow fields
-  lets leaves that measured big only on code prove removes inline
-  (`std.fmt.digitToChar` measured 36). vaxis −1.7%, zig fmt −1.6%, the
-  zls tests −1.5% outside std's unwinder (+1.3% in all: its stack
-  captures miss SelfUnwinder's cache more), fmt +1.9% (the inlined
-  `digitToChar` spills the other loop's variables in `printIntAny`), the
-  other runtime benchmarks 0; std's test build +0.5–1%, the zig workload
-  0, IR +5%, binaries +4% (std tests) and +9% (zig). A lower budget under
-  this measure drops inlines that matter (at 24 nbody +27%, at 20 sort
-  +15%).
-- **The loop budget** (the same way, against the size measure alone):
-  60 for calls inside loops gives sort −3.2%, vaxis −1.7%, hash −0.7%,
-  zig fmt −0.4%, the zls tests −0.2% outside the unwinder (+2.5% in
-  all), the other runtime benchmarks 0; std's test build +0.3% and the
-  zig workload 0, IR +3%, binaries +3%. 100 adds little more (sort and
-  hash within 0.1%).
-- **Free slots and returns** (against the size measure above at budget
-  30, with the loop budget; the same way): most small accessors measured
-  over 30 on Sema's boilerplate, not on code (`Ast.tokenTag` 34 is 16
-  instructions plus `MultiArrayList.Slice.items`' 18, half of them the
-  `alloc`/`store`/`load` of `const` parameters and locals and `ret`s).
-  Counting those free at budget 24 inlines `tokenTag`, `tokenStart`,
-  `nodeTag`, hash_map's `capacity` and `Wyhash.init` (all 32–38 before):
-  hash −4.0%, zig fmt −2.6%, sort −0.9%, vaxis and the other runtime
-  benchmarks 0, the zls tests +2.0% (the unwinder, as above); std's test
-  build 0.0% and the zig workload +0.1%, IR +1.8% (std tests) and +2.1%
-  (zig), binaries +1.8% and +2.7%. At budget 30 the same measure adds
-  hash and zig fmt −0.5% more, vaxis −0.6% and zls +1.9% for binaries
-  +4.5% / +7%; at 20 sort loses its loop inlines (+7.5%).
-- **Error-returning helpers** (against the measure above): letting a
-  `returnError` call stay in an inlined body inlines `std.math.add` and
-  `sub` (size 12) and `addOrOom` (14): the zls tests −3.3%, vaxis −1.3%,
-  zig fmt −0.7%, the runtime benchmarks 0; std's test build +0.6% and
-  the zig workload −0.1%, IR +0.8% / +0.5%, binaries +1.3% / +0.7%.
-  `test/run/error_inlined.zig` compares the error return trace with
-  `BS_INLINE=0`'s.
+- **How the budget was chosen** (run time in callgrind Ir, against the same
+  measure at other budgets). A lower budget drops inlines that matter: at 20,
+  sort loses its loop inlines (+7.5%). At 30, hash and zig fmt gain 0.5% more
+  for binaries 4.5% to 7% larger. A loop factor above twice the budget adds
+  little. Counting Sema's boilerplate (`const` parameters' `alloc`, `store` and
+  `load`, blocks, `ret`s) kept most small accessors out: `Ast.tokenTag`
+  measured 34 and is 16 instructions. Against no inlining, sort takes 23% less
+  time, hash 15% and nbody 12%, for about 5% more compile time on the zig
+  workload and a std test binary 24% larger.
 - **What users see.** std 0.17's stack traces print one frame per return
   address, named after the innermost inline range (`Dwarf.getSymbols`
   ignores inline callers, and `resolve_inline_callers` cannot help on
   ELF), so a panic inside an inlined function would show the callee's
   line and lose its callers' frames. Debuggers show both (they read
   `DW_TAG_inlined_subroutine`). Upstream Debug never inlines. Synthetic
-  panic frames remove the loss.
+  panic frames (below) remove the loss.
   Error return traces are unaffected: their return-site addresses
   already map to the callee's lines.
-- **Non-leaf callees (measured, not taken; branch `m7-inline-stubs`).**
-  Letting a body that keeps direct `.auto` register-argument calls
-  inline within a budget n, each kept call going through returning
-  stubs (`call next; ret`, one per open backend-inlined call) so traces
-  stay complete, measured against main 3a3fca3 (run time in callgrind
-  Ir, compile time as medians of 11 interleaved cold builds): at n = 16, std's test build +1.1% and the
-  zig workload +0.1%, IR +5–6%, binaries +9% (std tests) and +13% (zig);
-  hash −1.1%, fmt and the other runtime benchmarks 0, vaxis −0.25%, zig
-  fmt −1.2%, zls tests +2.8%. n = 20 costs +2% compile for −1.5% at best.
-  A prototype's n = 30 win (vaxis −1.8%, zls −5.4%, zig fmt −5%, hash and
-  fmt −4–5%) was illusory: it also inlined bodies with indirect (vtable)
-  and other-convention calls, whose traces lost the inlined frames, and
-  zls's share came from shorter traces, since its tests spend ~17% in
-  DebugAllocator's stack captures; with complete traces, each inlined
-  copy's stubs add distinct return pcs that miss SelfUnwinder's cache
-  (`computeRules`, `CacheEntry.populate`). fmt's hot callees are over any
-  budget (`Io.Writer.write` measures 114). What would change the answer:
-  a size measure under which small hot callees fit (one that discounts
-  the checks prove removes, for leaves like `std.fmt.digitToChar` at
-  36), indirect
-  calls through stubs (the stub calls r11) if vtable-heavy code shows a
-  win, or an unwinder whose cost does not grow with distinct pcs.
+- **Rejected: inlining callees that keep calls of their own.** With returning
+  stubs (`call next; ret`) that keep their traces complete, a budget of 16 cost
+  std's test build 1.1% and binaries 9% to 13% for at most 1.2% of run time, and
+  20 cost 2% for 1.5%. A prototype's larger win was wrong: it lost inlined
+  frames from traces, and shorter traces are cheaper to capture. It would take
+  indirect calls through stubs, or an unwinder whose cost does not grow with
+  the number of distinct return addresses, to change the answer.
 - **Synthetic panic frames.** Only cold code changes. A panic call in
   cold code inside calls the backend inlined (`DbgInline.flags.backend`;
   Sema's inline calls lose their frame as upstream's do) calls a chain of
@@ -2258,8 +1956,8 @@ build, the passes, and the debug info treat them as Sema's inline calls
 
 #### Unrolling
 
-Built on the IR, after inlining and before scalar replacement and the
-rewrite rules (`src/codegen/unroll.zig`, from `Emit.submit`): a `for`
+On the IR, after inlining and before scalar replacement and the
+rewrite rules (`src/codegen/unroll.zig`, from `Emit.rewriteIr`): a `for`
 loop in the shape Sema gives a loop over comptime-known arrays or a
 constant range (a `usize` counter alloc set to a constant before the
 loop, `i < N` against a constant, `i +% 1`, and no other use of the
@@ -2275,9 +1973,8 @@ length, directly or through a `const` local stored once, as
 then fold what the constants make constant: elements of the constant
 arrays, and the bounds checks against their lengths, which are copied
 like every other check and fold only where the constant proves them.
-`MultiArrayList.slice` (2–5 iterations over its fields' sizes) is the
-case that matters: zig fmt −2.9%, the zls tests −4.1% outside std's
-unwinder.
+`MultiArrayList.slice` (2 to 5 iterations over its fields' sizes) is the
+case that matters: zig fmt runs 2.9% fewer instructions with it.
 
 When the body is `std.mem.swap`'s byte swap (two `slice_elem_ptr`s at the
 counter, load both bytes, store each into the other) over two slices of
@@ -2289,12 +1986,11 @@ two stores, as in ReleaseSafe). Both pointers are `c`-aligned, so the
 bytes of one word are in distinct residues mod `c` and the loop's byte
 swaps that touch them commute: swapping a word at once is the same as
 swapping its bytes in turn, whether `*a` and `*b` coincide, are disjoint,
-or overlap. Sort −19.3%, the zls tests −0.34% outside the unwinder,
-.text −0.14% on the zig workload.
+or overlap. sort runs 19% fewer instructions with it.
 
 #### Forwarding
 
-Built on the IR, on the CodeGen workers before proving checks
+On the IR, on the CodeGen workers before proving checks
 (`src/codegen/forward.zig`, from `Emit.generateFunction`), so its cost
 is off the Sema thread. Two passes over the tags skip functions with
 neither a copy (a store of a load, or of an inline call's argument, into
@@ -2415,7 +2111,7 @@ still copies the inner part.
 
 #### Rewrite rules
 
-Built on the IR, after inlining (`src/codegen/rewrite.zig`): a table of
+On the IR, after inlining (`src/codegen/rewrite.zig`): a table of
 peephole rules, pattern → replacement, as Go's generic `.rules`, applied
 in one forward walk on the CodeGen worker that takes the function
 (`Emit.rewriteIr`, which runs loop unrolling and scalar replacement
@@ -2484,7 +2180,7 @@ rebuilding the bodies once, only in functions with something to split.
 #### Switches
 
 A `switch_br` whose case values are constants (`src/codegen/switch_br.zig`,
-shared; built 2026-11-05) is lowered from its cases sorted by value, with
+shared) is lowered from its cases sorted by value, with
 neighbors that go to one block merged: a greedy scan picks dense runs (at
 least 4 cases covering at least 40% of a span of under 4096 values,
 LLVM's thresholds, and at most 64 entries per block the table reaches,
@@ -2514,15 +2210,8 @@ bits are set (decided 2026-11-05). Items whose values the linker assigns
 (error codes) and integers over 64 bits keep a compare per item, in
 order.
 
-Measured (orb, ReleaseFast bs against main f067cd8, 2026-11-06):
-`SelfUnwinder.nextInner`'s own callgrind Ir falls 3.7% on zls's tests
-(-29M, 0.6% of the program) and 3.0% on bench/runtime's unwinder
-(-12M); the other programs are unchanged without stack capture. .text
-falls 0.08% on std's tests and 0.12% on the zig workload; compile Ir is
-unchanged.
-
 A case holds items and inclusive ranges (`Ir.SwitchBr`, read with
-`Ir.switchCases`; ranges since 2026-11-05). Sema keeps range prongs in
+`Ir.switchCases`). Sema keeps range prongs in
 the `switch_br` when the operand is an integer of at most 64 bits, and
 only wider operands become `cond_br` chains (`switchAsCondBrs`). The
 lowering takes a range as one case over its keys, so a range in a dense
@@ -2533,7 +2222,7 @@ case like `==` in an item's.
 
 #### Proving checks
 
-Built on the IR, after the rewrite rules (`src/codegen/prove.zig`), as
+On the IR, after the rewrite rules (`src/codegen/prove.zig`), as
 Go's `prove` and `loopbce`: one forward walk per function on its CodeGen
 worker (`Emit.generateFunction`, before `CodeGen.generate`) keeps the
 integer comparisons known to hold at each point and removes a safety
@@ -2654,9 +2343,9 @@ user branches are coverage points and are only learned from.
 - **Step budget.** Assuming a condition and deciding one walk it as a
   tree (`not`, `and`, `or`, and through value numbering to the first
   equal instruction), so a condition reached along many paths is walked
-  once per path: the zig workload spent 2.9 s of CPU in prove. Each
-  top-level assume or decide takes at most 256 steps and then assumes or
-  decides nothing more; it proves the same checks in 1.3 s.
+  once per path. Each top-level assume or decide takes at most 256 steps and
+  then assumes or decides nothing more. On the zig workload this halved the
+  pass's time and proved the same checks.
 - **Proofs.** A compare follows from a fact on the same operands, from
   constant bounds the facts give each operand (with `x < y` bounding
   `x` by the maximum of the fact's type less one), from `x < y` for
@@ -2863,25 +2552,15 @@ user branches are coverage points and are only learned from.
   branches within it (no call, store, check, or loop, at most 64
   instructions), becomes a void block with a single `br`; its body's
   values and the compares only it read are dropped, and `dbg_stmt`s go
-  only with that code. sort −3.2% Ir; with the `not` rule in "Rewrite
-  rules", −5.4%.
+  only with that code. sort runs 3.2% fewer instructions with it.
 - **Turning it off.** `BS_PROVE=off` keeps every check (its own cache
   target, `+noprove`). A program whose output or panic differs between
   on and off has found a bug in a proof, with no oracle needed. (A mode
   that keeps every check and traps where a proven one fails would find no
   more: with `off` that check is there and fails.) The
-  soundness argument for each rule is next to it in `prove.zig`; the run
-  tests `prove_wrap`, `prove_load`, and `prove_exit`
-  each hold a program whose check a rule once removed unproven, and
-  `prove_offset_wrap`, `prove_offset_store`, `prove_offset_loop`,
-  `prove_offset_retry`, `prove_mem`, `prove_mem_merge`,
-  `prove_mem_loop`, `prove_wrap_end`, `prove_sub`, `prove_bool`,
-  `prove_assert`, `prove_rem`, `prove_mul_narrow`, `prove_mul_wide`,
-  `prove_ret_len`, `prove_ret_len_arg`, `prove_store_len`,
-  `prove_rem_len`, `prove_lower`, `prove_stride`, `prove_shl`,
-  `prove_multiple`, and `prove_invariant` one that a wrong offset, loop,
-  memory, range, product, returned-length, forwarding, or `bool` rule
-  would remove, as `prove_loop_outer` and `prove_len_field` do.
+  soundness argument for each rule is next to it in `prove.zig`. Each
+  `test/run/prove_*.zig` holds a program whose check a wrong version of a rule
+  would remove.
 - **Testing a rule.** `src/codegen/prove_programs.zig` holds small
   programs over 2- to 4-bit integers with an interpreter that runs each
   on all inputs, so whether a check can fail is known without `prove`.
@@ -2894,584 +2573,20 @@ user branches are coverage points and are only learned from.
   removing any one condition of a rule must make a test fail, or the
   condition is untested or not needed.
 
-#### Compile-time budget and how it is measured
+#### Measuring the backend
 
-The backend is budgeted per IR instruction, single-threaded, on libvaxis
-text_input (295k IR instructions; today 170 ns each):
-
-| Stage | Budget per IR instruction | On libvaxis |
-|---|---:|---:|
-| Build (construction, promotion, folding) | 40 ns | 12 ms |
-| Passes 2–4 (dead code, cleanup, layout) | 20 ns | 6 ms |
-| Lowering | 40 ns | 12 ms |
-| Liveness and allocation | 60 ns | 18 ms |
-| Frame layout and emission | 40 ns | 12 ms |
-| Total | 200 ns | 59 ms |
-
-That is about 1.2× today's backend on one thread, for code that should
-be roughly half the size. The other half of the bill shrinks with the
-code: half the bytes to hash into content keys, store in the cache, and
-link. Parallel CodeGen (step 1 of "Parallel function bodies") takes the
-backend off Sema's critical path; this budget keeps it from becoming the
-long pole afterwards.
-
-Measuring it:
-
-- `BS_TIMING=1` prints a second line with each stage that exists so far,
-  summed over functions, per IR instruction (`Emit.CodeGenStats`).
+- `BS_TIMING=1` prints a second line with each backend stage, summed over
+  functions, per IR instruction (`Emit.CodeGenStats`).
 - `BS_BENCH_CODEGEN=n` makes bs keep a copy of every function's IR
   during analysis and then run the backend over all of it n more times,
   each into a fresh Emit, printing the fastest run's stages, code bytes
   per IR instruction, and frame bytes per function. `zig build
-  bench-codegen` does that for the hello workload with a ReleaseFast bs;
-  for libvaxis, set the variable on bench.py's build-exe command line.
-  Deterministic enough for A/B comparisons in one session, and callgrind
-  instruction counts of the same binary are exact.
-- `bench/runtime.py` times the generated code (below). Every backend
-  change reports its compile-time cost next to its run-time win, as
-  AGENTS.md asks.
-
-Generated-code baseline (main 8fe40fe, `python3 bench/runtime.py`,
-medians of 5 runs on the 4-core orb):
-
-| Program | bs | upstream Debug | upstream ReleaseSafe | bs / Debug | bs / ReleaseSafe |
-|---|---:|---:|---:|---:|---:|
-| fib | 188 ms | 154 ms | 72 ms | 1.22× | 2.6× |
-| sieve | 497 ms | 417 ms | 117 ms | 1.19× | 4.2× |
-| sort | 613 ms | 480 ms | 82 ms | 1.28× | 7.5× |
-| hash | 384 ms | 463 ms | 39 ms | 0.83× | 9.9× |
-| nbody | 418 ms | 442 ms | 19 ms | 0.94× | 21.6× |
-| fmt | 205 ms | 160 ms | 17 ms | 1.28× | 12.1× |
-
-Targets for the first version (registers, layout, fusion, `.auto` in
-registers, no inlining): faster than upstream Debug on every program, and
-within 3× of ReleaseSafe on fib and sieve. hash, nbody, and fmt are
-dominated by small std functions (hashing, vector arithmetic, the
-`Writer` interface) and need inlining to get closer.
-
-#### Landing it
-
-Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
-
-1. SSA construction and emission with no optimization: every op lowers
-   through a fallback that is today's per-instruction code (operands in
-   frame slots, scratch registers clobbered), so the output matches
-   today's in behavior. This lands the data structures and the driver.
-   Built: `src/codegen/Ssa.zig` builds blocks from the structured IR (a
-   `block`'s exit, a loop header, both sides of a `cond_br`, a switch's
-   else and cases) with every IR instruction as one value, and
-   x86_64 CodeGen emits the blocks in layout order, lowering terminators
-   itself. A block's result stays the `block` value's memory, written by
-   each `br`, until phis arrive with promotion; a loop's entry is a
-   `fallthrough` terminator until layout (pass 4) owns block order. The
-   output is byte-identical to the single-pass backend's (libvaxis
-   text_input, hello), and the build costs 10 ns per IR instruction.
-2. Lowering for scalar ops, the allocator, and frame-slot sharing; the
-   fallback remains for wide integers, f80, f128, and inline assembly
-   (which gets its constraints from the allocator later).
-   Built, as an interim form of the design that keeps the per-instruction
-   lowering: values are still IR instructions, and `Ssa.liveness` gives
-   each one an interval in layout positions (extended over every loop that
-   reads it without defining it) and counts clobber points. `Ssa.allocate`
-   is linear scan without splitting: a value that does not fit is kept in
-   memory for its whole life. When no register is free, the value that
-   ends last goes to memory, unless the uses of one, weighted by loop
-   depth (8 per level, `Live.weight`), weigh at most an eighth of the
-   others': a value used a loop level less often goes first, so an inner
-   loop's values keep their registers (SipHash's state). x86_64 values of scalar types (integers up
-   to 64 bits, bools, pointers, error codes, optional pointers) that the
-   lowering leaves in a register get one of rbx, r12–r15, which every
-   lowering leaves alone and calls preserve, or, when their interval
-   contains no clobber point, of rsi, rdi, r8, r9 (the scalar lowerings use
-   only rax, rcx, rdx, r10, r11 as scratch; calls, string instructions,
-   and the fallback clobber the rest), or of r11, r10, rdx, rcx (below). A call of `std.lang.returnError`,
-   on every error path, is not a clobber point: that function gets no
-   registers, so it writes only the scalar scratch registers. A return in
-   registers is not one either. r11 is allocated too, to a value
-   whose interval, definition and last use contain no lowering that may
-   write it: `CodeGen.usesR11` and `termUsesR11` decide that before
-   allocation (deferred loads and values in the function's result read
-   through r11, as do loads forwarded from them, which take their home
-   only when emitted, so the check looks through `Live.fwd`; division, bit counting,
-   wide integers, odd-sized moves, calls, overflow bits, vector masks).
-   `CodeGen.scratchUse` and `termScratch` return those decisions as a
-   mask of the scratch registers (rcx, rdx, r10, r11), one restriction
-   per register. rcx, rdx and r10 are allocated last, the same way:
-   a clobber point writes all of them, and so does every lowering but
-   the scalar ones `scalarScratch` lists (loads, stores, field and
-   element addresses and reads, casts, the ALU operations, compares,
-   tests of optionals and error unions, native-width add and sub with
-   overflow, jumps, branches, returns in rax, and `.auto` arguments the
-   prologue only moves, which then stay in rcx and rdx). Those write rcx
-   only for a variable shift count or a constant that is no 32-bit
-   immediate; an operand in memory is read in place at its width, and
-   a pointer or index in memory goes through the result's register or
-   rax, else through one of the three that holds no operand, saved with
-   push and pop around the use (`borrowReg`), so their masks hold
-   whatever the allocator decides. An element address whose base and
-   index are both in memory, computed in rax, scales the index in rax and
-   adds the base from memory, so it borrows none. Within a block, a value
-   spilled to its slot (`setResult`) or an 8-byte integer or pointer
-   stored to a variable in memory stays known in the register that was
-   stored (`CodeGen.held`): a read of that slot through `load`, or a load
-   of the variable, moves from the register instead of reloading memory
-   just written, until a value writes the register (`Encoder.written`)
-   or may write memory other than its own slot or another variable's
-   (`keepsSlot`), or the slot is given to another value; it carries into
-   the next block when that block's only predecessor is the block just
-   emitted and that block ends in a fallthrough, a conditional branch or
-   a switch that writes neither the register nor memory. A store through
-   any pointer that is not itself a variable's address, memcpy and
-   memset, atomics, calls and inline assembly all end it, so a variable
-   whose address escapes is safe as well. The encoder records the general-purpose registers
-   each instruction writes (`Encoder.written`: destinations, implicit
-   ones such as mul's rdx or rep movsb's rcx, rsi and rdi, every
-   caller-saved one for a call or an inline assembly instruction), and
-   emission fails the function when a value or terminator writes one that
-   is neither in its mask, nor a clobber point's (when it is one), nor
-   its own home: its result's, an overflow pair's fields', the promoted
-   variable a store writes, a `br`'s block result, a `ret`'s callee-saved
-   registers, or for inline assembly any (`CodeGen.checkWrites`). A clobber point in a
-   doomed block, one from which every path ends the function (a return,
-   the panic call of a failing check, an error return's `returnError`
-   call, or in a function without loops every block), matters only to
-   the uses it can reach: later uses in doomed blocks that follow it,
-   unless its block reaches no block that far in the layout
-   (`Ssa.DeadArms`). A value used on a `try`'s success path does not
-   cross the error path's call. A block's result crosses only the clobber
-   points after its first `br`. Registers hold values extended to 64
-   bits, a stronger rule than the narrow-integer rule above, which the
-   lowering may relax later. A result may take its first operand's
-   register when that operand dies there. Three pieces of later passes
-   came along because they fall out of the intervals: a compare,
-   `is_non_err`, or `is_non_null` used only by its block's branch is computed by
-   the branch, an overflow operation whose tuple only its two field reads
-   use writes the fields' registers directly, and values kept in memory
-   share slots by interval (size classes rounded to 8 bytes up to 512).
-   Functions with inline assembly keep every value in memory. The
-   callee-saved registers a function uses are pushed after `mov rbp,
-   rsp`, as the design fixes; until step 3's unwind record, the CFI did
-   not describe them.
-   On libvaxis text_input (`BS_BENCH_CODEGEN=10`): 10.46 → 6.49 code
-   bytes per IR instruction, 992 → 708 frame bytes per function, and
-   146–151 → 184–190 ns per IR instruction (liveness and allocation 49,
-   emission 124 instead of 137). Callgrind on hello: `CodeGen.generate`
-   271 M → 262 M instructions, of which planning (liveness, allocation,
-   and the register classes) is 55 M. `bench/runtime.py`, step 1 against
-   step 2, medians of 5 (upstream Debug and ReleaseSafe as measured with
-   step 2): fib 199 → 124 ms (Debug 157, ReleaseSafe 70), sieve 559 →
-   291 (383, 119), sort 614 → 410 (453, 85), hash 379 → 247 (438, 37),
-   nbody 428 → 384 (468, 20), fmt 201 → 145 (167, 17): faster than
-   upstream Debug on all six, and within 3× of ReleaseSafe on fib and
-   sieve.
-3. `.auto` in registers, and the unwind record in the Atom (with the
-   link thread).
-   Built. The link thread's `Atom.unwind` (kind, saved mask, stack size)
-   replaces `Atom.Debug.frame`, is written for every atom and cached in
-   the atom record header, and gives each pushed register a
-   `DW_CFA_offset` after its push in .eh_frame. `.auto` passes values of
-   up to 8 bytes in rdi, rsi, rdx, rcx, r8, r9, values of 9 to 16 bytes
-   in two consecutive ones (their bytes as eightbytes; a pair never splits
-   with the stack), f16, f32, and f64 in xmm0–xmm7, larger values by
-   reference (a pointer; see the `.auto` calling convention above), and the rest in the
-   outgoing area; results in rax (and rdx) or xmm0, larger ones through a
-   pointer in rdi, which then takes the first argument register. The
-   error return trace pointer is in rax; a function that neither reads it
-   nor calls does not store it. The prologue moves arguments that got a
-   register there with a parallel move. Pairs (slices, error unions) still
-   live in memory inside a function until the SSA has a pair class.
-4. Layout, fusion, overflow from flags, dead code, and branch shortening.
-   Built. Functions start on a 64-byte boundary (a cache line), so a
-   function's speed does not depend on the sizes of the functions placed
-   before it; this costs about 4% of .text. `Ssa.place` (passes 3 and
-   4) bypasses blocks without values
-   that only jump (a `repeat`, a `br` without a result, a fallthrough)
-   and orders the rest for emission (`Ssa.order`): a block ending in a
-   call of a noreturn function is cold and goes to the end, and a branch
-   falls through to whichever side follows. Positions for liveness,
-   allocation, and slot sharing stay in the structured IR's order rather
-   than the emission order: a cold block ends the function and defines
-   nothing others read, so it runs the same at the end with the registers
-   it has in place, and its values get slots of their own (slot sharing
-   assumes emission in position order). Each cold block starts with the
-   row and the inlined calls open where it was (new `Debug.Inline`
-   entries with the same call information). An overflow operation whose
-   bit only its block's branch tests leaves it in the flags: at 8, 16,
-   32, and 64 bits the operation runs at that width and the branch reads
-   its carry or overflow flag (8-bit multiplication excepted), other
-   widths compare against the truncation. Pass 2 leaves out values
-   without uses whose computation has no effect, in one backward sweep
-   after liveness. The encoder shortens `jmp`/`jcc` to rel8 when in reach
-   (also in functions with inline assembly since 2026-11-05: its jumps
-   and `leaq 1f(%rip)` go through the encoder's labels, and the inliner
-   copies asm into callers), re-encoding once and moving
-   relocations, labels, line rows, inline ranges, and the frame patch.
-   Error unions get their error code written through the padding before
-   the payload (up to 8 bytes), so whole-word reads forward from the
-   store. Against step 3 (main 4a5232b), libvaxis text_input
-   (`BS_BENCH_CODEGEN=10`, two runs): 6.26 → 5.58 code bytes per IR
-   instruction, 210–218 → 234–238 ns per IR instruction (build +4 for
-   `place`, liveness and allocation +4 for the dead-code sweep, emission
-   +12, of which shortening is about half); std's tests (`bs test
-   upstream/lib/std/std.zig --test-no-exec`, `BS_CACHE=off`): 7.8–8.3 →
-   8.0–8.4 s, 6.70 → 6.03 code bytes per IR instruction.
-   `bench/runtime.py`, same session: fib 135 → 128 ms, sieve 316 → 303,
-   sort 448 → 421, hash 300 → 297, nbody 457 → 456, fmt 155 → 149. What
-   remains is mostly memory traffic: block results and loop variables
-   through slots, slices and floats through memory (promotion, step 4's
-   successor). The decisions that do not depend on the architecture (dead
-   values, overflow pairs and bits left in the flags, branch-condition
-   fusion, unused arguments) are `Ssa.plan`, run after `liveness` and
-   recorded per value as a `Live.fate` beside its register; the
-   architecture answers `inGpr`, `fusable`, and `ovfFlagsOnly`.
-   Promotion, the next piece, is built in an interim form without
-   renaming: `Ssa.plan` promotes a non-volatile alloc whose type is in a
-   register (`inGpr`) or two (`inPair`) and whose address is only loaded
-   from and stored to (one count per candidate in the pass `plan` already
-   makes), and the variable keeps one register, or pair, for its whole
-   interval, which liveness already extends over the loops that use it,
-   so no phis are needed; a block's result is likewise one register that
-   each `br` writes. A load shares its variable's register when the
-   variable's interval contains the load's and no store to the variable
-   lies inside it (`Live.share`); `allocate` keeps such a variable from
-   being evicted while loads share it. On x86_64, when neither gets a
-   register, the load reads the variable's slot as its own on the same
-   condition, checked without `shareable`'s limit on the interval's
-   length (`CodeGen.planVarShares`), so it is neither copied nor given a
-   slot; a `slice_ptr` or `slice_len` without a register likewise reads
-   its half of the slice's slot while the slice keeps it. A pair class (`want_pair`,
-   `Live.reg2`) holds 16-byte values as their two eightbytes: on x86_64,
-   slices, optional slices, optionals of 8-byte integers and enums
-   (`optPair`: payload low, the flag in the low byte of the high
-   register, above it the optional's padding, so the flag is tested as a
-   byte and a store writes all 16 bytes; a constant is immediates, null
-   `xor hi, hi`), and error unions with an 8-byte payload
-   (error code low, payload high), which loads, `slice`, element reads,
-   `.auto` arguments and results, and the error-union and optional
-   operations produce and read in registers; other code reads a pair
-   from a spill slot written at the read. A pair gets two free registers
-   or none, and is neither evicted nor tied. A call's pair result or a
-   wrapped optional that only its block's `ret` reads, computed last,
-   gets none: it is in rax and rdx, where `.auto` returns it. Error unions of up to 8
-   bytes are in one register (error code in the low 16 bits). So are
-   loads and block results of other aggregates of 1, 2, 4, or 8 bytes
-   (`inGprBytes`: their bytes, extended like a load); code that reads
-   one from memory takes a copy (`memOf`). Against
-   main 40b29a8, libvaxis text_input (`BS_BENCH_CODEGEN=10`, three
-   runs, idle): 5.58 → 5.15 code bytes per IR instruction, 698 → 687
-   frame bytes per function, 210–211 → 212–224 ns per IR instruction
-   (allocation 54.5 → 64–68, emission 139–140 → 132–139); the encoder
-   now counts the branches before each label when binding it instead of
-   searching for them, which pays back part of shortening. std's tests
-   (`BS_CACHE=off`, `BS_TIMING=1`): 292 → 285 ns per IR instruction
-   (allocation 63 → 71, emission 211 → 197), 6.03 → 5.63 code bytes per
-   IR instruction, wall time 6.53–6.58 → 6.55–6.60 s. `bench/runtime.py`,
-   same session: fib 123 → 118 ms, sieve 268 → 137, sort 370 → 291,
-   hash 239 → 239, nbody 405–410 → 407–449 (noise), fmt 134 → 114.
-   Still to come: renaming (a variable in different registers on
-   different paths), floats in registers (below), and copy elision for
-   larger aggregates.
-   Dead fills, first in `plan` (`Ssa.deadFills`): a store of `undefined`
-   (the 0xaa fill) into a local whose address only loads, stores, and
-   field and element pointers see is `dead` when every byte it
-   fills is written again before any read on every path from it, or not
-   read before the function ends; nothing can observe it then. A
-   backward dataflow per local (up to 16) over the blocks, to the greatest
-   fixpoint, of the bytes written before they are read, in up to 64
-   chunks; a load reads its value's bytes, not padding. A `for` loop over
-   a counter whose every iteration writes element `i` wholly (`for (0..16)
-   |j| a[j] = ...`, nested too: blake3's `transposeMsg`) counts as a
-   write of the elements it covers where it exits. Upstream's
-   ReleaseSafe drops the same fills through LLVM; heap fills (`alloc`,
-   `free`) and fills of locals whose address escapes stay.
-   Division, after it: unsigned division by a constant divides without
-   `div` (a shift and mask for a power of two; else a multiply by a magic
-   number, Granlund and Montgomery 1994, with the add-and-halve fixup when
-   the multiplier needs 65 bits; a quotient of 0 or 1 by compare for
-   divisors above half the range), and unsigned division by a variable
-   uses the 32-bit `div`, always up to 32 bits and, as LLVM's slow-divide
-   bypass, when both 64-bit operands fit (2.0 against 3.4 ns per divide on
-   the bench machine). Signed division keeps the 64-bit `idiv`: Sema
-   guards only `minInt / -1`, and a 32-bit `idiv` traps on `minInt % -1`.
-   A `/` and `%` of the same operands still divide twice; Sema's
-   divide-by-zero checks put them in different blocks, so merging them
-   needs value numbering across blocks. Against main 31f715c: fmt 107–112
-   → 97–108 ms (its hex digits divide by a runtime base), the other
-   benchmarks within noise; libvaxis 5.02 → 5.03 code bytes per IR
-   instruction and CodeGen ns per IR instruction within noise; std's
-   tests the same wall time, binary +8 KB.
-   Floats in registers, after it: f32 and f64 are a third register class
-   (`want_float`; `Ssa.allocate` takes `n_float` registers numbered after
-   the general ones, and `plan` promotes variables of `ctx.inFloat`
-   types). On x86_64 the class is xmm8–xmm15: lowerings use xmm0 and xmm1
-   as scratch and calls pass arguments in xmm0–xmm7, so homes never
-   overlap either, and since every XMM register is caller-saved, only a
-   value whose interval crosses no clobber point gets one (no `.auto`
-   callee-saved XMM registers yet). In registers: arithmetic, min/max,
-   negation and `@abs` (a sign mask), `@sqrt`, f32↔f64 casts,
-   integer-to-float conversions, loads, field and element reads, `.auto`
-   arguments, call results, block results, and promoted variables. An
-   inline float-to-integer conversion computes in its result's general
-   register, and one that calls compiler_rt is a clobber point. An
-   instruction that only moves bytes in memory (an element or field too
-   large for a register, an optional or union built in place, a `@memcpy`
-   of an array of up to 256 bytes) is none either
-   (`CodeGen.movesInline`), nor are atomic stores and `cmpxchg` of up to
-   8 bytes. The
-   ordered comparisons (`<`, `<=`, `>`, `>=`) fuse into their branch
-   (`ucomis` and `a`/`ae`, with the operands swapped for `<` and `<=`,
-   so NaN is false); `==` and `!=` need two flags and give a bool in a
-   register. A float operation is no longer a clobber point, and neither
-   is a float `ret`. Other code reads a float in a register from a
-   spill slot written at the read (`spillXmm`), or through `movq`.
-   Against main 8d05200: nbody 421–448 → 312–313 ms, the other
-   benchmarks within noise (`bench/runtime.py`, two interleaved runs);
-   libvaxis code bytes per IR instruction unchanged (5.03) and CodeGen
-   ns per IR instruction within noise (229–235 for both, allocation
-   about +2); std's tests 6.65/6.39 → 6.68/6.51 s, allocation 69–75 →
-   74–77 ns per IR instruction, binary −26 KB.
-   Copy elision, after it, in six parts. `src/codegen/elide.zig` decides
-   the last four for both backends, from the IR and `Ssa`; each backend
-   says which types live in memory and emits what was decided:
-   - Forwarding (`Ssa.plan`, shared): a `*const` alloc whose uses are
-     loads and one store of an instruction's value, which comes before
-     the loads in the layout, is not emitted, nor is its store; each load
-     is that value (`Live.fwd`) and shares its home, so the value's
-     interval grows over the loads' intervals and the loops around them.
-     A backend pass that has a later instruction read a load (x86_64's
-     folded `mulWide` casts, rotates and 128-bit shifts) lengthens the
-     value's interval, not the load's.
-     Sema makes such an alloc for every `const` local and capture, which
-     promotion gave a register and a move of their own.
-     A `var` local is forwarded the same way when its one store of a
-     value dominates every load (dominators of the blocks, Cooper, Harvey
-     and Kennedy, computed only when such a candidate exists); its stores
-     of `undefined` go with it. A `*const` alloc's store dominates its
-     loads by Sema's scoping. On the zig compiler's source: aarch64
-     register moves 2,053,818 → 2,024,331, x86 1,141,858 → 1,117,130,
-     .text −0.25% to −0.96%, Ir of tls's tests −3.9% and hpke's −6.4% on
-     x86, compile time neutral.
-   - Frame addresses: a field pointer, or an element pointer with a
-     constant index, of an alloc in the frame is itself a frame address
-     (`Home.frame_addr`): no register, no code. Of a pointer that wants
-     a general-purpose register, it is a register address
-     (`Home.reg_addr`, `addrFoldable`): its users address `[base + off]`,
-     and the base's interval grows over theirs (and crosses what they
-     cross) right after liveness; if the base gets no register, the
-     pointer is computed as before. A slice's `.ptr` or `.len` of a slice
-     that wants two registers is that register the same way
-     (`pairFoldable`): no move into a register of its own before each
-     bounds check.
-   - Initializers and results (`elide.initializers` and
-     `elide.resultAlloc`, before liveness): a `*const`
-     alloc stored to once with a value that always lives in memory is that
-     memory when the value is in place first (an argument in the incoming
-     area, or a slot that is then not shared); a value initializes at most
-     one alloc, so addresses stay distinct. In a function returning
-     through memory, a non-const alloc of the result type whose load every
-     `ret` returns as its block's last value is the result memory: its home
-     is the caller's pointer, and the load and the copy go. Other `ret`s
-     may return a constant or an error (`wrap_errunion_err`), copied as
-     usual, and the load may come before the `ret`'s block, where an error
-     union's check for the error return trace reads it, when it is in no
-     loop, its other users only test it for an error, and the alloc's
-     address is only loaded from, or stored to before the load
-     (`rvoEarlyLoad`); then the load reads the result in place. An error
-     is copied as its code alone, without its undefined payload. A
-     variable initialized once, outside loops, by `f() catch unreachable`
-     (a block whose only `br` passes the payload of a call's error union
-     in memory, which is otherwise only tested for an error), with every
-     other use after that store, shares one frame region with the call's
-     result and the block (`payload_region`): the error union, of which
-     the variable is the payload. flate's `Compress.init`, a 230 KB
-     result: its frame 0xa88f8 → 0x38348 bytes (upstream 0x383f0), and a
-     `var c = Compress.init(...) catch unreachable` caller's 0xb8928 →
-     0x48388 (upstream 0xb8990).
-     On aarch64 these came later (2026-12-23): `Compress.init`'s frame
-     0xa88d0 → 0x38320, and the stack a caller of it needs 1242 → 545 KiB.
-     What is left of `init`'s frame is the slot its error path wraps the
-     error in, which is as large as the result.
-   - Call arguments and results (`elide.planDeferred`, before allocation): a
-     load of a value in memory whose only user is a later `.auto` call, or
-     the `ret` of a function returning through memory, in the same block,
-     with nothing between that writes memory, is read in place by the call
-     or `ret` (x86_64: `Home.deferred`; aarch64: `views`, with those of
-     `view.plan`, when the pointer is an address or in a register), and
-     its pointer lives until then.
-   - Stored aggregates (`elide.planDeferred`): an `aggregate_init` or
-     `union_init` in memory whose only user is the store right after it
-     is built in the stored-to memory (`in_place`); no element is read
-     from memory lazily, so writing it early changes nothing. So is the
-     payload of a call's error union (`p.* = try f()`), copied straight
-     from the call's result.
-   - Returned calls (`elide.planRetCalls`): in a function returning
-     through memory, a call of an `.auto` function returning in memory whose value a `ret` returns, as it is,
-     through an inferred error set's bitcast, or as an error union's
-     payload (`return try f()` unwraps and rewraps it), gets the caller's
-     result pointer, and the values between them read the result in
-     place (`Home.result`). The result holds one such value at a time:
-     calls whose chains' intervals overlap another's, or the result
-     alloc's, keep their slots. Each level of `return f(x)` held one more
-     copy (sandopolis's 64 MiB test stack overflowed).
-     On x86_64, an `.auto` call returning an aggregate without a
-     register in rax or rax:rdx, whose result the `.auto` function's
-     `ret` returns right after it (its only use, no value with code
-     between them), leaves the result there: no slot, no store, no
-     reload (`retInRegs`). Pairs and scalars get rax and rdx as their
-     homes instead (`planRegisters`).
-     With them, a `@splat` (an `aggregate_init` of one repeated element)
-     over 128 bytes writes the element until it spans 64 bytes, doubles
-     that by copies up to 512, and repeats it with one overlapping
-     `rep movsb` (below a 512-byte distance that leaves the fast-string
-     path). A 16 KB splat of a 128-byte struct into a result, returned
-     through an over-aligned alloc: 28,915 → 647 code bytes, 4,125 → 91
-     movs, frame 0xc210 → 0x4190 bytes, 21.0 → 3.4–4.8 s for 10M calls
-     (upstream Debug 3.4–3.7 s; the spread is the 16-aligned frame's
-     placement against 64-byte lines). Compile time within noise on std
-     and the zig workload; std's binary −87 KB. aarch64 writes the
-     element until it spans 64 bytes and repeats it with one forward
-     `copyMem` (32 bytes a loop iteration): `std.mem.zeroes` of an 8 MiB
-     array went from 8 million `strb`s (a 100 MB function) to a loop.
-     A splat of a scalar of 1, 2, 4 or 8 bytes is now one `rep stos`
-     (`fillSplat`), except from 129 bytes to 1 KB, where it, an undefined
-     fill (`fillMem`) and an `@memset` of an array are a loop of 64-byte
-     blocks of `movups` stores of the element repeated in xmm0
-     (`fillLoop`): `rep stos` takes about 8 ns to start, and the loop
-     fills 129 bytes in 2.7 ns and 1 KB in 10.1 (13.5 for `rep stosb`).
-     An `@memset` of such an element (`memsetScalar`) into an array of up
-     to 128 bytes is straight stores; into a slice it branches on the
-     length in bytes: two overlapping stores up to 16, 16-byte stores from
-     both ends up to 64, a loop of 64-byte blocks and an overlapping last
-     block up to 1 KB, and `rep stos` above. `rep stosb` takes 3 to 4 ns
-     up to 128 bytes and about 8 from there; `rep stosw`, `stosd` and
-     `stosq` take 10 to 20 ns at any small size.
-   nbody's `Vec.sub` went from 64 instructions to 26. Against main
-   2cc5b3e (`bench/runtime.py`, two interleaved runs): nbody 279–283 →
-   158–174 ms, hash 224–236 → 185–191, fmt 100–103 → 92–93, sieve and
-   sort within noise; fib 117–123 → 139–141 with byte-identical code for
-   `fib`, only placed at another address. libvaxis: 5.03 → 4.49 code
-   bytes and 687 → 377 frame bytes per function, CodeGen 214–222 →
-   218–220 ns per IR instruction (allocation +9, emission −5). std's
-   tests: wall time within noise (6.50/5.98 → 6.23/6.27 s), allocation
-   +11–17 ns per IR instruction, 5.50 → 4.88 code bytes per IR
-   instruction, binary 52.2 → 49.1 MB.
-   Copy coalescing, after inlining: values computed straight into the
-   register a move would take them to.
-   - A value whose only use stores it to a promoted variable shares the
-     variable's register (`Live.share`, as a load does), and so does the
-     chain of tied operands computing it, when nothing from its
-     definition to the store reads the variable's old value: no load of
-     the variable, no use of a load sharing its register other than the
-     value's tied operand (a call reads all its arguments, and an
-     overflow operation all its operands, before writing the result),
-     and no terminator on the way. The store is in the value's block, or
-     in the arm its block's branch takes when the other arm, between
-     them in the layout, ends the function (the failing check of
-     `i += 1`), or in the block its block continues into when `prove`
-     made that check pass (`.fallthrough`, or a `.jump` to the block
-     next in the layout). A value whose only use is its block's `br` shares the
-     block result's register the same way; nothing reads that register
-     before the block ends.
-   - An overflow operation at a native width adds or subtracts in its
-     value field's register.
-   - Hints (`Live.hint`): an `.auto` argument prefers the register it
-     arrives in, which the values allocated before it avoid while they
-     can; a value whose tied user crosses a clobber point prefers a
-     callee-saved register, which the user then takes over. On x86_64
-     the value a `ret` returns in one register, when it is the block's
-     last value, is computed in rax; so is a block result that the `ret`
-     of an otherwise empty block returns, and a value only a `br` to such
-     a block reads, computed last.
-   - Call arguments (`exemptArgs`): a value whose interval ends at an
-     `.auto` call that passes it in a register, with no stack arguments,
-     does not cross that call, and prefers the register that passes it;
-     the call orders the argument moves so that no register is written
-     before every argument left to load has read it, breaking cycles
-     with `xchg` (`loadArgRegs`).
-   - Splitting at clobber points (`planSplits`, `genSplit`): when more
-     values cross clobber points than callee-saved registers hold them,
-     a value may take a caller-saved register instead of memory for its
-     whole life if its clobber points, two moves each, cost less than its
-     uses read from memory, both weighted by 8 per enclosing loop (a cold
-     block's clobber points weigh nothing). Each
-     clobber point it crosses stores it to its slot first, reads it from
-     there (as do loads sharing its register), and reloads it after,
-     unless the clobbering value's result is computed in its register
-     (`Live.share`). Not across clobbering terminators, and not for
-     bases of folded addresses.
-   - The value field of an addition or subtraction with overflow that
-     writes its fields is tied to the left operand.
-   - Lowering: narrowing to 8, 16, or 32 bits is one `movzx`/`movsx`
-     (from the operand's register for a cast) instead of a shift pair; a
-     cast that cannot change the bits is a move, and of a constant the
-     narrowed constant; `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x | 0`,
-     `x ^ 0`, and shifts by 0 are `x` (slicing from 0, `sliceAsBytes`);
-     a remainder by a constant goes to rax directly.
-   Against main 23e407f (`bench/runtime.py`, 9 runs): sieve 160 → 154
-   ms, hash 229 → 223, fmt 103 → 100, sort and nbody within noise; fib
-   137 → 152 with fewer instructions in `fib`, which starts 48 bytes
-   into a 64-byte line instead of at one (the placement noise above).
-   fmt's binary: 284,537 → 273,549 instructions, register-to-register
-   moves 41,306 → 33,511. The zig workload: 3.92 → 3.83 code bytes per
-   IR instruction, allocation 114–117 → 128–135 ns per IR instruction,
-   emission and wall time within noise (10.33/10.33 → 10.35/10.24 s).
-   std's tests: 4.62 → 4.49 code bytes per IR instruction, allocation
-   106 → 113–116, wall time within noise, binary 60.7 → 59.9 MB.
-5. aarch64 lowering, ABI, and encoder relaxation on the same layer (Mac
-   thread). Lowering, ABIs, inline assembly, liveness, `Ssa.plan` and
-   register allocation over x19-x28 are in (aarch64-macos conformance
-   100% of upstream); float registers (d8-d15) and pairs next.
-   bench/realworld.py on an M-series Mac (mac.large, 2026-11-05,
-   stage-next 9c9c845 with register allocation; upstream Debug is LLVM
-   there), as bs / Debug and bs / ReleaseSafe: vaxis 1.11x / 6.11x,
-   zig-fmt 0.65x / 6.06x, zig-sema 0.69x / 8.44x, zls-test 0.37x /
-   2.70x; corpus uucode-gen 0.55x / 10.2x, vulkan-gen 0.55x / 6.2x,
-   zigimg-test 0.49x / 3.8x, json-zig-test 0.46x / 6.1x, msgpack-test
-   0.28x / 54x, tls-test 0.82x / 19x, hpke-test 1.30x / 32x, yaml-test
-   0.60x / 6.9x, json5-test 0.23x / 51x, ini-test 0.30x / 31x, tar-test
-   0.30x / 16x, trie-test 0.31x / 12x, qr-test 0.54x / 3.3x, loc 0.45x
-   / 2.1x. Not built by bs: zedis-test (`&.{}` to `[*]Kevent` in zio's
-   kqueue backend), the zwasm runs (a C call returning `@Vector(16,
-   u8)`). translate-c and jinja-test fail in every mode on a Mac.
-6. DWARF variable locations; then leaf inlining with the cache edge.
-   *DWARF types and variables: paused by the owner, 2026-11-03.* bs
-   keeps line tables, CFI, function names and inlined frames, the
-   debuggability the scope asks for; types and variables mostly serve
-   interactive debugger sessions, which agents rarely use, and would
-   cost compile time. The design, approved before the pause, for
-   whoever picks it up:
-   - Types: content-addressed type atoms in a `debug_type` section, not
-     loaded, built on the CodeGen workers from the InternPool alone
-     (like `contentAtom`, owner `.content` plus a content use). The
-     linkers place them all in one types CU (gdb handles cross-CU
-     references; lldb in a dSYM was not yet checked) and resolve a
-     4-byte DIE-reference relocation: `DW_FORM_ref4` inside the types
-     unit, `DW_FORM_ref_addr` from subprograms. Base and composite
-     types as upstream emits; a pointer to a container references a
-     name-only stub, so recursive types need no cycle. No
-     `decl_file`/`decl_line` in type DIE bytes (a file index is per-CU
-     and a line would go stale in green functions); if wanted, a
-     relocation or linker side table. Two types with the same display
-     name share a stub; a vendor attribute with the stable hash would
-     separate them.
-   - Variables: Sema emits `dbg_var_ptr`/`dbg_var_val` markers. CodeGen
-     reports, per marker after emission, ranges `{start, end, loc}` in
-     final atom pcs, cut per emitted block (cold blocks move), with
-     `loc` one of `reg`, `regs[2]` (pieces), `frame` (fbreg, frame base
-     rbp), `frame_addr`, `ptr_in` (then deref), or a comptime constant
-     (`implicit_value`). Markers do not count as uses for promotion or
-     the dead-value sweep; a value used only by markers stays alive
-     without extending intervals (gdb shows "optimized out" after its
-     last use; upstream's scope-long extent would be a flag). The
-     ranges become loclists. `Atom.Debug` gains runs for type keys,
-     variables, names and locations; variable decl lines are relative
-     to `base_line` (or the enclosing inline's base line) so
-     `refreshDebug` moves them, columns absolute, `exact_hash`
-     unchanged; ZAPPACK and ZAPSTP bump.
-   - Before landing: measure CodeGen ns per IR instruction, debug emit,
-     the number of type atoms (manifest nodes) and the change in
-     `record` time and manifest size on the zig workload; if type atoms
-     run to tens of thousands, share one node per owning unit.
+  bench-codegen` does that for the hello workload; for another program, set
+  the variable on its build-exe command line. Compare callgrind instruction
+  counts when wall time is too noisy.
+- `bench/runtime.py` times the generated code against upstream Debug and
+  ReleaseSafe. Every backend change reports its compile-time cost next to its
+  run-time win, as AGENTS.md asks.
 
 ### Linkers (`src/link/`)
 
