@@ -62,7 +62,8 @@ pub const Expr = union(enum) {
 
 // ast-grep-ignore: public-struct-field-default -- record: a coin has no operands
 pub const Cond = struct {
-    op: enum { lt, le, eq, ne, coin },
+    /// Whether the last `Stmt.over` overflowed, or did not (`fits`).
+    op: enum { lt, le, eq, ne, coin, over, fits },
     a: Expr = .{ .k = 0 },
     b: Expr = .{ .k = 0 },
     /// `eq` and `ne` of variable `a` and constant `b` as an enum's tags.
@@ -81,6 +82,9 @@ pub const Stmt = union(enum) {
     /// `v +%= e` and `v -%= e`.
     add_wrap: struct { u8, Expr },
     sub_wrap: struct { u8, Expr },
+    /// `v, over = @subWithOverflow(v, e)`, or add: no check, though a later
+    /// one may be of `over`.
+    over: struct { enum { add, sub }, u8, Expr },
     /// `v = switch (x) { case.lo...case.hi => case.k, else => return 1 }`,
     /// or `case.lo, case.hi =>` for a `pair`.
     pick: struct { v: u8, x: u8, cases: []const Case },
@@ -155,7 +159,7 @@ pub fn render(p: *const Program, name: []const u8, w: *Io.Writer, sites: *[max_s
         // `cur` ever is instead of `t`.
         var each: [64]u8 = undefined;
         const all = std.mem.print(&each, "a: {f}, b: {f}, c: {f}, d: {f}", .{ fmt(p.types[0]), fmt(p.types[1]), fmt(p.types[2]), fmt(p.types[3]) }) catch unreachable;
-        try w.print("const T{s} = struct {{ {s}, s: []const u8, in: struct {{ {s} }}, opt: ?struct {{ {s} }} }};\n", .{ name, all, all, all });
+        try w.print("const T{s} = struct {{ {s}, over: u1, s: []const u8, in: struct {{ {s} }}, opt: ?struct {{ {s} }} }};\n", .{ name, all, all, all });
         try w.print("export fn drive{s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{ var x: T{s} = undefined; var y: T{s} = undefined; return {s}(in, ptr, n, coins, &x, &x, &y); }}\n", .{ name, name, name, name });
         try w.print("noinline fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8, t0: *T{s}, q0: *T{s}, u: *T{s}) u64 {{\n", .{ name, name, name, name });
         switch (p.root) {
@@ -163,9 +167,10 @@ pub fn render(p: *const Program, name: []const u8, w: *Io.Writer, sites: *[max_s
             .param => try r.line("const t = t0; const q = q0;", .{}),
             .own => try r.line("var t: T{s} = undefined; const q = same(&t); _ = .{{ t0, q0 }};", .{name}),
         }
-        try r.line("const tp = {s}; t.opt = .{{ .a = 0, .b = 0, .c = 0, .d = 0 }}; const pp = &t.opt.?;", .{if (p.root == .own) "&t" else "t"});
+        try r.line("const tp = {s}; t.over = 0; t.opt = .{{ .a = 0, .b = 0, .c = 0, .d = 0 }}; const pp = &t.opt.?;", .{if (p.root == .own) "&t" else "t"});
         try r.line("var cur = tp; _ = &cur; _ = .{{ q, u, pp }};", .{});
     } else try w.print("export fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{\n", .{name});
+    if (!p.fields()) try r.line("var over: u1 = 0; _ = &over;", .{});
     if (p.slice) try r.line("t.s = ptr[0..n];", .{}) else try r.line("const s = ptr[0..n]; _ = &s;", .{});
     try r.line("var coin = coins; _ = &coin; var sink: u8 = 0; _ = &sink;", .{});
     for (p.types, p.places, 0..) |t, place, i| {
@@ -220,6 +225,7 @@ const Render = struct {
             .set => |x| try r.line("{s} = {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .add_wrap => |x| try r.line("{s} +%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .sub_wrap => |x| try r.line("{s} -%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
+            .over => |x| try r.line("{s}, {s} = @{t}WithOverflow({s}, @as({f}, {f}));", .{ r.name(x[1]), if (r.p.fields()) "t.over" else "over", x[0], r.name(x[1]), fmt(r.p.types[x[1]]), r.expr(x[2]) }),
             .pick => |x| {
                 try r.line("{s} = switch ({s}) {{", .{ r.name(x.v), r.name(x.x) });
                 for (x.cases) |c| if (c.pair) try r.line("{d}, {d} => {d},", .{ c.lo, c.hi, c.k }) else try r.line("{d}...{d} => {d},", .{ c.lo, c.hi, c.k });
@@ -239,7 +245,12 @@ const Render = struct {
                 r.site(x[1]);
             },
             .assert => |x| {
-                try r.line("if (!({f})) unreachable;", .{r.cond(x[0])});
+                // The compare that `rewrite` makes of a `!` of one.
+                switch (x[0].op) {
+                    .over => try r.line("if ({f}) unreachable;", .{r.cond(.{ .op = .fits })}),
+                    .fits => try r.line("if ({f}) unreachable;", .{r.cond(.{ .op = .over })}),
+                    else => try r.line("if (!({f})) unreachable;", .{r.cond(x[0])}),
+                }
                 r.site(x[1]);
             },
             .when => |x| {
@@ -358,6 +369,7 @@ const Render = struct {
     fn writeCond(o: OfCond, w: *Io.Writer) Io.Writer.Error!void {
         // A call may write any field, so where there are fields, not one.
         if (o.c.op == .coin) return w.writeAll(if (o.r.p.fields()) "x: { coin = (coin >> 1) | (coin << 7); break :x coin & 1 == 1; }" else "flip(&coin)");
+        if (o.c.op == .over or o.c.op == .fits) return w.print("{s}over {s} 0", .{ if (o.r.p.fields()) "t." else "", if (o.c.op == .over) "!=" else "==" });
         if (o.c.tags) {
             const t = o.r.p.types[o.c.a.v];
             return w.print("@as(Tag({f}), @fromBackingInt({s})) {s} @as(Tag({f}), @fromBackingInt({d}))", .{ fmt(t), o.r.name(o.c.a.v), if (o.c.op == .eq) "==" else "!=", fmt(t), o.c.b.k });
@@ -426,6 +438,7 @@ const Run = struct {
     vars: [4]i64,
     len: i64,
     coins: u8,
+    over: bool = false,
     index: i64 = 0,
     /// The variables of `Place.node` in the struct not used: `vars` holds
     /// the one the innermost `via` uses, struct `at`. `cur` is the one the
@@ -467,6 +480,14 @@ const Run = struct {
                 const v = r.vars[x[0]] - r.eval(x[1]);
                 if (r.p.types[x[0]].bits == 64 and v < 0) return .stop;
                 r.vars[x[0]] = r.p.types[x[0]].wrap(v);
+            },
+            .over => |x| {
+                const v = if (x[0] == .add) r.vars[x[1]] +| r.eval(x[2]) else r.vars[x[1]] -| r.eval(x[2]);
+                const t = r.p.types[x[1]];
+                // As `sub_wrap` and `arith`.
+                if (t.bits == 64 and (v < 0 or v >= 1 << 61)) return .stop;
+                r.over = v < t.min() or v > t.max();
+                r.vars[x[1]] = t.wrap(v);
             },
             .pick => |x| r.vars[x.v] = for (x.cases) |c| {
                 const at_end = r.vars[x.x] == c.lo or r.vars[x.x] == c.hi;
@@ -554,6 +575,7 @@ const Run = struct {
             r.coins = std.math.rotr(u8, r.coins, 1);
             return r.coins & 1 == 1;
         }
+        if (c.op == .over or c.op == .fits) return r.over == (c.op == .over);
         const a = r.eval(c.a);
         const b = r.eval(c.b);
         return switch (c.op) {
@@ -1124,6 +1146,14 @@ pub const fields = [_]Program{
         .{ .loop = .{ .cond = lt(val(vc), .len), .v = vc, .k = 1, .want = .gone, .body = &.{ .{ .at = .{ val(vc), .gone } }, when(coin, &.{add(vb, num(1), .gone)}), when(coin, &.{ add(vc, num(1), .gone), .@"return" }) } } },
         holds(le(val(vc), .len), .any),
     } },
+    .{ .name = "an overflow checked on one path", .types = u3s, .places = in_t, .body = &.{
+        set(vc, val(va)),                               .{ .over = .{ .sub, vc, val(vb) } },
+        when(coin, &.{holds(.{ .op = .fits }, .kept)}), holds(le(val(vc), val(va)), .kept),
+    } },
+    .{ .name = "an overflow checked at once", .types = u3s, .places = in_t, .body = &.{
+        set(vc, val(va)),                   .{ .over = .{ .sub, vc, val(vb) } }, holds(.{ .op = .fits }, .kept),
+        holds(le(val(vc), val(va)), .gone),
+    } },
     // Another struct each time: what holds of one says nothing of the next.
     .{ .name = "another struct", .types = u3s, .places = @splat(.node), .body = &.{ .{ .via = &.{ set(va, num(7)), holds(lt(num(6), val(va)), .gone) } }, .turn, .{ .via = &.{holds(lt(num(6), val(va)), .kept)} } } },
     .{ .name = "another struct each iteration", .types = u3s, .places = .{ .node, .node, .node, .local }, .body = &.{
@@ -1143,6 +1173,7 @@ pub const Random = struct {
     /// Open `for` loops, and loops.
     fors: u32 = 0,
     loops: u32 = 0,
+    overs: u32 = 0,
     places: [4]Place = @splat(.local),
     slice: bool = false,
     root: @FieldType(Program, "root") = .any,
@@ -1154,6 +1185,7 @@ pub const Random = struct {
         g.sites = 0;
         g.fors = 0;
         g.loops = 0;
+        g.overs = 0;
         g.places = @splat(.local);
         g.slice = false;
         g.root = g.r.enumValue(@FieldType(Program, "root"));
@@ -1217,7 +1249,7 @@ pub const Random = struct {
         var more = try g.stmts(g.r.uintLessThan(usize, 3), 2);
         // Statements follow it.
         if (jumps(more)) more = more[0 .. more.len - 1];
-        switch (g.r.uintLessThan(u8, 6)) {
+        switch (g.r.uintLessThan(u8, 7)) {
             // A count (c) and an index (d), up to b.
             0 => {
                 const start = g.few();
@@ -1301,6 +1333,20 @@ pub const Random = struct {
                     .{ .add = .{ 0, .{ .k = 1 }, .any } },
                 });
             },
+            // c = a - b or a + b, whether it overflowed checked somewhere,
+            // and what holds where it did not.
+            5 => {
+                if (!same) return more;
+                const op = g.r.enumValue(@FieldType(@FieldType(Stmt, "over"), "0"));
+                const check: Stmt = .{ .assert = .{ .{ .op = if (g.r.uintLessThan(u8, 4) == 0) .over else .fits }, .any } };
+                const then: Stmt = .{ .assert = .{ .{ .op = .le, .a = .{ .v = if (op == .sub) 2 else 0 }, .b = .{ .v = if (op == .sub) 0 else 2 } }, .any } };
+                return g.list(&.{
+                    .{ .set = .{ 2, .{ .v = 0 } } },
+                    .{ .over = .{ op, 2, .{ .v = 1 } } },
+                    if (g.r.boolean()) check else .{ .when = .{ coin, try g.list(&.{ if (g.r.boolean()) check else then, check }), &.{} } },
+                    then,
+                });
+            },
             // a less a base picked by which case it is in.
             else => {
                 if (!same or t.bits < 3) return more;
@@ -1353,7 +1399,11 @@ pub const Random = struct {
                 g.sites += 1;
                 return .{ .mul = .{ v, .{ .k = g.small(t) }, .any } };
             },
-            7 => return .{ .add_wrap = .{ v, .{ .k = g.small(t) } } },
+            7 => {
+                if (g.r.boolean()) return .{ .add_wrap = .{ v, .{ .k = g.small(t) } } };
+                g.overs += 1;
+                return .{ .over = .{ if (g.r.boolean()) .add else .sub, v, g.expr(t) } };
+            },
             8, 9 => if (site) {
                 g.sites += 1;
                 return .{ .at = .{ if (t.signed) .{ .k = 1 } else g.expr(t), .any } };
@@ -1439,6 +1489,7 @@ pub const Random = struct {
     fn cond(g: *Random) Cond {
         const v = g.r.uintLessThan(u8, 4);
         const t = g.types[v];
+        if (g.overs != 0 and g.r.uintLessThan(u8, 3) == 0) return .{ .op = if (g.r.boolean()) .over else .fits };
         if (t.bits != 64 and g.r.uintLessThan(u8, 6) == 0) return .{ .op = if (g.r.boolean()) .eq else .ne, .a = val(v), .b = num(g.r.intRangeAtMost(i64, t.min(), t.max())), .tags = true };
         const c: Cond = .{ .op = switch (g.r.uintLessThan(u8, 7)) {
             0, 1, 2 => .lt,

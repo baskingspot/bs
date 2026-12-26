@@ -2310,6 +2310,9 @@ user branches are coverage points and are only learned from.
   at that `br`. Knowledge that holds only where an instruction ran (an
   overflow operation's `exact`, read through the term of a later equal
   one) so never reaches a path where it did not.
+  `exact` itself is set only by a check that follows its operation with
+  no branch between, as Sema's do, and not in the check's failing side: a
+  program may test the bit of `@subWithOverflow` anywhere.
 - **Facts.** A branch's condition (a compare, `not`, the `and` of two
   in its true side, the `or` of two in its false side) holds in the
   side it leads to, negated in the other. A `switch` case whose items are

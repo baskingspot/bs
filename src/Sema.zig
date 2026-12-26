@@ -25591,13 +25591,17 @@ const ProvePrograms = struct {
     programs: []const prove_programs.Program,
     sites: []const []const prove_programs.Site,
     scratch: prove.Scratch = .{},
+    /// Whether `forward` runs first, as in `Emit`: a value stored to a field
+    /// is then read there by its name.
+    forwards: bool,
+    words: std.ArrayList(u32) = .empty,
     /// Checks never seen to fail, and those of them proven.
     safe: usize = 0,
     proven: usize = 0,
     seen: usize = 0,
     wrong: usize = 0,
 
-    fn check(programs: []const prove_programs.Program) !ProvePrograms {
+    fn check(programs: []const prove_programs.Program, forwards: bool) !ProvePrograms {
         const gpa = testing.allocator;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
@@ -25610,8 +25614,9 @@ const ProvePrograms = struct {
             of.* = try prove_programs.render(p, try arena.print("case{d}", .{i}), &source.writer, buf);
         }
         var errors: Io.Writer.Allocating = .init(arena);
-        var self: ProvePrograms = .{ .programs = programs, .sites = sites };
+        var self: ProvePrograms = .{ .programs = programs, .sites = sites, .forwards = forwards };
         defer self.scratch.deinit(gpa);
+        defer self.words.deinit(gpa);
         try testAnalyzeWithSink(source.written(), &self, &errors.writer);
         if (errors.written().len != 0) print("{s}\n", .{source.written()});
         try testing.expectEqualStrings("", errors.written());
@@ -25632,6 +25637,7 @@ const ProvePrograms = struct {
         var left = before;
         var line: u32 = 0;
         remaining(ir, ir.mainBody(), &line, sites, &before);
+        if (self.forwards) _ = try forward.run(testing.allocator, &z.ip, ir, &self.words);
         _ = try prove.run(testing.allocator, &z.ip, ir, &self.scratch, false);
         remaining(ir, ir.mainBody(), &line, sites, &left);
         var failed: [prove_programs.max_sites]bool = undefined;
@@ -25692,13 +25698,13 @@ const ProvePrograms = struct {
 };
 
 test "prove: each rule removes its checks and keeps those it nearly applies to" {
-    _ = try ProvePrograms.check(&prove_programs.named);
+    _ = try ProvePrograms.check(&prove_programs.named, false);
 }
 
 test "prove: what holds of locals holds of fields until a write that may be to them" {
-    inline for (.{ .any, .param, .own }) |root| _ = try ProvePrograms.check(&prove_programs.fieldsOf(root));
+    inline for (.{ .any, .param, .own }) |root| _ = try ProvePrograms.check(&prove_programs.fieldsOf(root), true);
     var buf: [2 * prove_programs.named.len]prove_programs.Program = undefined;
-    _ = try ProvePrograms.check(prove_programs.inFields(&buf));
+    _ = try ProvePrograms.check(prove_programs.inFields(&buf), false);
 }
 
 test "prove: random programs' checks agree with running them" {
@@ -25709,7 +25715,7 @@ test "prove: random programs' checks agree with running them" {
     var random: prove_programs.Random = .{ .r = rng.random(), .arena = arena_state.allocator() };
     const programs = try arena_state.allocator().alloc(prove_programs.Program, 400);
     for (programs) |*p| p.* = try random.program();
-    const r: ProvePrograms = try .check(programs);
+    const r: ProvePrograms = try .check(programs, true);
     // Enough are proven that a wrong rule would show.
     try testing.expect(r.proven * 3 > r.safe);
 }

@@ -5,12 +5,18 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Changed
+
+- On x86_64, `@sqrt`, `@floatFromInt` and a cast between `f32` and `f64` no longer wait for the loop iteration before. A loop that converts an array of `u32` to `f64` runs 3 times as fast.
+- On x86_64 CPUs with SSE4.1, `@floor`, `@ceil` and `@trunc` of `f32` and `f64` are one instruction, not a call. A loop over them runs 5 times as fast.
+
 ### Fixed
 
 - `if (c) .{ .a = x } else null`, `orelse` and other places that join a struct literal of run-time values without a type with `null`, an error or the same literal compile again. bs 0.2.1 and 0.2.2 refused them with `expected type '?struct { u32 }'`.
 - A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.
 - `@import` and `@embedFile` take a path that leaves the module's directory and comes back, such as `../src/a.zig`, and an absolute one inside it. In `/`, bs also refused every ZON import and embedded file.
 - Errors name files without a leading `/` when bs runs in `/`, as in a container.
+- A bounds or overflow check stays when the overflow bit it depends on was tested on only one path. After `p.v, p.o = @subWithOverflow(a, b); if (c) assert(p.o == 0);`, bs took `a - b` as not wrapped also where `c` was false, and `buf[p.v]` read past the end of `buf` without a panic.
 - A loop that waits for another thread, as in `while (true) if (s.ready.load(.acquire)) return s.data;`, reads `s.data` after the wait. When the function had read another field of `s` before the loop, bs read `s.data` before it too and returned the old value.
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.
 - On x86_64, C functions get and return a union or struct of up to 16 bytes with a nested `long double` where C has it. bs put one such as `union { struct { long a; bool b; }; union { long double x; short y; }; }` in registers instead of memory.
@@ -35,11 +41,6 @@ Changes a user of bs notices, newest first, in the
 - After you take a function away and put it back, later builds no longer compile the functions that call it each time.
 - An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
 - bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
-
-### Changed
-
-- On x86_64, `@sqrt`, `@floatFromInt` and a cast between `f32` and `f64` no longer wait for the loop iteration before. A loop that converts an array of `u32` to `f64` runs 3 times as fast.
-- On x86_64 CPUs with SSE4.1, `@floor`, `@ceil` and `@trunc` of `f32` and `f64` are one instruction, not a call. A loop over them runs 5 times as fast.
 
 ## [0.2.2] - 2026-12-25
 

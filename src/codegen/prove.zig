@@ -77,7 +77,7 @@ pub const Scratch = struct {
     /// before), since what the variable holds changes after.
     loads: std.ArrayList(Term) = .empty,
     /// Additions known not to wrap: overflow operations whose check the
-    /// walk passed (`markChecked`), and the value reads `wrap` made
+    /// walk passed (`checkedOp`), and the value reads `wrap` made
     /// wrapping operations.
     exact: std.bit_set.Dynamic = .{},
     /// The loops walked with candidate facts at their start
@@ -747,6 +747,9 @@ const Walker = struct {
     stats: Stats = .{},
     /// The overflow operation of the overflow check `decide` decided.
     checked_op: ?Inst.Index = null,
+    /// The overflow operation walked last, while nothing after it branched
+    /// yet: a branch here runs wherever the operation did.
+    fresh: ?Inst.Index = null,
     /// `step`'s count, and how deep in `assume` and `decide` it is.
     steps: u32 = 0,
     nest: u32 = 0,
@@ -874,6 +877,12 @@ const Walker = struct {
         const data = ir.instructions.items(.data)[ii];
         s.order.items[ii] = w.seq;
         w.seq += 1;
+        const fresh = w.fresh;
+        switch (ir.instructions.items(.tag)[ii]) {
+            .add_with_overflow, .sub_with_overflow, .mul_with_overflow => w.fresh = inst,
+            .cond_br, .switch_br, .loop, .br, .repeat => w.fresh = null,
+            else => {},
+        }
         switch (ir.instructions.items(.tag)[ii]) {
             .alloc => switch (s.kind.items[ii]) {
                 .variable => {
@@ -1077,7 +1086,8 @@ const Walker = struct {
                 // learns its condition (and the negation), and the stores
                 // of the then side are forgotten before the else side.
                 if (check) w.stats.checks += 1;
-                if (check) w.markChecked(cond, isCold(ir, then_body));
+                const then_cold = isCold(ir, then_body);
+                const op = if (check) w.checkedOp(cond, then_cold, fresh) else null;
                 if (check) if (w.decide(cond)) |c| if (!isCold(ir, if (c) then_body else else_body)) {
                     // The check passes (never decided toward its failure).
                     w.stats.proven += 1;
@@ -1085,7 +1095,8 @@ const Walker = struct {
                         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => {},
                         else => w.stats.proven_other += 1,
                     }
-                    if (w.checked_op) |op| try w.wrap(op);
+                    if (w.checked_op) |o| try w.wrap(o, o == fresh);
+                    if (op) |o| s.exact.set(o);
                     try w.changing(ii);
                     ir.instructions.items(.data)[ii].pl_op.operand = .fromInterned(if (c) .bool_true else .bool_false);
                     return w.body(if (c) then_body else else_body);
@@ -1109,8 +1120,11 @@ const Walker = struct {
                 const clock = w.clock;
                 const log = s.vlog.items.len;
                 const nlen = s.nlog.items.len;
+                // Not in the failing side, which reads the wrapped value.
+                if (op) |o| s.exact.setValue(o, !then_cold);
                 try w.assume(cond, true);
                 try w.side(then_body);
+                if (op) |o| s.exact.setValue(o, then_cold);
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
                 // The other side does not see the stores of this one.
@@ -1119,6 +1133,7 @@ const Walker = struct {
                 w.writes = writes;
                 try w.assume(cond, false);
                 try w.side(else_body);
+                if (op) |o| s.exact.set(o);
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
                 w.mergeMem(clock);
@@ -3470,33 +3485,32 @@ const Walker = struct {
             try w.s.facts.append(w.gpa, .{ .op = .eq, .signed = false, .bits = 1, .a = c, .b = .konst(@intFromBool(truth)) });
     }
 
-    /// A check whose failing side (the then side if `then_cold`) is where
-    /// an overflow operation overflowed: past it, the operation's value
-    /// did not wrap.
-    fn markChecked(w: *Walker, cond: Inst.Ref, then_cold: bool) void {
+    /// The overflow operation that `cond` checks, of a branch whose failing
+    /// side (the then side if `then_cold`) is where it overflowed: past
+    /// it, the operation's value did not wrap. Only `fresh`, since a
+    /// program may read the bits of one after a branch, and then the
+    /// check says nothing of the paths around it.
+    fn checkedOp(w: *const Walker, cond: Inst.Ref, then_cold: bool, fresh: ?Inst.Index) ?u32 {
         const ir = w.ir;
-        const i = cond.toIndex() orelse return;
+        const op = fresh orelse return null;
+        const i = cond.toIndex() orelse return null;
         switch (ir.instructions.items(.tag)[@backingInt(i)]) {
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
-            else => return,
+            else => return null,
         }
-        const bit = ir.instructions.items(.data)[@backingInt(i)].bin_op.lhs.toIndex() orelse return;
-        if (ir.instructions.items(.tag)[@backingInt(bit)] != .struct_field_val) return;
+        const bit = ir.instructions.items(.data)[@backingInt(i)].bin_op.lhs.toIndex() orelse return null;
+        if (ir.instructions.items(.tag)[@backingInt(bit)] != .struct_field_val) return null;
         const sf = ir.extraData(Ir.StructField, ir.instructions.items(.data)[@backingInt(bit)].ty_pl.payload).data;
-        if (sf.index != 1) return;
-        const op = sf.operand.toIndex() orelse return;
-        switch (ir.instructions.items(.tag)[@backingInt(op)]) {
-            .add_with_overflow, .sub_with_overflow, .mul_with_overflow => {},
-            else => return,
-        }
-        const true_if_ovf = Ssa.ovfBitCmp(ir, w.ip, i, @backingInt(bit)) orelse return;
-        if (true_if_ovf == then_cold) w.s.exact.set(@backingInt(op));
+        if (sf.index != 1 or sf.operand != op.toRef()) return null;
+        const true_if_ovf = Ssa.ovfBitCmp(ir, w.ip, i, @backingInt(bit)) orelse return null;
+        return if (true_if_ovf == then_cold) @backingInt(op) else null;
     }
 
     /// An overflow operation proven not to overflow: its value field,
     /// which Sema reads right after it, becomes the wrapping operation, so
-    /// the overflow bit is not computed.
-    fn wrap(w: *Walker, op: Inst.Index) Allocator.Error!void {
+    /// the overflow bit is not computed. With `always`, it was proven for
+    /// every path the operation runs on.
+    fn wrap(w: *Walker, op: Inst.Index, always: bool) Allocator.Error!void {
         const ir = w.ir;
         const next = @backingInt(op) + 1;
         if (next >= ir.instructions.len or ir.instructions.items(.tag)[next] != .struct_field_val) return;
@@ -3510,7 +3524,7 @@ const Walker = struct {
             else => .mul_wrap,
         };
         ir.instructions.items(.data)[next] = .{ .bin_op = .{ .lhs = bin.lhs, .rhs = bin.rhs } };
-        w.s.exact.set(next);
+        if (always) w.s.exact.set(next);
     }
 
     /// Whether the facts decide condition `cond`.
