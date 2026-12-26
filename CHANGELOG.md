@@ -105,6 +105,7 @@ Changes a user of bs notices, newest first, in the
 - `bs build-obj`, `build-lib` and `build-exe` take the Zig library's `std.zig` as the root file, as `zig build std-docs` in Zig's source tree does. They said that `std.zig` exists in modules `root` and `std`.
 - `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 - An `@import` of a file that does not exist no longer hides syntax errors, undeclared identifiers and unused variables of the files that do. bs named only the missing file, zig both.
+- Errors about an operand of a builtin such as `@memset`, `@sizeOf`, `@field`, `@max` or `@extern`, about the type of a local variable and about a missing `return` in an inlined or comptime call are at the operand, the type and the return type, as in zig. For `@memset(to, x)` with a wrong `x`, bs also proposed the fix `@intCast(@memset(to, x))`.
 
 ## [0.2.2] - 2026-12-25
 

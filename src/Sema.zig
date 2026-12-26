@@ -802,6 +802,9 @@ pub const Src = struct {
             .field_name => |off| {
                 const node = off.toAbsolute(src.base);
                 var buf: [1]Ast.Node.Index = undefined;
+                // `@field(a, "b")`.
+                var params_buf: [2]Ast.Node.Index = undefined;
+                if (tree.builtinCallParams(&params_buf, node)) |params| if (params.len == 2) return tree.nodeToSpan(params[1]);
                 const tok = switch (tree.nodeTag(node)) {
                     .field_access => tree.nodeData(node).node_and_token[1],
                     .call_one, .call_one_comma, .call, .call_comma => tree.lastToken(tree.fullCall(&buf, node).?.ast.fn_expr),
@@ -5304,12 +5307,12 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         // Memory.
         .alloc, .alloc_mut => blk: {
             const src = block.nodeSrc(data.un_node.src_node);
-            const ty = try sema.resolveType(block, src, data.un_node.operand);
+            const ty = try sema.resolveType(block, src.varTy(), data.un_node.operand);
             break :blk sema.analyzeAlloc(block, src, ty, tag == .alloc, false);
         },
         .alloc_comptime_mut => blk: {
             const src = block.nodeSrc(data.un_node.src_node);
-            const ty = try sema.resolveType(block, src, data.un_node.operand);
+            const ty = try sema.resolveType(block, src.varTy(), data.un_node.operand);
             break :blk sema.analyzeAlloc(block, src, ty, false, true);
         },
         .alloc_inferred, .alloc_inferred_mut => sema.allocInferred(block, tag == .alloc_inferred, false),
@@ -5430,7 +5433,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         .field_ptr_named, .field_ptr_named_load => blk: {
             const extra = sema.code.extraData(Zir.Inst.FieldNamed, data.pl_node.payload_index).data;
             const src = block.nodeSrc(data.pl_node.src_node);
-            const name = try sema.resolveConstString(block, src, sema.resolveInst(extra.field_name));
+            const name = try sema.resolveConstString(block, sema.callArgSrc(src, false, 1), sema.resolveInst(extra.field_name));
             const lhs = sema.resolveInst(extra.lhs);
             break :blk if (tag == .field_ptr_named) sema.fieldPtr(block, src, lhs, name) else sema.fieldPtrLoad(block, src, lhs, name);
         },
@@ -5911,13 +5914,13 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         .has_field => blk: {
             const extra = sema.code.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
             const src = block.nodeSrc(data.pl_node.src_node);
-            const ty = try sema.resolveType(block, src, extra.lhs);
-            const name = try sema.resolveConstString(block, src, sema.resolveInst(extra.rhs));
+            const ty_src = sema.callArgSrc(src, false, 0);
+            const ty = try sema.resolveType(block, ty_src, extra.lhs);
+            const name = try sema.resolveConstString(block, sema.callArgSrc(src, false, 1), sema.resolveInst(extra.rhs));
             const ip = sema.ip;
             const prev_reason = sema.dep_reason;
             sema.dep_reason = .field_queried;
             defer sema.dep_reason = prev_reason;
-            const ty_src = sema.callArgSrc(src, false, 0);
             break :blk .fromInterned(boolValue(switch (ip.indexToKey(ty)) {
                 .struct_type => has: {
                     try sema.resolveStructFields(block, ty_src, ty);
@@ -6028,7 +6031,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 }
                 break :blk ref;
             }
-            const ty = try sema.resolveType(block, src, @fromBackingInt(sema.code.extra[extra.end]));
+            const ty = try sema.resolveType(block, src.varTy(), @fromBackingInt(sema.code.extra[extra.end]));
             const ptr = try sema.analyzeAlloc(block, src, ty, small.is_const, small.is_comptime);
             if (alignment != 0) {
                 try sema.resolveLayout(block, src, ty);
@@ -6183,15 +6186,19 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (Type.class(sema.ip, ptr_ty) != .pointer and !(Type.class(sema.ip, ptr_ty) == .optional and Type.class(sema.ip, Type.childType(sema.ip, ptr_ty)) == .pointer))
                 return sema.fail(block, sema.callArgSrc(src, false, 0), "expected pointer type, found '{f}'", .{sema.fmtType(sema.typeOf(ptr))});
             const opts_ty = try sema.analyzeAsType(block, src, try sema.stdLangDecl(block, src, "PrefetchOptions"));
-            _ = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, opts_ty, sema.resolveInst(extra.rhs), src), "prefetch options must be comptime-known");
+            const opts_src = sema.callArgSrc(src, false, 1);
+            _ = try sema.resolveConstDefinedValue(block, opts_src, try sema.coerce(block, opts_ty, sema.resolveInst(extra.rhs), opts_src), "prefetch options must be comptime-known");
             break :blk .void_value;
         },
         // Optimized float mode only licenses an optimizer; without one, as
         // in upstream's Debug backends, float operations are the same.
         .set_float_mode => blk: {
             const extra = sema.code.extraData(Zir.Inst.UnNode, ext.operand).data;
-            const mode = try sema.resolveConstDefinedValue(block, sema.callArgSrc(block.nodeSrc(extra.node), false, 0), sema.resolveInst(extra.operand), "operand to '@setFloatMode' must be comptime-known");
-            if (sema.ip.keyTag(mode) == .enum_tag) block.float_optimized = std.mem.eql(u8, sema.enumTagName(mode) orelse "", "optimized");
+            const src = block.nodeSrc(extra.node);
+            const operand_src = sema.callArgSrc(src, false, 0);
+            const operand = try sema.coerce(block, try sema.stdLangType(block, src, "FloatMode"), sema.resolveInst(extra.operand), operand_src);
+            const mode = try sema.resolveConstDefinedValue(block, operand_src, operand, "operand to '@setFloatMode' must be comptime-known");
+            block.float_optimized = std.mem.eql(u8, sema.enumTagName(mode).?, "optimized");
             break :blk .void_value;
         },
         .reify_pointer_sentinel_ty => blk: {
@@ -7451,12 +7458,13 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     const ext = sema.code.instructions.items(.data)[@backingInt(inst)].extended;
     const extra = sema.code.extraData(Zir.Inst.BinNode, ext.operand).data;
     const src = block.nodeSrc(extra.node);
-    var ty = try sema.resolveType(block, src, extra.lhs);
+    const ty_src = sema.callArgSrc(src, false, 0);
+    const options_src = sema.callArgSrc(src, false, 1);
+    var ty = try sema.resolveType(block, ty_src, extra.lhs);
     const ptr_ty = if (Type.class(ip, ty) == .optional) Type.childType(ip, ty) else ty;
-    if (Type.class(ip, ptr_ty) != .pointer or Type.isSlice(ip, ptr_ty)) return sema.fail(block, src, "expected (optional) pointer", .{});
+    if (Type.class(ip, ptr_ty) != .pointer or Type.isSlice(ip, ptr_ty)) return sema.fail(block, ty_src, "expected (optional) pointer", .{});
     // As upstream: the symbol's type is extern-compatible, and a function
     // is reached through a const pointer.
-    const ty_src = sema.callArgSrc(src, false, 0);
     const elem_ty = Type.ptrInfo(ip, ptr_ty).child;
     try sema.resolveLayout(block, ty_src, elem_ty);
     const not_extern = !sema.validateExtern(elem_ty, .other);
@@ -7470,7 +7478,7 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
         return err;
     }
     const options_ty = try sema.stdLangType(block, src, "ExternOptions");
-    const options = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, options_ty, sema.resolveInst(extra.rhs), src), "extern options must be comptime-known");
+    const options = try sema.resolveConstDefinedValue(block, options_src, try sema.coerce(block, options_ty, sema.resolveInst(extra.rhs), options_src), "extern options must be comptime-known");
     const info = ip.structInfo(options_ty);
     const name = try sema.resolveConstString(block, src, .fromInterned(try sema.fieldValue(options, info.fieldIndex(ip, "name").?)));
     const linkage = try sema.fieldValue(options, info.fieldIndex(ip, "linkage").?);
@@ -7883,8 +7891,8 @@ fn fieldParentPtr(sema: *Sema, block: *Block, op: PtrCast, extra: Zir.Inst.Field
         return sema.fail(block, src, "expected single pointer type, found '{f}'", .{sema.fmtType(dest_ty)});
     const dest = Type.ptrInfo(ip, dest_ty);
     const parent_ty = dest.child;
-    const name = try sema.resolveConstString(block, src, sema.resolveInst(extra.field_name));
     const name_src = sema.callArgSrc(src, false, 0);
+    const name = try sema.resolveConstString(block, name_src, sema.resolveInst(extra.field_name));
     try sema.resolveLayout(block, src, parent_ty);
     const field_index: u32 = switch (ip.indexToKey(parent_ty)) {
         .struct_type => try sema.structFieldIndex(block, name_src, parent_ty, name),
@@ -11974,12 +11982,13 @@ fn analyzeBitNot(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileErro
 }
 
 fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Extended, uncasted_lhs: Ref, uncasted_rhs: Ref) CompileError!Ref {
+    try sema.checkVectorizable(block, src, sema.typeOf(uncasted_lhs), sema.typeOf(uncasted_rhs), src.operandSrc(0), src.operandSrc(1));
     const ty = try sema.resolvePeerTypesAt(block, src, &.{ uncasted_lhs, uncasted_rhs }, &.{ src.operandSrc(0), src.operandSrc(1) });
     if (sema.vectorLen(ty)) |len| if (Type.class(sema.ip, Type.childType(sema.ip, ty)) == .int)
-        return sema.vectorOverflow(block, src, op, len, ty, try sema.coerce(block, ty, uncasted_lhs, src), try sema.coerce(block, ty, uncasted_rhs, src));
+        return sema.vectorOverflow(block, src, op, len, ty, try sema.coerce(block, ty, uncasted_lhs, src.operandSrc(0)), try sema.coerce(block, ty, uncasted_rhs, src.operandSrc(1)));
     if (Type.class(sema.ip, ty) != .int) return sema.fail(block, src, "expected integer type, found '{f}'", .{sema.fmtType(ty)});
-    const lhs = try sema.coerce(block, ty, uncasted_lhs, src);
-    const rhs = try sema.coerce(block, ty, uncasted_rhs, src);
+    const lhs = try sema.coerce(block, ty, uncasted_lhs, src.operandSrc(0));
+    const rhs = try sema.coerce(block, ty, uncasted_rhs, src.operandSrc(1));
     const tuple_ty = try sema.overflowTupleType(ty);
     // As upstream: with a known 0 (or, multiplying, 1), one operand is the
     // result, whatever it is, and nothing overflows.
@@ -12028,13 +12037,14 @@ fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Ext
 /// that differ from the result's sign.
 fn analyzeShlWithOverflow(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_rhs: Ref) CompileError!Ref {
     const ip = sema.ip;
+    try sema.checkVectorizable(block, src, sema.typeOf(lhs), sema.typeOf(uncasted_rhs), src.operandSrc(0), src.operandSrc(1));
     const ty = sema.typeOf(lhs);
     if (sema.vectorLen(ty)) |len| if (Type.class(ip, Type.childType(ip, ty)) == .int)
         return sema.vectorOverflow(block, src, .shl_with_overflow, len, ty, lhs, uncasted_rhs);
     if (Type.class(ip, ty) != .int) return sema.fail(block, src, "expected integer type, found '{f}'", .{sema.fmtType(ty)});
     const info = Type.intInfo(ip, ty);
     const shift_ty = try sema.intType(.unsigned, Type.log2IntBits(info.bits));
-    const rhs = try sema.coerce(block, shift_ty, uncasted_rhs, src);
+    const rhs = try sema.coerce(block, shift_ty, uncasted_rhs, src.operandSrc(1));
     const tuple_ty = try sema.overflowTupleType(ty);
     const rv = sema.resolveValue(rhs);
     if (rv) |v| if (!sema.isUndef(v) and ip.intValue(u64, v).? > 0 and ip.intValue(u64, v).? >= info.bits)
@@ -12388,7 +12398,7 @@ fn analyzeMinMax(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operan
         if (c != .int and c != .comptime_int and c != .float and c != .comptime_float)
             return sema.fail(block, sema.callArgSrc(src, false, i), "expected number, found '{f}'", .{sema.fmtType(ty)});
         const len = sema.vectorLen(ty);
-        if ((len == null) != (vector_len == null)) return sema.fail(block, src, "expected vector, found '{f}'", .{sema.fmtType(if (len == null) ty else first_ty)});
+        if ((len == null) != (vector_len == null)) return sema.fail(block, sema.callArgSrc(src, false, if (len == null) i else 0), "expected vector, found '{f}'", .{sema.fmtType(if (len == null) ty else first_ty)});
         if (len != null and len.? != vector_len.?) return sema.fail(block, src, "expected vector of length '{d}', found '{f}'", .{ vector_len.?, sema.fmtType(ty) });
     }
     if (operands.len == 1) return operands[0];
@@ -12485,9 +12495,9 @@ fn analyzeMinMax(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operan
         if (all_known) return if (known_undef) .fromInterned(try sema.undefValue(result_ty)) else cur;
     }
     // Then the runtime-known ones, in order.
-    for (operands) |o| {
+    for (operands, 0..) |o, i| {
         if (sema.resolveValue(o) != null) continue;
-        const x = try sema.coerce(block, inter_ty, o, src);
+        const x = try sema.coerce(block, inter_ty, o, sema.callArgSrc(src, false, i));
         if (known_undef) continue;
         cur = if (cur == .none) x else try sema.analyzeArithmetic(block, src, tag, cur, x);
     }
@@ -12699,8 +12709,8 @@ fn zirMulAdd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
     if (sema.vectorLen(ty)) |len| {
         if (Type.class(sema.ip, Type.childType(sema.ip, ty)) != .float)
             return sema.fail(block, src, "expected vector of floats or float type, found '{f}'", .{sema.fmtType(ty)});
-        const a = try sema.coerce(block, ty, sema.resolveInst(extra.mulend1), src);
-        const b = try sema.coerce(block, ty, sema.resolveInst(extra.mulend2), src);
+        const a = try sema.coerce(block, ty, sema.resolveInst(extra.mulend1), sema.callArgSrc(src, false, 1));
+        const b = try sema.coerce(block, ty, sema.resolveInst(extra.mulend2), sema.callArgSrc(src, false, 2));
         return sema.vectorMap(block, src, len, ty, &.{ a, b, addend }, struct {
             const Self = @This();
             fn call(_: Self, s: *Sema, blk: *Block, sr: Src, e: []const Ref) CompileError!Ref {
@@ -12716,8 +12726,8 @@ fn mulAdd(sema: *Sema, block: *Block, src: Src, mulend1: Ref, mulend2: Ref, adde
     const ty = sema.typeOf(addend);
     const class = Type.class(ip, ty);
     if (class != .float and class != .comptime_float) return sema.fail(block, src, "expected vector of floats or float type, found '{f}'", .{sema.fmtType(ty)});
-    const a = try sema.coerce(block, ty, mulend1, src);
-    const b = try sema.coerce(block, ty, mulend2, src);
+    const a = try sema.coerce(block, ty, mulend1, sema.callArgSrc(src, false, 1));
+    const b = try sema.coerce(block, ty, mulend2, sema.callArgSrc(src, false, 2));
     const av = sema.resolveValue(a);
     const bv = sema.resolveValue(b);
     const cv = sema.resolveValue(addend);
@@ -16136,9 +16146,10 @@ fn memRawPtr(sema: *Sema, block: *Block, ptr: Ref) CompileError!Ref {
 fn constSliceElems(sema: *Sema, block: *Block, src: Src, slice: Ref, reason: []const u8) CompileError![]Index {
     const ip = sema.ip;
     const v = try sema.resolveConstValue(block, src, slice, reason);
-    if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    if (sema.isUndef(v)) return sema.failUndefAt(block, src);
     const s = ip.keyPayload(.slice, v);
     const elems = try sema.arena.alloc(Index, @intCast(ip.intValue(u64, s.len).?));
+    if (sema.isUndef(s.ptr)) return sema.failUndefAt(block, src);
     for (elems, 0..) |*e, i| e.* = try sema.comptimeLoad(block, src, try sema.ptrElemPtrVal(s.ptr, i));
     return elems;
 }
@@ -16689,7 +16700,7 @@ fn zirMemset(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
     if (Type.ptrInfo(ip, sema.typeOf(dest)).flags.is_const) return sema.fail(block, sema.callArgSrc(src, false, 0), "cannot memset constant pointer", .{});
     if (d.len == .none) return sema.fail(block, src, "unknown @memset length", .{});
     try sema.resolveLayout(block, src, d.elem);
-    const elem = try sema.coerce(block, d.elem, sema.resolveInst(extra.rhs), src);
+    const elem = try sema.coerce(block, d.elem, sema.resolveInst(extra.rhs), sema.callArgSrc(src, false, 1));
     if (!Type.hasRuntimeBits(ip, d.elem) and !(try sema.isComptimeOnlyResolved(block, src, d.elem))) return .void_value;
     const len_val = sema.resolveValue(d.len);
     if (len_val != null and ip.intValue(u64, len_val.?).? == 0) return .void_value;
@@ -25192,7 +25203,7 @@ fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     const ip = sema.ip;
     const extra = sema.code.extraData(Zir.Inst.Select, extended.operand).data;
     const src = block.nodeSrc(extra.node);
-    const elem_ty = try sema.resolveType(block, src, extra.elem_type);
+    const elem_ty = try sema.resolveType(block, sema.callArgSrc(src, false, 0), extra.elem_type);
     const uncasted_pred = sema.resolveInst(extra.pred);
     const len: u32 = switch (ip.indexToKey(sema.typeOf(uncasted_pred))) {
         .vector_type => |v| v.len,
@@ -25233,7 +25244,7 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.Shuffle, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const elem_ty = try sema.resolveType(block, src, extra.elem_type);
+    const elem_ty = try sema.resolveType(block, sema.callArgSrc(src, false, 0), extra.elem_type);
     const mask_val = try sema.resolveConstValue(block, sema.callArgSrc(src, false, 3), sema.resolveInst(extra.mask), "'@shuffle' mask must be comptime-known");
     const mask_ty = ip.typeOf(mask_val);
     const mask_len: u32 = switch (ip.indexToKey(mask_ty)) {
