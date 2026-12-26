@@ -5579,263 +5579,76 @@ shares nothing across projects and ties the file format to in-memory layout.
 ## Parallelism
 
 - Frontend: files lower in parallel (see Frontend above).
+- Sema runs on one thread. CodeGen runs on a pool behind it ("Parallel
+  function bodies").
 - The cache records a build alongside the link, on every core (see
   "Integration").
 - Linking is parallel within the linker.
-- CodeGen runs on a pool behind one Sema thread (step 1 below); step 2
-  below, designed, makes Sema parallel too.
 
-### Where a cold build's time goes (measured 2026-11-03)
+### Where a cold build's time goes
 
 `BS_TIMING=1` prints wall time per stage. `BS_UNIT_TIMING=n` prints the
 n analysis units that took longest, each without the units it analyzed in
-turn (timed from `Sema.create` to `Sema.destroy`). CodeGen runs inside
-`Zcu.analyzeAll` (Emit times `CodeGen.generate`); "Sema" is the rest of
-`analyzeAll`. (The table predates parallel CodeGen: since then "CodeGen"
-is the Sema thread's time waiting for and merging the workers' output,
-and with `BS_THREADS=1` the same as before.) "Record" is the wait for the cache after the link. ReleaseFast
-bs, 4-core orb, page cache warm; "ZIR warm" means std's ZIR was in the
-global cache but the compilation's directory was empty.
+turn (timed from `Sema.create` to `Sema.destroy`). "Sema" is
+`Zcu.analyzeAll` without "codegen", which is the Sema thread's time waiting
+for and merging the workers' output, or with `BS_THREADS=1` the CodeGen
+itself. "Record" is the wait for the cache after the link.
 
-| Program | Frontend | Sema | CodeGen | Emit | Link | Record | Total in bs |
-|---|---|---|---|---|---|---|---|
-| hello (std), ZIR warm | 4.8–5.0 | 114–119 | 41–43 | 1.1 | 3.2–3.7 | 10.5–14 | 175–183 ms |
-| hello (std), all cold | 173–196 | 150–163 | 45–50 | 1.1–1.2 | 3.5–3.9 | 12–13 | 389–419 ms |
-| behavior/floatop.zig (test mode), ZIR warm | 6.6–11 | 74–77 | 9.3–9.5 | 0.4 | 1.1 | 3.1–3.7 | 96–102 ms |
-| behavior/floatop.zig, all cold | 179–221 | 104–112 | 8.8–11 | 0.5 | 1.1–1.3 | 3.8–4.7 | 298–351 ms |
-| generated, 20k functions, 24.5k atoms (std-free) | 165–203 | 289–316 | 160–179 | 4.6–5.3 | 8.4–12 | 65–79 | 696–753 ms |
-| behavior/x86_64/binary.zig, ZIR warm | 33 | 6222 | 3753 | 0.3 | 330–690 | 230–490 | 10.8 s |
+The Sema thread is the critical path of a cold build: 94% of the zig
+workload's 8.9 s was function bodies with CodeGen on workers. Nearly all of
+Sema is function bodies, spread over a long tail of units, so whole-build
+costs matter more than any unit. The frontend is the largest cold stage of a
+small program: std's 560
+files lower in parallel, but a single file is lowered on one thread. With
+nothing cached on a 4-core orb (2026-12-24, ReleaseFast), hello takes 0.51 s,
+zls 2.1 s and zwasm 2.3 s, where zig 0.17.1's Debug takes 9.2 s for zwasm.
+bench/README.md has the benchmarks.
 
-- Function bodies are nearly all of Sema. The bodies analyzed from
-  `analyzeAll`'s queue loop, including the declarations and the nested
-  bodies (inferred error sets) they reach, are 128 of 132 ms of Sema on
-  hello (1660 bodies), 76 of 81 on floatop (507), 327 of 352 on the
-  generated program (19.6k), and 6.05 of 6.22 s on binary.zig. On
-  binary.zig only 545 of its 117k function instances come from the queue;
-  the rest are analyzed nested, when a caller needs their inferred error
-  set.
-- CodeGen is 26–37% of Sema plus CodeGen everywhere but floatop (11%).
-- The frontend is the largest cold stage for small programs: std's 560
-  files lower in parallel, but they are lowered and written to the cache
-  once. On the generated program it is one 20k-function file, which
-  AstGen lowers on one thread (165–200 ms), as upstream does.
-- For scale: upstream `zig build-exe` takes 383–418 ms for hello with a
-  warm global cache, and 1.64–1.73 s for the generated program (6.1 s
-  with an empty global cache, which builds compiler_rt).
+Sema's speed rests on these choices:
 
-So the target is Sema's function bodies plus CodeGen: 155 of 180 ms on
-hello with ZIR warm, 470 of 720 ms on the generated program, and 10 of 10.8 s
-on binary.zig.
-
-### What cold builds of real programs cost (measured 2026-12-24)
-
-Wall ms, medians of 5 on a 4-core orb, before and after the evaluator's
-unboxed integers, the IR passes on the CodeGen workers, error locations
-found only for errors, and the parallel record. "Local" has an empty
-local cache, a warm global one and no donor.
-
-| Program | Cold | Local |
-|---|---|---|
-| hello | 489 → 514 | 238 → 200 |
-| zf | 730 → 723 | 401 → 332 |
-| vaxis | 800 → 654 | 392 → 374 |
-| zls | 2147 → 2058 | 1523 → 1337 |
-| zx | 4217 → 3367 | 2903 → 2390 |
-| zwasm | 2842 → 2322 | 2055 → 1564 |
-| revo | 3602 → 2898 | 2182 → 1726 |
-
-Edit builds (40 to 75 ms for the last four) and warm ones (2 to 4 ms) did
-not change. Zig 0.17.1's Debug takes 9163 ms cold for zwasm and 8128 for
-revo. The one Sema thread is now the critical path of every one of these,
-with a flat profile.
-
-### Sema on upstream's compiler (measured 2026-11-03)
-
-bench.py's `zig` workload (upstream's src/main.zig without LLVM) is the
-largest program bs builds: 144 k units, of which 80 k are function bodies
-(6.9 s of 9.1 s of Sema, `BS_UNIT_TIMING=0`) and 51 k declarations
-(2.0 s). One declaration, x86_64 `Lower.zig`'s `mnemonic_table`, took
-1.1 s; the next largest units are 0.1–0.2 s (x86_64 CodeGen's 170 k-line
-`genBody`, `Encoding.mnemonic_to_encodings_map`, aarch64's instruction
-tables, std.meta.stringToEnum's comptime maps for large enums). The rest
-is a long tail, so whole-build costs matter more than any unit.
-
-Callgrind over the whole build (ReleaseFast `-Dcpu=x86_64_v3`, against
-origin/main 8cb47a5): 78.2 G → 62.8 G instructions (−20%). Wall time
-(ReleaseFast native, 3 runs): Sema 9.5–9.8 → 7.3–7.8 s. What changed:
-
-- `InternPool.get` hashed every lookup with the 128-bit stable hash (6.5 G,
-  8%); lookups now use `lookupHash` (see "InternPool"), and get fell from
-  13.5 G to 6.5 G inclusive.
-- `@typeInfo` was 52 k evaluations at 100 k instructions each (5.2 G); it
-  is memoized now (see "Comptime").
-- `mnemonic_table` (9.5 → 4.5 G for that unit alone): `@hasField` on a
-  1500-tag enum compared bytes against every tag (2.2 G), and comptime
-  strings were concatenated, sliced and read element by element (3.7 G).
-- 64-bit comptime arithmetic and integer bounds no longer go through big
-  integers.
-
-libvaxis text_input 1.900 G → 1.770 G instructions (−6.9%); hello 872 M
-→ 805 M (−7.7%); behavior/x86_64/binary.zig 72.7 G → 69.6 G (−4.3%,
-under valgrind with `--aspace-minaddr`, see bench/README.md).
-
-What remains, by inclusive instructions on the zig workload:
-
-- CodeGen's constant lowering, not Sema: `Emit.uavKey` 10.3 G (16%), and
-  `Type.unionLayout` (3.7 G) and `Type.tupleLayout` (2.3 G, through
-  `Type.fieldOffset`) called from `CodeGen.lowerValue`, which recompute a
-  type's whole layout for each union constant or tuple field. Done: a
-  tagged union's layout records its tag and payload offsets in
-  `field_offsets`, so `unionLayout` reads them, and `lowerValue`
-  accumulates a tuple's offsets in one pass. The zig workload went from
-  76.4 G to 61.2 G instructions (−20%), wall time 11.50 → 10.96 s, with
-  identical output. `uavKey` is 3.8 G now (27 k constants lowered, about
-  140 values each); what remains is spread over `hasRuntimeBits` (0.9 G),
-  `abiSize` and key decodes.
-- `InternPool.indexToKey` 10 G self (15%): about 270 M decodes, many to
-  read one field or the tag of a type. Done in the next round (below).
-- Each unit's dependency set (`deps_set`): 1.2 G in its lookups and
-  growth.
-- Evaluator-shaped work: `mnemonic_table`'s remaining 0.6 s is a 100 k
-  iteration comptime loop of `++`, `@tagName` and `@hasField` that the
-  walker runs. OSR cannot take it over: in the lowered body the loop
-  counter is a run-time value, and `prefix ++ @tagName(tag) ++ suffix`
-  needs comptime-known operands because their lengths fix the result's
-  type (the outer loop also calls generic `std.mem.findScalar`, which
-  lowering refuses). Only an evaluator with value-dependent types could
-  run it; see the next round for the walker side. `stringToEnum`'s
-  comptime maps are similar.
-
-Next round (against origin/main 990d930, same measures): zig workload
-63.39 G → 51.39 G instructions (−18.9%; Sema wall time 7.2–8.8 → 6.1–7.1 s,
-noisy), libvaxis 1.781 G → 1.515 G (−14.9%), hello 809 M → 713 M
-(−12.0%), binary.zig 69.7 G → 62.6 G (−10.2%). What changed:
-
-- Typed reads (see "InternPool"): about 460 `indexToKey(x).tag` sites and
-  every switch that captures no payload now decode only what they read;
-  `structInfo` reads the info word alone. `indexToKey` fell from 16% to
-  about 3% of the zig workload; the rest is mostly `get`'s equality,
-  which now decodes only the matching payload.
-- `unwrapIndex`, under every item read, computed its shift and branched
-  on the thread count; both are precomputed now.
-- `refersToComptimeAlloc` (every argument of every comptime call) caches
-  its answer per aggregate value: libvaxis passes uucode's tables again
-  and again.
-- On the `mnemonic_table` loop (a 1500-tag repro: 530 → 379 M
-  instructions): an enum tag's index tries its value as the index before
-  scanning the tags, and `@hasField`/`@field` read a constant byte array's
-  name without coercing and loading it. What remains is the walker's
-  per-operation interning (`InternPool.get` is 40% of the loop).
-
-Interning round (against origin/main 9a99323, same measures): zig
-workload 51.61 G → 48.67 G instructions (−5.7%), libvaxis 1.508 G →
-1.443 G (−4.3%), hello 707 M → 683 M (−3.4%), binary.zig 64.67 G →
-63.22 G (−2.2%), the `mnemonic_table` repro 364 M → 323 M (−11%).
-`InternPool.get` fell from 12.4% to below 10% of the zig workload,
-inclusive:
-
-- The lookup hash mixes each key field as a word (see "InternPool"); it
-  cost about 108 instructions per lookup, mostly in buffering for wyhash.
-- Integer keys hit a per-thread direct-mapped cache in `get`.
-- Comparisons of a runtime integer with a comptime-known one (`i < n`)
-  interned the type's minimum and maximum to rule out the trivial cases;
-  64-bit types compare in `i128` now. Coercing a comptime-known integer
-  to another integer type, and `intFits`, skip big integers when the
-  value fits 64 bits.
-- `Sema.stringLiteral` keeps each literal's value (`Zcu.string_literals`);
-  the walker evaluated the same literals about a million times, four
-  interns each.
-- Inside a memoizable comptime call, a repeated dependency declaration
-  now stops at a direct-mapped cache, as outside one.
-
-What remains of interning is mostly new pointer values (`ptrElemPtrVal`,
-`fieldPtrAt`, `analyzeRef`, `elemPtrType`, `navRef`): about 1 M each on
-the zig workload, each a real new or reused value. Beyond that the
-walker's cost is spread thin; the next structural step is fewer
-intermediate values per operation, not cheaper ones.
-
-Dependency-set round (against origin/main 8990f04, same measures): zig
-workload 47.79 G → 46.30 G instructions (−3.1%), libvaxis 1.511 G →
-1.473 G (−2.5%); output identical. Declaring dependencies cost 2.9 G
-inclusive (about 9% of Sema): 15.6 M declarations, of which 8.5 M stopped
-at `dep_cache`, 2.7 M found the dependee already in `deps`, and 3.3 M were
-new. What changed:
-
-- Each unit grew its `deps_set` (and each memoizable call its `memo_pos`,
-  and `memoDeps` a scratch map) from empty: 366 k rehashing grows, 0.8 G.
-  Emptied maps now go back to a pool in the Zcu (`Zcu.dep_maps`, per
-  analysis thread once Sema is parallel) and keep their capacity; a map
-  grown past 4096 entries is freed instead, since clearing costs its
-  capacity.
-- `dep_cache` and `memo_dep_cache` have 256 entries instead of 64, which
-  halves the declarations that reach `deps` only to find their dependee.
-- `InternPool.getString` hashed its bytes twice (once for the shard), and
-  its map rehashed every string's bytes on growth. String map entries now
-  carry a 32-bit hash, as item entries carry `lookupHash`.
-
-Pointer and name round (against origin/main 40b29a8, same measures): zig
-workload 46.50 G → 45.44 G instructions (−2.3%), libvaxis 1.478 G →
-1.455 G (−1.6%); output identical. What changed, with each change's
-share on the zig workload:
-
-- Comptime loads through a pointer key (−0.46 G). Reading a field or an
-  element of a comptime-known aggregate (`a.f` through a pointer, `a[i]`
-  through an array or slice pointer, ZIR `elem_ptr_load`) built and
-  interned the field or element pointer only to load through it at once.
-  `loadField`, `loadElem` and `elemVal` now make its `InternPool.Ptr`
-  key, after the same checks `fieldPtr` and `elemPtr` make, and load
-  through the key (`comptimeLoadKey`, `mutLoadKey`). A load that would
-  need reinterpreting memory falls back to the pointer path, and so
-  does anything under the bytecode lowering (`sema.bc`), whose
-  dependency and memo records are left as they were.
-- `Sema.getString` keeps a 4096-entry direct-mapped cache in the Zcu
-  keyed by the address of the bytes and checked against the string
-  (−0.24 G): most names come from ZIR, and a unit interns the same few
-  over and over.
-- `navRef` keeps the pointer it made to a resolved, non-extern
-  declaration (`Zcu.nav_ptrs`, −0.29 G). The cache sits after
-  `ensureNavVal` and function queueing, so dependencies are unchanged.
-- Child blocks take their instruction list from a per-Sema pool and give
-  it back emptied (`Block.deinitInsts`, −0.06 G).
-- `analyzeRef` keeps the pointer it made to each comptime-known value
-  (`Zcu.uav_refs`) and `*const T` for each type (`Zcu.ref_ptr_types`):
-  code evaluated again and again references the same values (zig
-  workload −0.11 G, −0.24%). `resolveLayoutIfIdle` still runs on every
-  reference, so dependencies are unchanged.
-
-All three caches are written and read by Sema only, so CodeGen workers
-never see them; once Sema is parallel they become per analysis thread,
-as `Zcu.dep_maps` does. What remains of new pointer values is `analyzeRef`
-(about 0.9 M calls: ZIR `ref` and `++` operands) and `fieldPtrAt` for
-stores and real references (about 0.45 M); after those come
-`instantiate`, `foldArithmetic` and aggregate interning.
+- An intern lookup does not hash with the 128-bit stable hash (see
+  "InternPool"), and a read of an item decodes only what it needs
+  (`keyTag`, `keyPayload`, `structInfo`).
+- 64-bit comptime arithmetic, integer bounds and coercions do not go through
+  big integers.
+- Caches that only Sema reads and writes: each string literal's value
+  (`Zcu.string_literals`), the pointer to each resolved declaration
+  (`nav_ptrs`, read after `ensureNavVal` and function queueing, so
+  dependencies are unchanged) and to each comptime-known value
+  (`uav_refs`), `*const T` for each type (`ref_ptr_types`), and strings by
+  the address of their bytes (`Sema.getString`).
+- A comptime load through a field or element pointer (`loadField`,
+  `loadElem`, `elemVal`) makes the pointer's `InternPool.Ptr` key, after the
+  checks `fieldPtr` and `elemPtr` make, and loads through the key
+  (`comptimeLoadKey`, `mutLoadKey`), so it interns no pointer. A load that
+  would need reinterpreting memory takes the pointer path, and so does
+  anything under the bytecode lowering (`sema.bc`).
+- Emptied dependency maps go back to a pool (`Zcu.dep_maps`) and keep their
+  capacity, unless they grew past 4096 entries. Child blocks take their
+  instruction lists from a pool too.
 
 Measuring note: valgrind runs x87 arithmetic at 64-bit precision, so
 binaries a callgrind run emits can differ from native ones in `f80`
 constants that comptime computed (compiler_rt's `rem_pio2l`); compare
 outputs from native runs.
 
-### Parallel function bodies (designed 2026-11-03; step 1 built 2026-11-03)
+### Parallel function bodies
 
-Three steps, each useful alone, sharing one hook. Step 1 is built (below);
-steps 2 and 3 are designs.
-
-**Step 1: CodeGen on a pool, behind one Sema thread (built).** Sema stays
-serial and unchanged. `Zcu.analyzeAll` hands each function's IR, owned, to
+Sema is serial. `Zcu.analyzeAll` hands each function's IR, owned, to
 `Emit.functionOwned`, which queues it as a job for a pool of CodeGen
 workers (`Emit.Pool`), each generating into its own worker Emit: its own
 arena, atoms, debug entries, owners, content-atom uses, unit references,
 SSA scratch, constant memo, and content-atom set. `BS_THREADS=n` runs
 Sema plus n−1 workers (default: one per CPU); `BS_THREADS=1` generates
 each function on the Sema thread into the same worker Emit, with the
-same merge, which is the serial path for A/B runs. The output is
+same merge. The output is
 byte-identical for every n.
 
 - *Order.* Workers take jobs in hand-over order, so each worker's jobs are
   ascending. `Emit.mergeJobs` waits for every job handed over and moves
   each job's output into the main Emit in job order (`mergeOut`), as if
   the function had been generated right after its analysis: atoms with
-  their owners (which keeps the manifest's node order as it was), debug
+  their owners (which keeps the manifest's node order), debug
   entries renumbered, content uses, and
   unit references, whose effects (declarations to lower, error names,
   extern slots, the error name table) are applied as `navKey` and friends
@@ -5853,11 +5666,10 @@ byte-identical for every n.
   last Emit, `loads`, between `Emit.beginLoad` and `endLoad`, which
   queue its output as a job that is done already: workers skip it and the
   merge moves it into the main Emit in job order, as it does a worker's.
-  It used to merge first, which in a build that loads and analyzes in
-  turn generated nearly every analyzed function on the Sema thread
-  (`mergeJobs` runs the jobs not handed over yet): an eager replay of
-  another program's donor spent 70–90 ms in that tail, against 1–4 ms
-  cold, and lost to a build without the donor. A load with no function
+  Merging at each load instead made a build that loads and analyzes in
+  turn generate nearly every analyzed function on the Sema thread:
+  70–90 ms in an eager replay of
+  another program's donor. A load with no function
   waiting for CodeGen merges at once, since that merge waits for nothing
   and `loads` then never holds more than one window's atoms.
 - *What a worker must not change.* A worker reads the InternPool (items
@@ -5883,690 +5695,48 @@ byte-identical for every n.
   (`batch_len`) under one lock: waking a worker per function cost about
   as much as the CodeGen it moved (7 ms of hello's 150). A merge runs the
   jobs not handed over yet on the Sema thread, into its own Emit, while
-  the workers finish theirs: before loads were jobs, an edit build merged
-  after nearly every function it generated (the next loaded unit), and
-  waking a worker for each one made vaxis's edit-lib build 118 → 174 ms.
-- *Measured* (ReleaseFast bs, this orb: 4 vCPUs on 2 cores, default 3
-  workers, against origin/main b30a515 in the same session; bench.py
-  medians):
-
-  | Build | before | after |
-  |---|---:|---:|
-  | hello, cold-local | 234 ms | 186 ms |
-  | hello, cold | 483 ms | 429 ms |
-  | vaxis, cold-local | 549–561 ms | 485–493 ms |
-  | vaxis, cold | 716 ms | 677 ms |
-  | zig workload, cold | 13.73 s | 10.89 s |
-  | std tests (`bs test lib/std/std.zig --test-no-exec`, cache off) | 8.31 s | 7.22 s |
-  | vaxis, edit-root / edit-lib | 111 / 109–112 ms | 104 / 107–114 ms |
-
-  `BS_TIMING`: on hello the Sema thread spends 1.4 ms in CodeGen
-  instead of 74 ms; on the zig workload, Sema plus CodeGen goes from
-  11.5 s (8.65 + 2.89) to 8.7 s (CodeGen 45 ms). What is left is Sema
-  itself, which runs a few percent slower next to busy workers (std:
-  7.42 → 7.65 s), since two of the four vCPUs share its core. Peak RSS
-  grows by 4–5% (std 601 → 624 MB, zig workload 1232 → 1296 MB): each
+  the workers finish theirs.
+- *What it gained.* The zig workload's cold build went from 13.7 to 10.9 s
+  and hello's from 483 to 429 ms, for 4–5% more memory: each
   worker keeps its own SSA scratch and constant memo, and IR waits in
   the queue.
-- *ReleaseSafe.* std.start gives a ReleaseSafe program SafeAllocator over
+- *The allocator* (`src/Gpa.zig`). std.start gives a ReleaseSafe program
+  SafeAllocator over
   the page allocator, which reuses no memory: every freed bucket and
   large block (a job's IR, CodeGen's scratch) is unmapped, and with
   workers running, each unmap interrupts the other cores to flush their
   TLBs, while page faults and unmaps contend on the address space's
-  lock: munmap was a quarter of the samples. `main` therefore gives a
-  ReleaseSafe bs SafeAllocator over SmpAllocator, which keeps the
+  lock. bs therefore uses SafeAllocator over SmpAllocator in ReleaseSafe and
+  Debug, which keeps the
   double-free, mismatch and footer checks but lets freed memory be
-  reused; a write after free no longer faults. std's tests
-  (`BS_CACHE=off`, 4-core orb, two runs each), ReleaseSafe bs: one
-  thread 14.1–14.3 → 10.5 s, four threads 16.9–17.1 → 8.9–9.3 s, system
-  time at four threads 10.3–10.4 → 0.9 s, RSS unchanged (761 → 764 MB).
-  A ReleaseFast bs compiles the same allocator choice as before: one
-  thread 7.75–7.80 vs 7.78–8.26 s, four 6.73–6.83 vs 6.64–7.24 s (noise).
-- *Debug.* std.start's SafeAllocator also records a 7-frame stack trace
-  per allocation in Debug, which was three quarters of a Debug bs's
-  time (a link-input build 5.4 → 1.8 s), and `zig build test` runs a
-  Debug bs. `main` gives a Debug bs SafeAllocator over SmpAllocator, as
-  ReleaseSafe, without the traces. Over the page allocator, which it had
-  until 2026-12-24, a write after free faults at once; now SafeAllocator
+  reused; a write after free no longer faults, but SafeAllocator
   finds it when the memory's bucket is released, by the bytes it fills
-  freed memory with. The unmaps cost half of the wall time by then: a
-  Debug bs compiles test/programs/corpus in 4.6 s instead of 7.8 s, and
-  the build runner in 5.1 s instead of 10.7 s, system time 7.6 → 0.5 s.
+  freed memory with. A ReleaseSafe bs compiles std's tests in 9 s instead of
+  17 s with it, and a Debug one the build runner in 5.1 s instead of 10.7 s.
+  In Debug it also records no stack trace per allocation, which was three
+  quarters of a Debug bs's time.
   `BS_ALLOC_TRACES=<frames>` records the traces, to find where a leaked or
   doubly freed block came from, and takes the page allocator again.
 
-Step 1 orders output by hand-over, not by the node key sort below: with
-one Sema thread, hand-over order is deterministic and keeps the serial
-order byte for byte. Step 2, where hand-over order depends on timing,
-needs the sort.
-
-**Step 2: Sema of function bodies on a pool (designed 2026-11-03, for
-review; no code yet).** Workers analyze function bodies in parallel. Each
-body's CodeGen runs right after its Sema, on the same worker, while the
-IR is hot in cache. Whatever a body needs (a declaration's value, a
-type's field types, layout or defaults, a callee's inferred error set, a
-comptime call) is resolved on demand, as today, by the worker that needs
-it, through a claim on the unit (below). The coordinating thread keeps
-`analyzeAll`'s roots and the serial points. The output, the cache's
-records and every diagnostic must be the same for every thread count and
-every schedule. The design is in the paragraphs after step 3: units and
-claims, the logical stack and dependency loops, determinism, shared
-state, replay, the stages, and what stays serial. The expected gains
-follow here.
-
-**Step 2, expected gains.** Measured after step 1 (2026-11-03,
-ReleaseFast bs, cold, `BS_THREADS=4` on the 4-vCPU orb, with temporary
-timers around each `analyzeAll` category). "Bodies" is
-`Sema.analyzeFuncBody` together with the
-declarations and types resolved from inside it, which is the work step 2
-spreads over workers. "Serial" is everything else on the critical path:
-the frontend, comptime declarations and roots, compiler_rt resolution,
-hand-over, emit, link, and the cache record. "CodeGen" is the workers'
-summed CPU time.
-
-| workload | wall | bodies | serial | CodeGen (workers) |
-|---|---|---|---|---|
-| hello | 166 ms | 143 ms (86%) | 23 ms | 86 ms |
-| libvaxis text_input (cold-local) | 458 ms | 268 ms (59%) | 190 ms (frontend 135, record 30) | 102 ms |
-| zig workload | 8.85 s | 8.28 s (94%) | 0.57 s | 3.9 s |
-| std tests (`--test-no-exec`) | 7.46 s | 7.19 s (96%) | 0.27 s | 1.5 s |
-
-The Sema thread is busy for the whole wall time apart from the frontend,
-emit, link and the record, so with step 1 the pool keeps CodeGen off
-the critical path, and bodies are the critical path. If step 2 spreads
-bodies plus CodeGen perfectly over the effective capacity of this orb
-(2 physical cores with SMT, roughly 2.5 workers' worth; CodeGen runs
-15–30% slower per IR instruction at 4 threads than at 1), the bound is
-serial + (bodies + CodeGen) / 2.5: hello 166 → ~115 ms, libvaxis 458 →
-~340 ms, the zig workload 8.85 → ~5.4 s, std 7.46 → ~3.7 s. On 8 real
-cores the bound is hello ~50 ms, the zig workload ~2.1 s and std ~1.4 s.
-These are upper bounds: waits on units another worker holds, and
-contention on the InternPool, lower them.
-
-**Step 3: record each unit as it completes**, on the worker that finished
-it (below), so that `record`'s graph and store work overlap analysis and
-only numbering and the manifest write remain after the link.
-
-**Step 2, units and claims.** A unit is analyzed once, by whichever
-thread claims it first. Its state word is where threads synchronize. The
-words already exist as plain enums, and `ensure*` checks them and then
-sets them:
-
-| Unit | State today | Claim word in step 2 |
-|---|---|---|
-| Declaration value | `Nav.status`: unresolved, resolving, resolved, failed | the same field, atomic, in the Nav (per-tid arena, stable address) |
-| Field types and layout | `ContainerInfo.status`: none, field_types_wip, have_field_types, layout_wip, have_layout, failed | the same field, atomic, in the ContainerInfo |
-| Struct defaults | `ContainerInfo.defaults_status` | the same field, atomic |
-| Function body and its inferred error set | `Zcu.funcs`: queued, in_progress, done, failed | a sharded map from function to a state word in per-worker chunked storage, so map growth never moves a word |
-| A container's namespace | `createContainerType` checks `si.namespace` and then creates it | a namespace phase in the ContainerInfo, claimed the same way. The ContainerInfo a losing creator made before its lookup is dropped |
-| A declaration's nav | `Zcu.declNav` checks the `decls` slot for `.none` and then makes it | CAS on the slot from `.none` to the new NavIndex; a losing creator's nav is left unused |
-| A file's root type | `file_root_types` slot, create-once | CAS on the slot. The array grows only at serial points (compiler_rt file loads) |
-| `comptime` declarations | `comptime_decls` (only `.queued` is written) and `analyzeAll`'s cursor | unchanged: only the coordinator analyzes them, still through claims for what they reach |
-
-A word holds the phase (today's enum values) and, in a work-in-progress
-phase, the claiming worker. To claim, a thread CASes an idle phase to
-the matching work-in-progress phase with itself as owner, and analyzes
-the unit. It writes the result fields with plain stores, then stores the
-final phase with release semantics. A reader acquire-loads the word, so
-a done or failed unit costs one load, as now. Three orderings must be
-fixed first:
-- `setComptimeOnly` writes `comptime_only` after `status = .have_layout`.
-- The union analyzer stores `.have_layout` in two places; both must come
-  after its last result field.
-- `analyzeNavVal` writes `nav.ty` and `nav.alignment` before the value
-  resolves, for `navRef`. Prerequisite 1 below removes that partial read.
-
-Two Sema changes come before step 2. Both fix bugs today, and the Sema
-thread can land them on their own:
-1. *A `nav_ty` unit*, as upstream has. A declaration with a type
-   annotation resolves its type without its value, and `navRef` claims
-   only that unit. This removes the partial read of a resolving
-   declaration (and with it any "type known" bit), and makes legal
-   address-of cycles acyclic. A repro that fails today:
-   `const S = struct { p: *const anyopaque }; var x: S = .{ .p =
-   @ptrCast(&y) }; var y = &x;` with `export fn f() usize { return
-   @intFromPtr(&x); }` and `export fn g() usize { return @intFromPtr(&y);
-   }`. bs accepts it when f's export comes first and reports
-   "dependency loop detected" when g's comes first. Upstream accepts both.
-   It also removes a result difference: the partial path drops an
-   explicit alignment equal to the natural one, while the full path keeps
-   it, so `&x` got a different pointer type inside a cycle.
-2. *Function types resolve the field types of by-value parameter types*,
-   under a claim, as upstream's `comptimeOnlySema` does. They skip only a
-   type that is truly on the logical stack. Today `zirFunc`'s
-   function-type path calls `Type.isComptimeOnly` on unresolved parameter
-   types, and `Type.comptimeOnly` then reads `info.field_types` at status
-   `none` or `field_types_wip`. In parallel that is a data race. It is
-   also a bug now: with `const S = struct { t: type }; const F = fn (S)
-   void;`, `F == fn (S) void` is false in bs if F was interned before S's
-   fields resolved, and true upstream. All of the `comptimeOnly` cycles
-   measured below come from this site.
-
-`Type` queries then read only published phases. Stage A adds a checked
-build that asserts a ContainerInfo or Nav field is read only after its
-phase is published, or while the unit is held on the reader's logical
-stack.
-
-A thread that finds a unit in progress on another worker waits on the
-word (a futex wait on its value), after registering the wait (below).
-
-**Step 2, inferred error sets.** A caller that needs a callee's resolved
-set calls `ensureFuncIes`, which is a unit claim like the others: done,
-read the set; queued and unclaimed, claim it and analyze the body on
-this worker (today's nested analysis); in progress elsewhere, wait, with
-the cycle check. A body that needs its own set while analyzing itself is
-the recursion case that is a dependency loop today, and stays one
-(reported by the serial rerun below). `ready_irs` goes away. On
-binary.zig most bodies are reached this way, so work stealing must not
-assume bodies come from the queue: a nested body's CodeGen runs right
-after its Sema on the worker that claimed it.
-
-**Step 2, the logical stack and dependency loops.** Today "in progress"
-means "on my native stack", and code relies on that in these places:
-- `ensure*` returns `error.DependencyLoop`, which `Sema.depLoop` reports
-  at the innermost requester. Its error lists the loop's requests from
-  `Zcu.dep_stack`, which is per compilation. In parallel it becomes per
-  worker; a loop is a hit on the logical stack, reported by the serial
-  rerun below, so the report never needs another worker's stack.
-- `errorSetNames` turns a `DependencyLoop` from `ensureFuncIes` into its
-  own error, "unable to resolve inferred error set" (a failing reader).
-- `navRef` reads `nav.ty` of a resolving declaration (gone with
-  prerequisite 1).
-- `resolveLayoutIfIdle` and `resolveStructFields` skip a layout in
-  progress. After such a skip, `noPossibleValue` and
-  `isComptimeOnlyResolved` answer from partial state ("taken to have
-  values", "the fields known so far").
-- `errSetIsEmpty` answers "not empty" on an inferred-error-set loop.
-- `Type.comptimeOnly` reads `.computing` as a cycle (`hit_cycle`).
-- Replay's `greenNode` accepts a resolving `nav_val` dependency.
-- `ensureStructLayout` sets `layout_wip` around `loadLayout`.
-
-Measured on main (ced55dc, ReleaseFast, a counter on every path), on the
-zig workload, the std tests, libvaxis and all of behavior: `navRef`
-partial reads 0, 0, 0 and 4; `IfIdle` skips, `resolveStructFields`
-skips, inferred-error-set loop answers and loop reports 0 everywhere;
-`comptimeOnly` cycles 143, 64 and 23 on the first three, every one the
-incomplete case at status `none`, from the `zirFunc` site that
-prerequisite 2 fixes.
-
-In parallel, a unit in progress may belong to another worker. The rule:
-a unit held by worker W is *on my logical stack* if W is me, or if W is
-waiting, directly or through other waiting workers, on a unit I hold.
-That is exactly when the serial build would have analyzed my current
-unit nested inside it. Otherwise, I wait until the unit is done or
-failed, which gives me the state the serial build would have found
-after analyzing the unit itself. On my logical stack, the outcome
-depends on which member of the cycle the schedule entered first, and
-skipping changes results: an answer-returning reader answers
-differently, an `IfIdle` skip records no `type_layout` edge where a
-resolve does, and a partial read can decide success versus a loop. So
-every hit on the logical stack (a loop, a failing reader, or a
-tolerating one) triggers a serial rerun (below). With the prerequisites
-in, the measurements above say that almost never happens.
-
-- *The wait graph.* Each worker has one `waiting_on` slot. Registering a
-  wait and walking the chain both happen under one global mutex,
-  `wait_lock`. That mutex is only taken when a claim fails because
-  another worker holds the unit, so claims and done reads never touch it.
-  Under the lock, the waiter reads the unit's owner and follows owner →
-  its `waiting_on` → that unit's owner, and so on.
-  - Reaching itself: the unit is on its logical stack.
-  - Reaching a running worker or a finished unit: it sets `waiting_on`,
-    drops the lock, waits, and clears the slot under the lock when it
-    wakes.
-- *Why the walk is exact.* Every edge of a chain that ends at me is a
-  blocked worker waiting on a unit whose holder is blocked in turn, ending
-  at a unit I hold. None of them can finish while I hold the lock, so the
-  chain cannot dissolve under the walk. Walks are serialized, so of two
-  workers closing a cycle exactly one sees it, and the other blocks. A
-  deadlock is impossible: a wait that would close a cycle never blocks.
-- *Reruns instead of undo.* Nothing can undo a unit inside a build: its
-  nav values, interned items, memo entries and the units that read them
-  stay. (Replay invalidates against the previous build's graph, in a new
-  build.) So where a parallel build's outcome could depend on the
-  schedule, it reruns the whole compilation in process, as `compilation.compile`
-  already reruns `compileReplaying` on `LazyFallback`. There are two
-  kinds:
-  - *Serial reruns.* Any hit on the logical stack (above), or an
-    "evaluation exceeded" failure (rule 7). Which unit finds a loop, and
-    where, depends on where the cycle was entered, and a tolerating
-    reader's answer depends on the same thing. So a parallel build stops
-    at the first such event and reruns with one Sema thread. With one
-    worker the native stack is the logical stack and the queue order is
-    fixed, so that run gives exactly what a `BS_SEMA_THREADS=1` build
-    gives, including whether a cycle that a partial read could resolve
-    succeeds. A one-thread build never needs this rerun. Discarding the
-    parallel run also discards what a unit did before it failed:
-    functions it queued, `func_refs` and `referenced_by` entries, which a
-    rollback inside the build would otherwise have to undo.
-  - *Code reruns.* A unit read a provisional error code at comptime
-    (rule 5). The build reruns with the final codes seeded first, at
-    every thread count, one thread included.
-- *"Resolved yet?" reads.* A separate class: no cycle, just a check of
-  whether another unit is done.
-  - Some only choose a tier and may stay timing-dependent: the comptime
-    body key's `layoutResolved`, `bcRequire`, and the status of
-    `c.blocker`.
-  - Others change the result and must claim first or be made canonical:
-    `ptrCoercibleInPlace` and `peerAlignment` (through `ptrAlignment` and
-    `naturalAlignment`, so coercion legality and peer types),
-    `optionalPayloadPtr`, the `try_ptr` and packed-union field pointer
-    types, `undefValue` (a zero-size container is undefined until its
-    layout is resolved, then has its one value), and
-    `failTypeMismatch`'s uninstantiable note.
-- *`Type.comptimeOnly`.* The `.computing` marker moves into a per-worker
-  set. Only final answers are written to `ContainerInfo.comptime_only`,
-  by a CAS from `.unknown`, and any thread that wins writes the same
-  answer. Answers that hit a cycle stay uncached, as today.
-
-**Step 2, determinism.** Raw InternPool indices, namespace indices,
-embed-file indices and comptime allocation ids come to depend on timing.
-That is allowed only where they reach nothing persisted, ordered or
-printed. Stable hashes and unit keys already are what reaches those.
-Every record whose order today is discovery order becomes either sorted
-by a stable key at a serial point or a function of one unit's own
-analysis:
-
-1. *Output.* `groupByOwner` sorts owner groups by their atoms' symbol
-   keys (the first atom's, then the next ones'), so `finish` needs no unit
-   keys; ties are broken by a hash of the owner. The link's own atoms go
-   last. Duplicates are then dropped by key, as now. Data for
-   requested declarations is lowered in declaration-key order. Error
-   codes are final by then (rule 5), so the error-name table follows from
-   them. Callers no longer sit next to their callees; `bench/runtime.py`
-   should show nothing in a Debug build, and stage A checks that.
-2. *The cache's records.* Node numbering follows the sorted link order
-   for atom nodes. After that come the units of `zcu.deps`, then content
-   uses, references, roots and inferred-error-set nodes, each sorted by
-   key. These follow from the sorted order:
-   - per-node edges, which are in the order the unit read them, but for
-     those that analyze a function to compare (`func_ies`,
-     `func_inline`): they come last, so that `greenNode` analyzes none
-     that an earlier one decides against;
-   - references, whose values are node indices;
-   - the result item table (`unit_list` and `dependee_list`);
-   - pack offsets;
-   - symbol numbering;
-   - a lazy delta's new nodes, numbered in key order instead of Recorder
-     order.
-
-   The manifest and the pack are then byte-identical for every schedule.
-   Step 3 later lets pack placement vary, but never references. A lazy
-   relink lays out the base's nodes followed by the delta's new ones,
-   not a full build's key order. That is fine for the manifest, which
-   verification matches by key. If lazy relinks must be byte-identical
-   to full builds, `linkInput` can merge the base's key-ordered atom
-   nodes with the log's new nodes by key, a cheap merge of two sorted
-   lists. Rule 1 lands on its own before the rest, on the cache thread's
-   donor branch: loading green units instead of analyzing them changed
-   atom order, and with the sort an eager edit build of hello, and a
-   donor first build, are byte-identical to a full build.
-3. *Dependency records.* `deps`, `conditional_deps`, `func_refs` and
-   `effect_uses` become per-worker logs, merged and sorted by unit key.
-   A unit's own dependee list keeps the order that unit read them in. That
-   order is a function of its analysis, as long as its inputs are. Two
-   inputs are not today:
-   - *Comptime memo entries.* An entry's conditional flags depend on
-     whether the walker or the evaluator computed the call, and shared run
-     counts in `comptime_bodies` decide that. In parallel, two workers may
-     also compute one call concurrently, and the first insert wins. Plain
-     edges already don't depend on the tier, by construction:
-     `comptime_dep` covers the reads on the executed path and
-     `entry_deps` everything else, and `--edit-verify` checks it, since
-     tiers differ between edit and full builds. Conditional edges cannot
-     match without lowering every memoizable body, which costs as much as
-     analyzing it. They are a safety net only: the evaluator computes
-     exactly what the walker would, and every read on the executed path is
-     plain, so no result depends on a dependee reached only through a
-     conditional edge. The rule: stop persisting conditional edges.
-     Stage A drops them, runs `--edit-verify`, and asserts under
-     `BS_CACHE_VERIFY` that an executed read is never only conditional.
-     Memo entries where the first insert wins then differ only in
-     conditional flags, which nothing reads. The lowering trigger may stay
-     timing-dependent.
-   - *`branch_quotas`* (rule 7).
-4. *Anonymous type names.* Names come from ZIR offsets and comptime
-   ordinals (`typeName`, `anonTypeNumber`), not counters. A type two
-   creators would name differently is named after the least creator by
-   key, and a read of a name that then changes redoes the build with
-   names pinned: see "Type names" under "Analysis units" (part 1 built
-   2026-11-04). The parent namespace no longer depends on creators.
-   Parts 2 (the cache) and 3 (link-time names) remain.
-5. *Error codes and error sets.*
-   - *Codes.* The last build's codes are seeded first (`seedErrors`,
-     unchanged). A name with no seeded code gets a provisional code when
-     first used. When analysis ends, the final assignment keeps the seeded
-     codes and numbers the new names in the global error-name order
-     (below).
-   - *Comptime reads of codes.* A unit that reads a provisional code at
-     comptime (`@intFromError` or `@errorFromInt` folding, `error_value`
-     in the evaluator, `anyerror` name reads) marks the build. If any
-     final code differs from the provisional one it read, the build makes
-     a code rerun (above). Stage A first counts such units on std and the
-     zig workload. If the evaluator holds error values as codes, every
-     comptime use of an error would count, and reruns would be common:
-     that is the risk to measure before relying on this rule.
-   - *`.err` references.* They still carry codes (`Ref.value` is the
-     code). Edit-verify compares them only because its full-build child
-     seeds from the same manifest, and the rule keeps that true. Only
-     error set types stop reading codes.
-   - *Error-set order.* `errorSetType` sorts a set's names by code, so an
-     error set type's key, stable hash, layout and `@typeInfo` order all
-     follow code order. Upstream's order is an interning artifact: for
-     `const E = error{ Zeta, Alpha, Mid }; const F = error{ Mid, Beta };`,
-     upstream's `@typeInfo(…).error_set` gives Alpha Mid Zeta for E and Mid
-     Beta for F, and bs today gives Mid Zeta Alpha (code order).
-     Conformance does depend on it, though: sorting by name bytes breaks
-     behavior's type_info.zig (`error{ One, Two } || error{Three}` must
-     list One, Two, Three) and cast.zig's peer-type sets with Three.
-   - *The global error-name order.* Before Sema, the frontend scans the
-     ZIR of all loaded files in its fixed file order and orders names by
-     first textual occurrence, which tracks upstream's interning order.
-     Files loaded later (compiler_rt, at serial points) append in key
-     order; reified names, which are rare, go last in name order. Error
-     set types sort by this order and never read codes, so codes can stay
-     seeded or provisional. A change to the order is a real input change:
-     it is one input node, the order's hash. This also removes today's
-     `--edit-verify` sensitivity of error set types to code order.
-   - The lead accepted location-sorted errors (rule 6) and the one-time
-     change in codes and link order (2026-11-03, pending the owner's
-     approval of stage A). The lead had also accepted name-sorted error
-     sets, on the belief that conformance did not depend on the order;
-     the global order above replaces that.
-   - One worker uses the same rules, so the codes of new names change
-     once from today's first-use numbering.
-6. *Compile errors.*
-   - Each unit appends to its worker's list, tagged with the unit. Notes,
-     fixes and candidates attach to a handle the error call returns,
-     instead of `errors.items[len - 1]`.
-   - The evaluator's rollback (`bcRollback` and `bcFinish` shrinking
-     `zcu.errors`) becomes a rollback of the Sema's own list.
-   - At the end, errors are sorted by source location: file path, byte
-     offset, then message, as upstream's `ErrorMsg.order` sorts
-     `failed_analysis`, then unit key (the same failing comptime call
-     reached from two callers gives equal location and message with
-     different notes, since failed calls are not memoized). The first
-     error is the first in that order, and it gets the reference-trace
-     frames.
-   - Which errors exist does not depend on order: analysis does not stop
-     at an error, every referenced unit is analyzed, and loops go through
-     the serial rerun.
-   - `referenced_by` keeps the smallest referrer by unit key (a CAS-min)
-     instead of the first one, so reference traces change once.
-7. *Branch quotas.* A generic instance's quota is the largest any
-   instantiating caller set, known only when all of them have run
-   (upstream has the same order dependence, ziglang/zig#22410). Memo
-   hits do not add one: as upstream's memoized calls, a memo entry
-   records the branches its computation counted and the largest
-   `@setEvalBranchQuota` it ran, and a hit adds the count and raises the
-   quota (a hit that would pass the quota runs the call instead, which
-   fails at the branch that does). A hit and a miss count the same, so
-   which calls another worker memoized first does not change whether a
-   unit passes its quota. (This replaces the shadow counter the lead
-   decided on 2026-11-03, written when bs's hits charged nothing.)
-8. *Exports, tests and compiler_rt requests.* They become locked
-   appends, sorted at the end: exports by declaration key, tests by file
-   and source position (`populateTestFunctions` already does this), and
-   compiler_rt keys at the `sync` point, as today. `isTestFunc` scans
-   `test_functions` while it grows. It becomes a flag set when the
-   namespace is created, which is before any reference to the function.
-
-**Step 2, shared state.** Survey of origin/main 9c65ff1. Sema has no
-globals: no `threadlocal` and no container-level `var` in Sema.zig,
-Zcu.zig, InternPool.zig or Type.zig apart from `Type.codegen_worker`.
-
-*InternPool.*
-
-| State | Today | Step 2 |
-|---|---|---|
-| Item and string storage (`Local` lists) | One writer per tid, lock-free readers (release/acquire `ptr`/`len`); old buffers retired, not freed. The Sema thread writes as `.main` (`Zcu.tid`), and each CodeGen worker, for its IR passes, under its own `Tid` | Ready |
-| Dedup maps (`Shard`) | A mutex per shard, taken on every lookup that misses `Local.recent`; inserts encode the item under the lock | Correct now. Contention on hot keys (pointer and integer types) is measured in stage E |
-| `Local.int_cache`, `Local.recent` (the direct-mapped intern caches) | A 512-entry and a 1024-entry array per tid, plain reads and writes | Ready: per worker |
-| `Local.arena` | Per tid | Ready |
-| Stable hashes | Computed when an item is interned; never written after | Ready |
-| `errorValue`, `error_names` | `errors_mutex`; numbered by first use | Provisional codes (determinism rule 5) |
-| `next_comptime_alloc` | Atomic `fetchAdd` | Ids depend on timing but never leave their unit. `bc_first_alloc`'s "older than this run" test stays exact, because no other unit's id reaches this Sema. Per-worker id blocks avoid sharing the cache line |
-| `Nav` and `ContainerInfo` fields | Written in place through the pointers `getNav` and `structInfo` return, by Sema and Replay | Only under the unit's claim, published by the release store of its phase (above). `comptime_only` as above |
-
-*Zcu.*
-
-| State | Kind | Step 2 |
-|---|---|---|
-| `deps`, `conditional_deps`, `func_refs`, `effect_uses` | order-dependent records | per-worker logs; sorted by key (rule 3) |
-| `dep_maps` | scratch pool | per worker |
-| `funcs` | unit state | claim words (above) |
-| `func_queue`, `next_func` | queue | per-worker deques with stealing; `queueFunc` pushes onto the caller's deque |
-| `ready_irs` | queue | removed |
-| `comptime_decls` | roots | coordinator only |
-| `comptime_memo` | cache | sharded; first insert wins; entries in the inserting worker's arena; path-independent deps (rule 3) |
-| `comptime_bodies` | cache with order-dependent run counts | sharded; atomic run counter; lowering claimed by CAS while other threads keep walking (no wait). `Bytecode` is immutable once `.ready` |
-| `comptime_osr_off` | cache, insert-only | sharded set |
-| `comptime_alloc_refs`, `string_literals`, `string_cache`, `nav_ptrs`, `uav_refs`, `ref_ptr_types` | pure caches (`string_cache` and `nav_ptrs` came with m6-ptr; `nav_ptrs` is written only after the nav's done load) | per worker |
-| `inferred_errors`, `anyerror_ies` | unit results | written before the body's done store |
-| `namespaces` | list; indices stored in Navs, ContainerInfos, dependees | per-worker chunked lists with the owner in the index, as InternPool does, so `namespacePtr` stays valid. Indices are not persisted (`ns.key` is) |
-| `file_root_types` | create-once | CAS on the slot (above) |
-| `embed_files` | list; index in `Dependee.embed_file` | locked; the index is valid within one build and persisted by key |
-| `exports`, `test_functions`, `rt_helpers`, `errors` | order-dependent records | rules 6 and 8 |
-| `referenced_by` | first referrer | CAS-min by key (rule 6) |
-| `branch_quotas` | read-max-write | locked; rule 7 |
-| `arena` | allocator | per worker |
-| `unit_timing` | debug; one nested stack | per worker; summed when printed |
-| `fe` | read-only during analysis | `loadFile` only at serial points; `tree`/`source` are already behind `syntax_mutex` |
-| `replay` | edit builds | below |
-| `Type.codegen_worker` | threadlocal "may not write" | removed: every worker writes final answers only |
-| Worker stacks | step 1's pool uses default thread stacks | Sema-sized stacks: nested `ensure` chains (binary.zig's inferred-error-set nesting) plus CodeGen right after a nested body run deep |
-
-**Step 2, replay and lazy edit builds.** Lazy replay (step 4b, the
-default) already loads units inside the `ensure*` hooks, which become
-claims. A unit is loaded or checked green on the worker that claims it,
-and `greenNode`'s recursive `ensure` of each plain edge becomes ordinary
-claims. Green checks of independent units then run in parallel.
-
-- *Single-thread state in `Replay`.* Each piece needs its own change:
-  - The `deps` stack, with each `Green`'s `deps_start`, becomes per worker.
-  - Per-node `state[]` is written under the unit's claim, so it gets a
-    release store.
-  - The `loaded`, `dead`, `data_refs` and `refresh` bitsets get atomic
-    ORs.
-  - `visited` is also cleared: when the walk hands a node to analysis it
-    clears the node's bit, so a node that turns out green is walked again.
-    Either the clear stays on the coordinator while no worker can set that
-    bit, or a worker that finishes a handed-over node re-queues the walk
-    itself.
-  - `dependees`, a per-node cache that `greenNode` fills lazily, needs a
-    write-once publish, or is filled when `Replay.create` runs.
-  - `unit_nodes`, `input_files`/`file_inputs` and `navs_by_key` are filled
-    lazily today. They become concurrent maps, or are filled when
-    `Replay.create` runs. `outdated` is fixed after `create`.
-  - The decoder's memo becomes one shared write-once map (item id →
-    Index, set by CAS). Racing writers store the same Index, since
-    interning dedups across tids. Per-worker memos would have every worker
-    decode the shared items (std's types, say) again. Its single `miss`
-    slot, `keyer`'s buffers and `stats` become per worker.
-  - `InternPool.indexOfHash`, which Resolver uses, already takes a mutex
-    and indexes every local. Stage E measures its contention.
-  - Resolver loads and type creation take the worker's tid and arena.
-  - `greenNode`'s `quota` refs raise `branch_quotas` under its lock.
-- *The walk.* `startWalk`, `walk` and `settle` stay on the coordinator.
-  The walk hands outdated nodes to the pool: `ensure` for declarations
-  and layouts, `queueFunc` for bodies. `settle` runs when the pool
-  drains, and with it the lazy Emit work (`lowerNavs`, `link_refs`, and
-  the `ensureNavVal` that `keepsNavData` calls). `recordDelta` and
-  `refreshDebug` append to the pack serially at the end, as now.
-- *Eager replay (4a).* `loadFunc` and `commit` write into the pool's
-  `loads` Emit as done jobs (`Emit.beginLoad`). In step 2 they
-  write into the worker's Emit output with its own owner. The key sort
-  at `finish` makes their position irrelevant.
-- *Record and verification.* `record` reads frozen Zcu and Emit state
-  after analysis, and its inputs are sorted (rule 2), so a schedule
-  cannot change the manifest. `--edit-verify` (which matches nodes by
-  key) and `BS_CACHE_CHECK` work unchanged. Error set types stop
-  depending on code order (rule 5); `.err` refs still carry codes, which
-  the verify child seeds from the same manifest.
-- *Global first-build reuse* (the cache thread's next step, a donor
-  model). Every full record publishes its manifest, whose atoms are all
-  in store packs, to the global cache. A build with no manifest picks a
-  donor (same store seed and lib dir, ranked by builtin match, then by
-  shared inputs) and replays it like an edit build. Its "lookup" is
-  `greenNode` against the donor's graph on the claiming worker, which is
-  stage D, with no extra store reads. Until D, a donor build analyzes on
-  one thread, and a poorly matching donor (a different builtin, say)
-  would lose to a parallel cold build. So either D follows C closely, or
-  in stage C a build skips its donor when the expected coverage (the
-  outdated or seeded share, which the cache exposes) is low.
-- *Lazy fallback.* `LazyFallback` reruns the build eagerly on one thread
-  today, which took 13–15 s on the zig workload. From stage C, with more
-  than one Sema thread, the fallback reruns as a cold parallel build
-  (replay mode off).
-- *Failed builds committing their manifest* (diagnostics step 6). Errors
-  are sorted (rule 6), and failed units are always red, so nothing
-  changes for step 2.
-
-**Step 2, stages.** Each stage lands on its own and must meet these
-checks:
-- the output and the cache's records are byte-identical across
-  `BS_THREADS` values and `BS_SCHED_FUZZ` seeds;
-- conformance is unchanged with `BS_CACHE_CHECK=1`: behavior with
-  `--edit-verify` and with `--default-runner`, and `--std`;
-- the ThreadSanitizer build reports nothing with fuzzing on;
-- bench.py cold, cold-local and edit numbers before and after.
-
-0. *Prerequisites (Sema).* The `nav_ty` unit (above), on main
-   (459e1fe), and function types keyed as upstream's, with genericity
-   derived where it is used (above), so making one reads nothing about
-   its parameter types and no result depends on the order a cycle is
-   entered in. Both done.
-A. *Determinism, serially.* Rules 1–8 and the reruns they need, on one
-   thread. Rule 1 may land first, alone. Before relying on reruns, count
-   on std and the zig workload: units that read provisional codes, and
-   types that two creators name differently. Drop conditional edges
-   (rule 3).
-   - *Creator-independent type names* (item 4), in three parts:
-     (1) Sema/Zcu, built 2026-11-04 (see "Type names"). (2) The cache,
-     built 2026-11-04: each unit's offers and name reads persist, and
-     replay offers the kept units' candidates. (3) Link: atom records
-     stop carrying names, and loaded atoms are named from final names
-     at link time.
-   - `BS_SCHED_FUZZ` gains two Sema modes. One shuffles the function
-     queue and the order in which roots are queued. The other eagerly
-     resolves random idle units at random points, as another worker
-     would. A fuzzed serial build exposes the order dependences that
-     parallel analysis would, except interleaving inside a unit, and
-     must produce identical bytes. The queue shuffle alone does not
-     expose the "resolved yet?" reads; the eager mode does.
-   - The checked build asserts published-only reads (above).
-   - Serial output changes once: link order, codes of new names, error
-     order and reference traces.
-B. *Thread identity, still one analysis thread.* `Zcu.tid` becomes a
-   per-worker field passed through Sema, Replay and Incremental.
-   InternPool gets one local per worker. Caches, arenas, `dep_maps`,
-   namespace lists and record logs become per worker. Measure the cost
-   of passing the tid (expected: none).
-C. *Bodies on the pool, cold builds.* Claim words, the wait graph and
-   the logical stack, deques with stealing, and Sema followed by CodeGen
-   on one worker. Enabled by `BS_SEMA_THREADS` (default 1). A build with
-   a manifest still analyzes on one thread. The fuzzer adds yields and
-   sleeps at claims, waits and steals. TSan runs over conformance. Serial
-   reruns (loops, quota failures) come with this stage. So does the
-   donor-coverage cut-off and the cold fallback above.
-D. *Replay.* Replay's state as above. Edit builds and lazy loads use the
-   pool.
-E. *Default on and tuning.* Shard-lock contention and per-worker lookup
-   caches, stealing granularity, memory (per-worker arenas and duplicated
-   cache entries). Then step 3.
-
-**Step 2, costs to watch.** On the zig workload:
-- *Claims.* A done unit costs one acquire load, as now. A claim is one
-  CAS per analyzed unit, about 144 k in total.
-- *Waits.* They happen only on contention, and two workers may
-  duplicate a comptime call, which costs time, not correctness.
-- *Shard locks.* Every intern takes one. With one shard today it is
-  uncontended; the stage E measurements show whether hot keys need
-  per-worker caches.
-- *Sorting.* Owner groups, dependency logs and errors take a few
-  milliseconds at the end.
-- *Memory.* Per-worker arenas, caches and namespace chunks grow peak
-  RSS. Step 1 added 4–5%, and step 2 should add about as much again.
-
-**Open questions for review.**
-Answered in review (2026-11-03):
-1. Walker and evaluator dependencies: plain edges already match;
-   conditional edges stop being persisted (rule 3).
-2. Two creators, one key: yes, as upstream; CAS-min name with recorded
-   reads (rule 4).
-3. Error-set order: conformance depends on it; the global error-name
-   order (rule 5).
-4. (Cache) Key-ordered numbering is acceptable, and donor reuse goes
-   through `greenNode`. The cache review also replaced in-build
-   re-analysis with whole reruns, added Replay's `dependees`, `visited`
-   clears and a shared decoder memo, and set the lazy fallback for
-   stage C.
-5. More "on my stack" readers: `errorSetNames`, `errSetIsEmpty`, and the
-   partial answers after an `IfIdle` skip; and skipping does change
-   results, so every hit on the logical stack reruns serially. The
-   "resolved yet?" reads are classified above.
-
-6. Branch quotas and memo hits: a hit charges the branches its entry
-   recorded, as a miss counts them (rule 7).
-
-**The completion hook, and recording as units complete.** When a unit's
-result is final (a declaration resolved, a layout resolved, a `comptime`
-block done, a function body analyzed and generated), its worker calls
-`sink.unitDone(zcu, unit)`. Step 3 records the unit there, on that
-worker:
-- its node key, `src_hash`, and result hash (InternPool stable hashes,
-  or its atoms' contents once CodeGen has run);
-- its dependency edges as keys with their result hashes, all final
-  because a unit completes only after everything it read did;
-- its store lookup, and on a miss its entry, encoded into the build's new
-  pack at an offset taken from an atomic counter.
-
-At the end, `record` only sorts the recorded nodes into the canonical
-order, numbers the symbols, writes the manifest alongside the link, and
-places it after a successful link. On the generated program that moves
-the graph (39–47 ms) and the store lookups off the critical path, leaving
-the manifest (30–37 ms, itself parallelizable). Placement in the pack then
-depends on timing, so pack bytes differ between runs while every
-reference stays correct. The same hook is where an edit build loads a
-skipped unit's cached result (see "Edit builds").
-
-**What stays serial.** AstGen of a single file. The roots
-(`analyzeAll`'s comptime declarations, exports and tests) are walked on
-the coordinator, cheaply, though what they reach is claimed like
-anything else. compiler_rt resolution and the file loads it causes
-happen when the pool drains. Also serial: `finish`'s data lowering (5 ms
-on the generated program), emit, the link, and today's `record`.
-Reruns (loops, quota failures, provisional codes) repeat the whole
-compilation rather than a serial tail.
-
-**Checking it.** `BS_THREADS=1` runs everything inline (built for step
-1, where it means CodeGen on the Sema thread). The output
-binary and the manifest's atom order must be byte-identical across thread
-counts and runs, and conformance must not change. A debug option that
-shuffles the work queue and adds random yields at claim points exposes
-order dependence, and ThreadSanitizer builds of bs check the shared
-state. Built for step 1:
+**Checking it.** The output and the cache's records must be the same for
+every thread count, schedule and order of analysis.
 
 - `BS_SCHED_FUZZ=<seed>` (`Emit.Pool.fuzz`): random sleeps (up to 0.5
   ms) and yields where workers take jobs and after the Sema thread hands
   one over, a random batch length (1–32), and merges that randomly wait
   for workers instead of generating the jobs not handed over yet. Which
   worker generates which job varies; each worker's jobs stay ascending,
-  which `mergeOut`'s deduplication relies on, so step 1 does not shuffle
+  which `mergeOut`'s deduplication relies on, so it does not shuffle
   the queue itself.
-- `BS_SCHED_FUZZ=late` (`Emit.Pool.late`, 2026-11-05): no job is
+- `BS_SCHED_FUZZ=late` (`Emit.Pool.late`): no job is
   handed over until analysis waits for CodeGen (`mergeJobs`), where the
   Sema thread runs them, so CodeGen sees everything analysis resolved
   meanwhile; `BS_THREADS=1` generates each function as soon as it is
-  analyzed and sees the least. Sleeps cannot reach that far: the
-  test runner's `mainServer` stored into a global whose value
-  `ptrRoot` read before the Sema thread had resolved it, 70 bytes
-  longer than when it had, which only load showed (a `BS_CACHE_VERIFY`
-  difference in about one behavior unit in a hundred). run.py's
-  `--sched-check` builds every unit both ways with the cache off and
-  requires the same bytes; it names the symbols whose size differs.
-- `BS_SCHED_FUZZ=sema:<seed>` (`Zcu.sched_rng`, 2026-11-05): the queue
-  shuffle of step 2's stage A. `Zcu.analyzeAll` keeps its work in
+  analyzed and sees the least. Sleeps cannot reach that far, and code that
+  depends on whether a value is resolved yet otherwise shows only under
+  load.
+- `BS_SCHED_FUZZ=sema:<seed>` (`Zcu.sched_rng`) shuffles analysis.
+  `Zcu.analyzeAll` keeps its work in
   `Queues`, one queue per kind (comptime declarations, exports, tests,
   declarations, deferred defaults, runtime units, ready IRs, functions),
   and each step takes one item from the first kind that has work. With a
@@ -6575,48 +5745,99 @@ state. Built for step 1:
   ready-IR and function queues hand out a random item instead of the
   oldest. Comptime declarations, exports and tests keep source order
   (the last export of a name wins; `comptime` blocks' effects are
-  ordered). Without a seed the order is the one before. `--sched-check`
-  builds every unit a third way with it (seed `--sched-seed` plus the
-  unit name's CRC-32), and a fourth with `BS_COMPTIME_EVAL=1`, where the
+  ordered).
+- `just sched-check` (run.py `--sched-check`) builds every unit four ways on
+  one thread: as each function is analyzed, `late`, `sema:<seed>`
+  (`--sched-seed` plus the
+  unit name's CRC-32), and with `BS_COMPTIME_EVAL=1`, where the
   evaluator runs every comptime call the walker ran in the other three.
-  Each of its four builds is a full build on one thread checked node by
+  Each is a full build checked node by
   node against the unit's last build (`BS_CACHE_VERIFY=full`), so the
   cache's dependencies, references and atom records must not depend on
   the order or the tier either, and the four binaries must be identical.
-  With `--std` or `--c-abi`, `--sched-check` builds the suite again with
+  With `--std` or `--c-abi` it builds the suite again with
   `BS_COMPTIME_EVAL=0`, `=1` and `=0` instead (the tier swap), checked
   the same way; since `BS_CACHE_VERIFY` only flags what the previous
-  build's manifest lacks, the swap runs both ways. `just sched-check`
-  runs both. The check needs the cache on: error codes
-  are numbered as names are first used (rule 5's global order is not
-  built), so with the cache off a shuffled build numbers them
-  differently (behavior's fn_delegation.zig: two entries of the error
-  name table swap), while `BS_CACHE_VERIFY=full` seeds them from the
-  last build as edit builds do. aarch64-macos and aarch64-linux use
-  the cache, so their checks are x86_64-linux's. The eager-resolve mode stays planned.
-- `zig build -Dsanitize-thread -Doptimize=ReleaseFast`: a
+  build's manifest lacks, the swap runs both ways. The check needs the
+  cache on: error codes
+  are numbered as names are first used, so with the cache off a shuffled
+  build numbers them
+  differently, while `BS_CACHE_VERIFY=full` seeds them from the
+  last build as edit builds do.
+- `zig build -Dsanitize-thread -Doptimize=fast`: a
   ThreadSanitizer build of bs, linked with libc so that the allocator is
-  malloc, which ThreadSanitizer intercepts. (std's SafeAllocator, the
-  ReleaseSafe default, hands freed memory to other threads in ways it
-  cannot see: a ReleaseSafe build reported about 460 false races on
-  libvaxis, every one a new allocation reusing memory another thread
-  freed.)
-- Results (2026-11-03, origin/main 40b29a8 plus these options): the
-  ThreadSanitizer build with `BS_THREADS=4` and `BS_SCHED_FUZZ`
-  reported no race on hello, libvaxis text_input, the zig workload, std's
-  tests (3351/3351), and behavior with `--edit-verify` and
-  `BS_CACHE_CHECK=1` (2067/2067 in 112 files). The x86_64 file's
-  edit-verify run needs about 8.1 GB under ThreadSanitizer (the edit
-  build and its `BS_CACHE_VERIFY=full` child together; 7.65 GB for the
-  larger), so it ran on a 31 GB orb against origin/main 9c65ff1: 103/103,
-  no race, no edit-verify difference. With a ReleaseFast bs, all
-  113 behavior test binaries and the four workloads' outputs are
-  byte-identical between `BS_THREADS=1` and `BS_THREADS=4` with
-  `BS_SCHED_FUZZ` (several seeds).
-- For step 2 (see its stages): `BS_SCHED_FUZZ` also shuffles Sema's
-  function queue and root order (stage A, serially), then yields and
-  sleeps at claims, waits and steals (stage C). Every stage compares the
-  output and the cache's records across thread counts and seeds.
+  malloc, which ThreadSanitizer intercepts. (std's SafeAllocator
+  hands freed memory to other threads in ways it
+  cannot see, and reports hundreds of false races.)
+
+**Determinism rules.** Raw InternPool indices, namespace indices,
+embed-file indices and comptime allocation ids depend on analysis order.
+They may reach nothing that is persisted, ordered or
+printed: stable hashes and unit keys reach those.
+
+1. *Output.* `groupByOwner` sorts owner groups by their atoms' symbol
+   keys, with the link's own atoms last, and drops duplicates by key.
+   Exports and imports are sorted by name.
+2. *The cache's records.* Verification matches nodes by key, so their order
+   does not matter to it. A lazy
+   relink lays out the base's nodes followed by the log's new ones,
+   not a full build's key order, so an edit build's output has a full
+   build's atoms in another layout.
+3. *Dependency records.* A unit's own dependee list keeps the order in which
+   the unit read them, which is a function of its analysis. Plain edges do
+   not depend on whether the walker or the evaluator computed a comptime
+   call: `comptime_dep` covers the reads on the executed path and
+   `entry_deps` everything else. Conditional edges do depend on it, and no
+   result depends on a dependee reached only through one.
+4. *Anonymous type names.* Names come from ZIR offsets and comptime
+   ordinals (`typeName`, `anonTypeNumber`), not counters; see "Type names"
+   under "Analysis units".
+5. *Error codes.* The last build's codes are seeded first (`seedErrors`);
+   new names are numbered as they are first used. An error set type sorts its
+   names by code, so its key, stable hash and `@typeInfo` order follow code
+   order. Sorting by name bytes breaks behavior: type_info.zig wants `error{
+   One, Two } || error{Three}` to list One, Two, Three.
+6. *Compile errors* are sorted by source location, then message, as
+   upstream's `ErrorMsg.order` does. Analysis does not stop at an error, so
+   which errors exist does not depend on order.
+7. *Branch quotas.* A memo entry
+   records the branches its computation counted and the largest
+   `@setEvalBranchQuota` it ran, and a hit adds the count and raises the
+   quota (a hit that would pass the quota runs the call instead, which
+   fails at the branch that does), so a hit and a miss count the same. A
+   generic instance's quota is the largest any instantiating caller set so
+   far, as upstream's (ziglang/zig#22410).
+8. *Exports, tests and compiler_rt requests.* The last export of a name in
+   source order wins, `populateTestFunctions` sorts the tests by file and
+   source position, and compiler_rt requests reach the Zcu only at
+   `sink.sync`.
+
+**Sema on several threads is not built.** A design for it was reviewed in
+November 2026 (git has it in this file's history). It bounded the gain on a
+4-vCPU orb at 8.9 to 5.4 s for the zig workload and 166 to 115 ms for hello.
+What it settled, for whoever takes it up:
+
+- *Claims.* The state enum that each unit already has (`Nav.status`,
+  `ContainerInfo.status` and `defaults_status`, the `Zcu.funcs` entry)
+  becomes an atomic claim word with the worker's id. A done unit then costs
+  one acquire load.
+- *Loops.* "In progress" would no longer mean "on my native stack". A unit
+  that another worker holds is on my logical stack if that worker waits,
+  directly or through others, on a unit I hold. What a cycle gives depends
+  on where the schedule entered it, so any such hit, and any quota failure,
+  reruns the compilation with one Sema thread rather than undoing work: a
+  build cannot undo a unit, since interned items, memo entries and readers
+  stay.
+- *Reads of "resolved yet?"* must claim first or become canonical where they
+  change a result (pointer alignments in coercions and peer types,
+  `undefValue` of a zero-size container).
+- *Error codes* need a global order of names that is known before analysis
+  (first textual occurrence in the files), because comptime code can read a
+  code.
+- *Shared state.* InternPool items have one writer per thread and lock-free
+  readers. `Zcu`'s caches become per worker, its record lists per-worker
+  logs merged by unit key, and `Replay`'s per-node state is written under
+  the unit's claim.
 
 ## The command line and `bs build` (built 2026-11-03)
 
