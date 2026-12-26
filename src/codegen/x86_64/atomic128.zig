@@ -129,9 +129,9 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rsi });
         try e.mov(.qword, .{ .reg = .rcx }, .{ .reg = .rdi });
     } else {
-        // Arithmetic is on integers (`Sema.atomicRmwFloat`).
-        const info = Type.intInfo(ip, ty);
-        const signed = info.signedness == .signed;
+        // Arithmetic is on integers, and what wraps is on all of their bits
+        // (`Sema.atomicRmwLoop`).
+        const signed = Type.intInfo(ip, ty).signedness == .signed;
         try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rax });
         try e.mov(.qword, .{ .reg = .rcx }, .{ .reg = .rdx });
         switch (op) {
@@ -148,13 +148,6 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
                 if (op == .Nand) {
                     try e.unary(.not, .qword, .{ .reg = .rbx });
                     try e.unary(.not, .qword, .{ .reg = .rcx });
-                }
-                // Wrapped back to the type's width (`normalizeWide`):
-                // the bits above it copy the sign bit or are zero.
-                if (info.bits < 128 and (op == .Add or op == .Sub or op == .Nand)) {
-                    const sh: u8 = @intCast(128 - info.bits);
-                    try e.shift(.shl, .qword, .{ .reg = .rcx }, sh);
-                    try e.shift(if (signed) .sar else .shr, .qword, .{ .reg = .rcx }, sh);
                 }
             },
             .Max, .Min => {

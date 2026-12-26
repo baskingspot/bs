@@ -7639,25 +7639,33 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
         return old;
     }
     if (Type.abiSize(ip, elem_ty) == 0) return sema.analyzeLoad(block, src, ptr);
-    if (class == .float and op != .Xchg) return sema.atomicRmwFloat(block, src, ptr, op, operand);
+    switch (op) {
+        .Add, .Sub, .Nand => if (class == .float or bitSize(ip, elem_ty) != 8 * Type.abiSize(ip, elem_ty)) return sema.atomicRmwLoop(block, src, ptr, op, operand),
+        .Max, .Min => if (class == .float) return sema.atomicRmwLoop(block, src, ptr, op, operand),
+        .Xchg, .And, .Or, .Xor => {},
+    }
     const payload = try sema.addExtra(Ir.AtomicRmw{ .ptr = ptr, .operand = operand, .op = @backingInt(op) });
     return sema.addInst(block, .{ .tag = .atomic_rmw, .data = .{ .ty_pl = .{ .ty = elem_ty, .payload = payload } } });
 }
 
-/// `@atomicRmw` arithmetic on a float, which no CPU bs targets has an
-/// instruction for in its baseline, as a compare-exchange loop on the bits:
+/// `@atomicRmw` arithmetic that no CPU bs targets has an instruction for in
+/// its baseline, on a float or on an integer of an odd width (or a packed
+/// struct of one), whose memory a wrapping instruction would leave with bits
+/// the type does not have. A compare-exchange loop on the bits instead:
 ///
 ///     cur: uN = p.*;
 ///     while (@cmpxchgWeak(uN, p, cur, @bitCast(op(@bitCast(cur), operand)))) |c| cur = c;
 ///
-/// `uN` is as large as the float's memory, f80's padding included. Max and
-/// min are `@max`'s and `@min`'s, which keep the number when the other value
-/// is NaN, as LLVM's `atomicrmw fmax` does.
-fn atomicRmwFloat(sema: *Sema, block: *Block, src: Src, ptr: Ref, op: std.lang.AtomicRmwOp, operand: Ref) CompileError!Ref {
+/// `uN` is as large as the value's memory, f80's padding included, and signed
+/// for a signed integer. Max and min are `@max`'s and `@min`'s, which keep the
+/// number when the other value is NaN, as LLVM's `atomicrmw fmax` does.
+fn atomicRmwLoop(sema: *Sema, block: *Block, src: Src, ptr: Ref, op: std.lang.AtomicRmwOp, operand: Ref) CompileError!Ref {
     const ip = sema.ip;
     const ty = sema.typeOf(operand);
-    const mem_ty = try sema.intType(.unsigned, @intCast(8 * Type.abiSize(ip, ty)));
-    const bits_ty = try sema.intType(.unsigned, Type.floatBits(ip, ty));
+    const float = Type.class(ip, ty) == .float;
+    const signedness = if (Type.class(ip, ty) == .int) Type.intInfo(ip, ty).signedness else .unsigned;
+    const mem_ty = try sema.intType(signedness, @intCast(8 * Type.abiSize(ip, ty)));
+    const bits_ty = try sema.intType(signedness, @intCast(bitSize(ip, ty)));
     if (Type.abiAlignment(ip, ty) < Type.abiAlignment(ip, mem_ty)) return sema.failUnsupported(block, src, "@atomicRmw on a float aligned to less than its size");
     const mem_ptr = try sema.addTyOp(block, .bitcast, try sema.ptrType(.{ .child = mem_ty }), ptr);
     const cur_ptr = try sema.analyzeAlloc(block, src, mem_ty, false, false);
@@ -7668,12 +7676,16 @@ fn atomicRmwFloat(sema: *Sema, block: *Block, src: Src, ptr: Ref, op: std.lang.A
     var loop_block = block.child();
     defer loop_block.deinitInsts();
     const cur = try sema.analyzeLoad(&loop_block, src, cur_ptr);
-    const old = try sema.bitCast(&loop_block, src, ty, if (bits_ty == mem_ty) cur else try sema.addTyOp(&loop_block, .trunc, bits_ty, cur));
+    const cur_bits = if (bits_ty == mem_ty) cur else try sema.addTyOp(&loop_block, .trunc, bits_ty, cur);
+    const old = try sema.bitCast(&loop_block, src, ty, cur_bits);
+    const lhs = if (float) old else cur_bits;
+    const rhs = if (float) operand else try sema.bitCast(&loop_block, src, bits_ty, operand);
     const new = try sema.bitCast(&loop_block, src, bits_ty, switch (op) {
-        .Add => try sema.analyzeArithmetic(&loop_block, src, .add, old, operand),
-        .Sub => try sema.analyzeArithmetic(&loop_block, src, .sub, old, operand),
-        .Max => try sema.analyzeMinMax(&loop_block, src, .max, &.{ old, operand }),
-        .Min => try sema.analyzeMinMax(&loop_block, src, .min, &.{ old, operand }),
+        .Add => try sema.analyzeArithmetic(&loop_block, src, if (float) .add else .addwrap, lhs, rhs),
+        .Sub => try sema.analyzeArithmetic(&loop_block, src, if (float) .sub else .subwrap, lhs, rhs),
+        .Nand => try sema.analyzeBitNot(&loop_block, src, try sema.analyzeArithmetic(&loop_block, src, .bit_and, lhs, rhs)),
+        .Max => try sema.analyzeMinMax(&loop_block, src, .max, &.{ lhs, rhs }),
+        .Min => try sema.analyzeMinMax(&loop_block, src, .min, &.{ lhs, rhs }),
         else => unreachable,
     });
     const found_ty = try sema.optType(mem_ty);

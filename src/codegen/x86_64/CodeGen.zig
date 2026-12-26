@@ -7061,7 +7061,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
 
 /// `@atomicRmw`: xchg and lock xadd where x86 has them, else a lock
 /// cmpxchg loop that computes the new value in r8 from the old one in rax.
-/// Floats only exchange (`Sema.atomicRmwFloat`).
+/// Floats only exchange (`Sema.atomicRmwLoop`).
 fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const ip = cg.ip;
     const x = cg.ir.extraData(Ir.AtomicRmw, data.ty_pl.payload).data;
@@ -7097,10 +7097,7 @@ fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             switch (x.operation()) {
                 .And, .Nand => {
                     try cg.e.alu(.@"and", .qword, .{ .reg = .r8 }, .{ .reg = .rdx });
-                    if (x.operation() == .Nand) {
-                        try cg.e.unary(.not, .qword, .{ .reg = .r8 });
-                        if (ty == .bool_type) try cg.e.alu(.@"and", .qword, .{ .reg = .r8 }, .{ .imm = 1 });
-                    }
+                    if (x.operation() == .Nand) try cg.e.unary(.not, .qword, .{ .reg = .r8 });
                 },
                 .Or => try cg.e.alu(.@"or", .qword, .{ .reg = .r8 }, .{ .reg = .rdx }),
                 .Xor => try cg.e.alu(.xor, .qword, .{ .reg = .r8 }, .{ .reg = .rdx }),

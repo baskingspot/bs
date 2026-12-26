@@ -10973,8 +10973,13 @@ computes the right one instead of copying the bug:
   are a `cmpxchg16b` of zero with zero and stores a `cmpxchg16b` loop,
   as LLVM lowers them.
 
+- *`@atomicRmw` arithmetic on odd-width integers.* Upstream's `.Add`,
+  `.Sub` and `.Nand` on a `u5` or an `i24` leave the memory with bits above
+  the type's width, so a later `@cmpxchgStrong` that expects the value just
+  loaded fails. bs wraps them, as at comptime, in the loop that floats use.
+
 - *`@atomicRmw` arithmetic on floats.* Sema lowers it to a
-  compare-exchange loop on the bits (`atomicRmwFloat`), one place for
+  compare-exchange loop on the bits (`atomicRmwLoop`), one place for
   both backends, with `@max` and `@min` for `.Max` and `.Min`: they keep
   the number when the other value is NaN, as upstream with LLVM does.
   Upstream's self-hosted x86_64 backend stores the NaN operand

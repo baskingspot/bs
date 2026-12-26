@@ -4182,7 +4182,7 @@ fn truncCheck(cg: *CodeGen, ty: Index) Error!Cond {
 }
 
 /// `@atomicRmw` with the LSE instructions, acquire-release, or a cas loop
-/// for nand. Floats only exchange (`Sema.atomicRmwFloat`). The old value goes
+/// for nand. Floats only exchange (`Sema.atomicRmwLoop`). The old value goes
 /// to x9.
 fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const ip = cg.ip;
@@ -4203,7 +4203,6 @@ fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         e.bind(top);
         try e.logic(.@"and", .x, .x11, .x9, .r(.x10));
         try e.mvn(.x, .x11, .x11);
-        if (ty == .bool_type) try e.logic(.@"and", .x, .x11, .x11, .{ .imm = 1 });
         try e.mov(.x, .x13, .x9);
         try cg.atomicCas(size, .x9, .x11, .x12);
         try e.cmp(if (bytes == 8) .x else .w, .x9, .r(.x13));
