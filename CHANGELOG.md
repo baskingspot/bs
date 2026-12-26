@@ -11,6 +11,7 @@ Changes a user of bs notices, newest first, in the
 - `@import` and `@embedFile` take a path that leaves the module's directory and comes back, such as `../src/a.zig`, and an absolute one inside it. In `/`, bs also refused every ZON import and embedded file.
 - Errors name files without a leading `/` when bs runs in `/`, as in a container.
 - A loop that waits for another thread, as in `while (true) if (s.ready.load(.acquire)) return s.data;`, reads `s.data` after the wait. When the function had read another field of `s` before the loop, bs read `s.data` before it too and returned the old value.
+- On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.
 
 ## [0.2.2] - 2026-12-25
 

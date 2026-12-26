@@ -2177,14 +2177,16 @@ pub fn access(cg: *CodeGen, m: Mem, bytes: u32, scratch: Reg) Error!Encoder.Mem 
     }
 }
 
-/// `d = base + off`. Uses x17 for offsets of 2^24 or more.
+/// `d = base + off`. Uses only `d`, and x17 for an offset of 2^24 or more
+/// when `d` is `base`.
 fn addImm(cg: *CodeGen, d: Reg, base: Reg, off: i64) Error!void {
     const op: Encoder.AddOp = if (off < 0) .sub else .add;
     const mag: u64 = @abs(off);
     if (mag >= 1 << 24) {
-        assert(base != .x17);
-        try cg.e.movImm(.x, .x17, mag);
-        return cg.e.addSub(op, .x, d, base, .r(.x17));
+        const size: Reg = if (d == base) .x17 else d;
+        assert(base != size);
+        try cg.e.movImm(.x, size, mag);
+        return cg.e.addSub(op, .x, d, base, .r(size));
     }
     if (mag == 0) {
         if (d != base) try cg.e.mov(.x, d, base);

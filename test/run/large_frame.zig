@@ -1,5 +1,5 @@
 //! exit: 0
-//! stderr: "7 5 0 12\n24 -1.5 9 2400\n1001 16909060 9 16909060\n333 0 0 77\n"
+//! stderr: "7 5 0 12\n24 -1.5 9 2400\n1001 16909060 9 16909060\n333 0 0 77\n9 200 9\n"
 //! targets: x86_64-linux aarch64-linux aarch64-macos
 
 // A stack frame of 16 MiB or more, as raylib-zig's drop_files example
@@ -10,6 +10,8 @@
 // elements, not one store per element. `saved` has such a frame and
 // keeps integers and f64s live across calls, in x19-x28 and d8-d15,
 // which the prologue saves before the frame and the epilogue restores.
+// `far` copies structs from slots over 2^24 bytes from sp to globals: two
+// addresses that take a scratch register each.
 const std = @import("std");
 
 const len = 12 << 20;
@@ -46,9 +48,26 @@ fn saved(a: f64, b: f64, n: usize) void {
     floats = .{ s + e + c, t + d, @floatFromInt(buf[n] + buf[n + 1]), @floatFromInt(k + m - 100) };
 }
 
+const Small = struct { a: [40]u8 };
+const Large = struct { a: [200]u8 };
+var small: Small = undefined;
+var large: Large = undefined;
+
+fn far(n: u8) void {
+    var a: [17 << 20]u8 = undefined;
+    a[n] = n;
+    var s: Small = .{ .a = @splat(a[n]) };
+    var l: Large = .{ .a = @splat(200) };
+    s.a[n] = 9;
+    l.a[n] = 9;
+    small = s;
+    large = l;
+}
+
 fn run(n: usize) void {
     big(n);
     saved(2.5, 3, n);
+    far(@intCast(n));
 }
 
 fn splats(x: u32) void {
@@ -69,4 +88,5 @@ pub fn main() !void {
     std.debug.print("{d} {d} {d} {d}\n", .{ result[0], result[1], result[2], result[3] });
     std.debug.print("{d} {d} {d} {d}\n", .{ floats[0], floats[1], floats[2], floats[3] });
     splats(0x01020304);
+    std.debug.print("{d} {d} {d}\n", .{ small.a[3], large.a[199], large.a[3] });
 }
