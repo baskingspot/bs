@@ -28,6 +28,7 @@ Changes a user of bs notices, newest first, in the
 - On aarch64, `build-obj` takes assembly with `b.eq`, `cbz` or `tbz` to a function of another object, and links such an object. The first stopped at `RelocationOverflow`.
 - aarch64 inline assembly refuses the operands that zig's assembler refuses, such as `cbz sp`, `br w1`, `mov sp, xzr`, `add x1, w2, #1` and `ldr x2, [x3]!`. bs encoded another instruction or crashed. It also takes `ret x9`, `add x0, x0, #0x5000` and `cmp x0, #-1`.
 - `@round`, `@floor`, `@ceil` and `@trunc` pass a vector result type to their operand, so that `const v: @Vector(2, f32) = @round(.{ 1.5, 2.5 });` compiles. So does the address of a tuple's length, `&t.len`.
+- `@errorFromInt(undefined)` and a switch item that is a packed union with an undefined field are compile errors, as zig's are.
 
 ## [0.2.2] - 2026-12-25
 

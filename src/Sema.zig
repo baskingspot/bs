@@ -6328,6 +6328,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const src = block.nodeSrc(extra.node);
             const to_int = ext.opcode == .int_from_error;
             const operand = try sema.coerce(block, if (to_int) .anyerror_type else .u16_type, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 0));
+            if (!to_int) _ = try sema.resolveDefinedValue(block, sema.callArgSrc(src, false, 0), operand);
             // Comptime-known operands use this compilation's codes, which
             // the manifest keeps stable across rebuilds (see "Error codes"
             // in docs/slop/architecture.md).
@@ -15617,7 +15618,7 @@ fn unionRuntimeTag(sema: *Sema, ty: Index, i: u32) !Index {
 /// A union value with field `i` holding `init`.
 fn unionInit(sema: *Sema, block: *Block, src: Src, ty: Index, i: u32, init: Ref) CompileError!Ref {
     try sema.checkUnionFieldInstantiable(block, src, ty, i);
-    if (sema.resolveValue(init)) |v| return .fromInterned(try sema.intern(.{ .un = .{ .ty = ty, .tag = try sema.unionFieldTagValue(ty, i), .val = v } }));
+    if (sema.resolveValue(init)) |v| return .fromInterned(if (Type.isPacked(sema.ip, ty) and sema.isUndef(v)) try sema.undefValue(ty) else try sema.intern(.{ .un = .{ .ty = ty, .tag = try sema.unionFieldTagValue(ty, i), .val = v } }));
     try sema.requireRuntime(block, src);
     if (Type.isPacked(sema.ip, ty)) return sema.addTyOp(block, .bitcast, ty, try sema.packedToBits(block, init));
     return sema.addStructField(block, .union_init, ty, init, i);

@@ -84,6 +84,16 @@ pub fn main() void {
     _ = .{ &switchItem, enumLiteral(), &pointerBits };
     _ = truncated();
 }
+export fn switchPackedUnion(x: u8) void {
+    const U = packed union { a: u8, b: i8 };
+    switch (@as(U, .{ .a = x })) {
+        .{ .a = undefined } => {},
+        else => {},
+    }
+}
+export fn errorCode() void {
+    _ = @errorFromInt(undefined);
+}
 
 // error
 // undefined_operands.zig:5:20: error[undefined-value]: use of undefined value here causes illegal behavior
@@ -156,4 +166,8 @@ pub fn main() void {
 // undefined_operands.zig:79:21: error[bad-cast]: cannot @bitCast from '[2]*u8'
 //   | return @bitCast(x);
 //   ref: main undefined_operands.zig:84:41 (+3 std frames)
-// 23 errors
+// undefined_operands.zig:90:10: error[undefined-value]: use of undefined value here causes illegal behavior
+//   | .{ .a = undefined } => {},
+// undefined_operands.zig:95:23: error[undefined-value]: use of undefined value here causes illegal behavior
+//   | _ = @errorFromInt(undefined);
+// 25 errors
