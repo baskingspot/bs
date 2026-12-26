@@ -7298,3 +7298,28 @@ pub const case_6402 = .{ struct {
         return same(Ends) * 10 + same(Inner) + same(Wide) + same(Far);
     }
 }.run, 91 };
+
+pub const case_6000 = .{ struct {
+    // How far constants that a call initializes are from their type's
+    // alignment, in frames that start at different multiples of 16 bytes.
+    const S = struct { x: [2]u32 align(64), y: u64 };
+    var rt: u64 = 3;
+    var sink: ?*const anyopaque = null;
+    noinline fn make(x: u64) anyerror!S {
+        if (x == 100) return error.No;
+        return .{ .x = .{ @intCast(x), 2 }, .y = x + rt };
+    }
+    noinline fn misaligned(comptime words: usize, depth: u64) u64 {
+        var pad: [words]u64 = @splat(depth);
+        sink = &pad;
+        const a = make(depth);
+        const bad = @intFromPtr(&a) % 64;
+        const rest = if (depth == 0) 0 else misaligned(words, depth - 1);
+        return bad + rest + pad[words - 1] - depth;
+    }
+    pub fn run() u64 {
+        var sum: u64 = 0;
+        inline for (.{ 2, 4, 6, 8, 10 }) |words| sum += misaligned(words, 4);
+        return sum;
+    }
+}.run, 0 };

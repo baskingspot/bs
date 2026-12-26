@@ -5118,7 +5118,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             };
             if (cg.copy_of.count() != 0) if (cg.copy_of.get(@backingInt(inst))) |v| if (v != no_copy) switch (cg.homes[v]) {
                 // The memory of its initializer, already in place.
-                .slot => |off| if (@rem(off, @as(i32, @intCast(alignment))) == 0) {
+                .slot => |off| if (alignment <= 16 and @rem(off, @as(i32, @intCast(alignment))) == 0) {
                     cg.homes[@backingInt(inst)] = .{ .frame_addr = off };
                     return;
                 },
