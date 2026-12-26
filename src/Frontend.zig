@@ -609,7 +609,7 @@ pub fn lintFindings(fe: *const Frontend, arena: Allocator, index: File.Index) ![
     if (fe.blobCache()) |blobs| if (blobs.loadLintFacts(arena, fe.io, name)) |bytes| {
         if (try Linter.decode(arena, bytes)) |findings| return findings;
     };
-    const syntax = try fe.syntaxOf(index);
+    const syntax = try fe.syntaxOf(&fe.files.items[@backingInt(index)]);
     if (syntax.tree.errors.len != 0) return &.{};
     const findings = Linter.run(arena, syntax.source, syntax.tree, f.sub_path);
     if (fe.blobCache()) |blobs| blobs.saveLintFacts(fe.io, name, try Linter.encode(arena, findings));
@@ -623,7 +623,7 @@ pub fn lintFindings(fe: *const Frontend, arena: Allocator, index: File.Index) ![
 pub fn deprecations(fe: *const Frontend, arena: Allocator, index: File.Index) ![]const Linter.Deprecation {
     const f = &fe.files.items[@backingInt(index)];
     if (try fe.cachedDeprecations(arena, f.content_hash)) |table| return table;
-    const syntax = try fe.syntaxOf(index);
+    const syntax = try fe.syntaxOf(&fe.files.items[@backingInt(index)]);
     const table = try Linter.deprecations(arena, &syntax.tree);
     if (fe.blobCache()) |blobs| blobs.saveLintFacts(fe.io, deprecationsName(f.content_hash), try Linter.encodeDeprecations(arena, table));
     return table;
@@ -667,16 +667,15 @@ fn lintFactsName(f: *const File) [32]u8 {
 /// The syntax tree of a file, read and parsed again on first use. For error
 /// reporting; thread-safe.
 pub fn tree(fe: *const Frontend, index: File.Index) Allocator.Error!*const Ast {
-    return &(try fe.syntaxOf(index)).tree;
+    return &(try fe.syntaxOf(&fe.files.items[@backingInt(index)])).tree;
 }
 
 /// The source of a file, read again on first use. Thread-safe.
 pub fn source(fe: *const Frontend, index: File.Index) Allocator.Error![:0]const u8 {
-    return (try fe.syntaxOf(index)).source;
+    return (try fe.syntaxOf(&fe.files.items[@backingInt(index)])).source;
 }
 
-fn syntaxOf(fe: *const Frontend, index: File.Index) Allocator.Error!*const Syntax {
-    const f = &fe.files.items[@backingInt(index)];
+fn syntaxOf(fe: *const Frontend, f: *File) Allocator.Error!*const Syntax {
     f.syntax_mutex.lockUncancelable(fe.io);
     defer f.syntax_mutex.unlock(fe.io);
     if (f.syntax) |*s| return s;
@@ -1703,6 +1702,7 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
     }
     var i: usize = 0;
     var any_missing = false;
+    var ok = true;
     while (i < order.items.len) : (i += 1) {
         const job = order.items[i];
         if (job.missing) |err| {
@@ -1714,6 +1714,14 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
             try fe.addMissingFile(errors, importer, job, err);
             any_missing = true;
             continue;
+        }
+        // Not `zir.hasCompileErrors()`: that would fault in a page of every file.
+        if (job.has_errors) {
+            const f = &job.file;
+            if (!f.zir_ready.load(.acquire)) fe.ensureZir(f);
+            const syntax = try fe.syntaxOf(f);
+            try errors.addZirErrorMessages(f.zir, syntax.tree, syntax.source, f.display_path);
+            if (f.zir.loweringFailed()) ok = false;
         }
         for (job.zon_imports) |sub_path| {
             const path = try Io.Dir.path.join(gpa, &.{ fe.module(job.file.module).root_dir, sub_path });
@@ -1765,15 +1773,6 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
         fe.file_map.putAssumeCapacityNoClobber(e.key_ptr.*, index);
     }
     moved = true;
-
-    var ok = true;
-    for (fe.files.items[base..], order.items, base..) |*f, job, index| {
-        // Not `f.zir.hasCompileErrors()`: that would fault in a page of every file.
-        if (!job.has_errors) continue;
-        const syntax = try fe.syntaxOf(@fromBackingInt(@intCast(index)));
-        try errors.addZirErrorMessages(f.zir, syntax.tree, syntax.source, f.display_path);
-        if (f.zir.loweringFailed()) ok = false;
-    }
 
     // Record what this build learned about file stats.
     for (&fe.caches) |*slot| {
