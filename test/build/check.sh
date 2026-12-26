@@ -80,6 +80,8 @@ if echo 'fn f() void { const y = 1; }' | "$bs" ast-check --color off >"$work/log
 expect "<stdin>:1:21: error: unused local constant"
 if "$bs" build-exe src/main.zig -femit-bin=nowhere/hello >"$work/log" 2>&1; then fail "bs build-exe writes to a directory that does not exist"; fi
 expect 'error: unable to open output directory "nowhere": FileNotFound'
+if ZIG_LIB_DIR=/nowhere "$bs" build >"$work/log" 2>&1; then fail "bs build takes a lib directory that does not exist"; fi
+expect "error: no zig lib directory at '/nowhere', which ZIG_LIB_DIR names"
 
 # C's init entries run before Zig's, also in a build that compiles only the C
 # source again.

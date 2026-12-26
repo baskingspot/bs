@@ -23,6 +23,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
 const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
@@ -466,7 +467,7 @@ test "libc's headers and position independence follow the target" {
         .{ .target = "x86_64-linux-gnu", .flags = &.{ "-lc", "-DA=1" }, .pic = "-fPIC", .dirs = "compiler/aro/include include libc/include/x86-linux-gnu libc/include/generic-glibc libc/include/x86-linux-any libc/include/any-linux-any" },
         .{ .target = "x86_64-linux-musl", .pic = "-fno-PIC", .dirs = "compiler/aro/include include" },
     }) |case| {
-        const args = try std.mem.concat(pool.allocator(), []const u8, &.{ case.flags, &.{ "--zig-lib-dir", "/lib", "--global-cache-dir", "/global", "-target", case.target, "s.h" } });
+        const args = try std.mem.concat(pool.allocator(), []const u8, &.{ case.flags, &.{ "--zig-lib-dir", build_options.zig_lib_dir, "--global-cache-dir", "/global", "-target", case.target, "s.h" } });
         const req = try parse(init, args);
         try testing.expectEqualStrings("s.h", req.source);
         const argv = (try arguments(init, &req, "translate-c", "/lib", "/global")).items;

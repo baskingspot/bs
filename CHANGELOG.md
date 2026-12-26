@@ -47,6 +47,7 @@ Changes a user of bs notices, newest first, in the
 - C objects compiled with `-fPIC -fno-plt`, as Arch Linux compiles its packages, link when they use thread-locals. bs said that it does not link `R_X86_64_TLSGD` yet.
 - A program compiled without `-fPIC` that uses a shared library's variable is an error, as zig's, when the library protects the variable or gives it no type or size. bs made a copy the library did not use, or read code as the variable. A damaged shared library no longer crashes bs.
 - Killing `bs build` stops the build: its build runner, which went on compiling and running steps, gets the signal too.
+- A `--zig-lib-dir`, `--zig-lib=` or `ZIG_LIB_DIR` that names no zig lib directory is an error that says so and where the path came from. It was `std/std.zig:1:1: unable to load "std.zig"`.
 
 ## [0.2.2] - 2026-12-25
 

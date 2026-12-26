@@ -120,13 +120,16 @@ fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, glob
 
 /// The zig lib directory a compilation uses: `override` (`--zig-lib-dir`,
 /// `--zig-lib=`), else ZIG_LIB_DIR, else the default. Exits with an error
-/// when the default is needed and there is none. Its files are checked for
+/// when that directory holds no std. Its files are checked for
 /// edits like the program's: people edit std too (owner, 2026-12-23).
 pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8) ![]const u8 {
-    return override orelse environ.get("ZIG_LIB_DIR") orelse switch (try defaultLibDir(arena, io, environ, global_cache)) {
-        .path => |p| p,
+    const named = override orelse environ.get("ZIG_LIB_DIR") orelse switch (try defaultLibDir(arena, io, environ, global_cache)) {
+        .path => |p| return p,
         .missing => |msg| diag.fatal("{s}", .{msg}),
     };
+    Io.Dir.cwd().access(io, try Io.Dir.path.join(arena, &.{ named, "std", "std.zig" }), .{}) catch |err|
+        diag.fatal("no zig lib directory at '{s}', which {s} names: unable to open its std/std.zig: {t}", .{ named, if (override != null) "the command line" else "ZIG_LIB_DIR", err });
+    return named;
 }
 
 /// The lib directory of upstream zig (`findZig`), else the one bs was
