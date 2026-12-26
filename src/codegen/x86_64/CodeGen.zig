@@ -7947,6 +7947,11 @@ pub fn ptrTarget(emit: *Emit, ptr: Index) Error!PtrTarget {
         .int, .comptime_alloc => unreachable, // handled by callers / rejected by Sema
     };
     t.off += @intCast(p.byte_offset);
+    // A relocation's addend and an address operand's offset are 32 bits.
+    if (std.math.cast(i32, t.off) == null) {
+        try emit.linkError(null, "bs does not support a constant pointer 2 GiB or more into a variable yet", .{});
+        return error.CodegenFail;
+    }
     return t;
 }
 

@@ -1670,7 +1670,7 @@ pub fn addError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, comptime f
 
 /// Reports an error of the link, which is at no place in the source, or at
 /// the `extern` declaration of `symbol` if the user's files have one.
-fn linkError(emit: *Emit, symbol: ?[]const u8, comptime fmt: []const u8, args: anytype) !void {
+pub fn linkError(emit: *Emit, symbol: ?[]const u8, comptime fmt: []const u8, args: anytype) !void {
     return emit.appendError(.{ .file = 0, .span = .{ .start = 0, .end = 0, .main = 0 }, .msg = undefined, .no_loc = true, .symbol = symbol }, fmt, args);
 }
 

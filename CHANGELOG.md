@@ -86,6 +86,7 @@ Changes a user of bs notices, newest first, in the
 - `flag == false` and `flag != true` on an `undefined` bool agree with `!flag`, as in zig. bs compared the whole byte and took both `flag == true` and `flag == false` as false.
 - On x86_64, a `const` that a call initializes has its type's alignment when that is over 16 bytes. Some, such as `const r = f(); if (r) |*p|` with a struct that has an `align(64)` member, were at any multiple of 16.
 - A program with an array of over a billion elements, such as `var a: [1 << 30]u8 = @splat(0)`, fails with `OutOfMemory` where bs has no memory for it. bs overwrote its own memory and crashed.
+- A constant pointer 2 GiB or more into a variable, such as `&a[1 << 31]`, is an error. bs crashed.
 - Container-level assembly takes `.balign 256` and larger powers of two, up to 32768, which exception vectors need. bs said `bad alignment`.
 
 ## [0.2.2] - 2026-12-25
