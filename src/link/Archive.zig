@@ -235,13 +235,13 @@ fn definedSymbols(gpa: Allocator, obj: []const u8, names: *std.ArrayList(u8), co
     if (obj.len < @sizeOf(elf.Elf64_Ehdr)) return error.InvalidObject;
     const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, obj[0..@sizeOf(elf.Elf64_Ehdr)]);
     for (0..eh.e_shnum) |i| {
-        const sh = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff + i * @sizeOf(elf.Elf64_Shdr));
+        const sh = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff +| i * @sizeOf(elf.Elf64_Shdr));
         if (sh.sh_type != elf.SHT_SYMTAB) continue;
-        const strtab = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff + @as(u64, sh.sh_link) * @sizeOf(elf.Elf64_Shdr));
-        if (strtab.sh_offset + strtab.sh_size > obj.len) return error.InvalidObject;
+        const strtab = try readAt(elf.Elf64_Shdr, obj, eh.e_shoff +| @as(u64, sh.sh_link) * @sizeOf(elf.Elf64_Shdr));
+        if (strtab.sh_offset +| strtab.sh_size > obj.len) return error.InvalidObject;
         const strings = obj[strtab.sh_offset..][0..strtab.sh_size];
         for (sh.sh_info..sh.sh_size / @sizeOf(elf.Elf64_Sym)) |s| {
-            const sym = try readAt(elf.Elf64_Sym, obj, sh.sh_offset + s * @sizeOf(elf.Elf64_Sym));
+            const sym = try readAt(elf.Elf64_Sym, obj, sh.sh_offset +| s * @sizeOf(elf.Elf64_Sym));
             const bind = sym.st_bind();
             if (sym.st_shndx == elf.SHN_UNDEF or (bind != elf.STB_GLOBAL and bind != elf.STB_WEAK)) continue;
             if (sym.st_name >= strings.len) return error.InvalidObject;
@@ -253,7 +253,7 @@ fn definedSymbols(gpa: Allocator, obj: []const u8, names: *std.ArrayList(u8), co
 }
 
 fn readAt(comptime T: type, bytes: []const u8, offset: u64) !T {
-    if (offset + @sizeOf(T) > bytes.len) return error.InvalidObject;
+    if (offset +| @sizeOf(T) > bytes.len) return error.InvalidObject;
     return std.mem.bytesToValue(T, bytes[@intCast(offset)..][0..@sizeOf(T)]);
 }
 
@@ -282,6 +282,7 @@ pub const Reader = struct {
         if (!std.mem.startsWith(u8, bytes, "!<arch>\n")) return error.InvalidArchive;
         var r: Reader = .{ .bytes = bytes, .symbols = &.{}, .long_names = "" };
         var symbols: std.ArrayList(Symbol) = .empty;
+        var indexed = false;
         var off: u64 = 8;
         // The index and the name table come first.
         while (off < bytes.len) {
@@ -332,10 +333,32 @@ pub const Reader = struct {
                     symbols.appendAssumeCapacity(.{ .name = std.mem.sliceTo(strs[@intCast(strx)..], 0), .member = at });
                 }
             } else break;
+            indexed = indexed or !std.mem.eql(u8, h.raw_name, "//");
             off = h.next;
         }
+        if (!indexed) try r.indexMembers(arena, off, &symbols);
         r.symbols = symbols.items;
         return r;
+    }
+
+    /// The symbols of the members from `offset` on, for an archive without
+    /// an index (`ar rcS`), as upstream's linkers find them.
+    fn indexMembers(r: *const Reader, arena: Allocator, offset: u64, symbols: *std.ArrayList(Symbol)) Error!void {
+        var off = offset;
+        while (off < r.bytes.len) {
+            const h = try r.headerAt(off);
+            if (std.mem.startsWith(u8, h.data, elf.MAGIC)) {
+                var names: std.ArrayList(u8) = .empty;
+                var count: u64 = 0;
+                definedSymbols(arena, h.data, &names, &count) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArchive;
+                var it = std.mem.splitScalar(u8, names.items, 0);
+                for (0..@intCast(count)) |_| try symbols.append(arena, .{ .name = it.next().?, .member = off });
+            } else if (machoDefined(h.data)) |defined| {
+                var it = defined;
+                while (it.next() catch return error.InvalidArchive) |name| try symbols.append(arena, .{ .name = name, .member = off });
+            } else |_| {}
+            off = h.next;
+        }
     }
 
     /// The member whose header is at `offset`.
@@ -457,5 +480,25 @@ test "Darwin archive from upstream's llvm-ar" {
         const m = try ar.member(sym.member);
         try testing.expectEqualStrings(member, m.name);
         try testing.expectEqual(std.macho.MH_MAGIC_64, std.mem.readInt(u32, m.bytes[0..4], .little));
+    }
+}
+
+test "an archive without an index" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const object = @embedFile("elf_input_every.o");
+    const elf_archive = try build(arena, &.{ .{ .name = "every.o", .bytes = object }, .{ .name = "again.o", .bytes = object } });
+    for ([_][]const u8{ @embedFile("macho_input_lib.a"), elf_archive }) |bytes| {
+        const indexed: Reader = try .init(arena, bytes);
+        // The index is the first member.
+        const first = (try indexed.headerAt(8)).next;
+        const plain: Reader = try .init(arena, try std.mem.concat(arena, u8, &.{ bytes[0..8], bytes[@intCast(first)..] }));
+        try testing.expect(indexed.symbols.len > 2);
+        try testing.expectEqual(indexed.symbols.len, plain.symbols.len);
+        for (indexed.symbols, plain.symbols) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqual(want.member, got.member + first - 8);
+        }
     }
 }
