@@ -411,7 +411,8 @@ const Stmt = union(enum) {
     undef: struct { local: u16, ty: Ty },
     /// Of `undefined` where `undef`: `value` is what reads as that.
     assign: struct { to: Place, op: ?Bin, atomic: bool = false, undef: bool = false, value: *Expr },
-    when: struct { c: *Expr, then: []Stmt, other: []Stmt },
+    /// With `dies`, `then` ends in `@panic`.
+    when: struct { c: *Expr, dies: bool = false, then: []Stmt, other: []Stmt },
     pick: struct { on: *Expr, bodies: [3][]Stmt },
     /// `if (of) |local|`, or `|*local|`, with its `else` second, or a
     /// `switch` on a union.
@@ -786,7 +787,14 @@ const Machine = struct {
                     try m.store(at, v[0..leaves(x.to.ty)]);
                 }
             },
-            .when => |x| return m.block(f, if (try m.scalar(f, x.c) != 0) x.then else x.other),
+            .when => |x| {
+                const c = try m.scalar(f, x.c) != 0;
+                if (!c or !x.dies) return m.block(f, if (c) x.then else x.other);
+                const flow = try m.enterBlock(f, x.then);
+                if (flow == .next) return m.panic(.other);
+                try m.leaveBlock(f, x.then);
+                return flow;
+            },
             .pick => |x| return m.block(f, x.bodies[@intCast(@min(try m.scalar(f, x.on), 2))]),
             .open => |x| {
                 const t = x.of.ty;
@@ -843,7 +851,10 @@ const Machine = struct {
             .shorten => |x| {
                 const at = try m.address(f, x.of);
                 const len = (try m.elements(x.of.ty, at))[1];
-                m.mem[at + 1] = try m.binary(x.op, .usize, len, try m.scalar(f, x.by));
+                const new = try m.binary(x.op, .usize, len, try m.scalar(f, x.by));
+                // `by` moved the start of a slice that keeps its length.
+                if (new > m.mem[at + 1]) return error.Invalid;
+                m.mem[at + 1] = new;
             },
             .loop => |x| {
                 var i: u32 = x.start;
@@ -897,15 +908,15 @@ const Machine = struct {
                 t = partType(t, k);
             },
             .index => |e| {
-                const all = try m.elements(t, at);
                 const i = try m.scalar(f, e);
+                const all = try m.elements(t, at);
                 if (i >= all[1]) return m.outOfBounds(i, all[1]);
                 at = all[0] + @as(u32, @intCast(i)) * leaves(partType(t, 0));
                 t = partType(t, 0);
             },
             .slice => |x| {
-                const all = try m.elements(t, at);
                 const i = try m.scalar(f, x.from);
+                const all = try m.elements(t, at);
                 const to = i + partCount(x.ty);
                 if (to > all[1]) return m.outOfBounds(to, all[1]);
                 at = all[0] + @as(u32, @intCast(i)) * leaves(partType(t, 0));
@@ -1180,9 +1191,11 @@ const Machine = struct {
             },
             .slice => |x| {
                 const at = try m.address(f, x.of);
-                const all = try m.elements(x.of.ty, at);
                 const from = try m.scalar(f, x.from);
-                const to = if (x.to) |to| try m.scalar(f, to) else all[1];
+                const last = if (x.to) |to| try m.scalar(f, to) else null;
+                // The bounds may change which slice it is.
+                const all = try m.elements(x.of.ty, at);
+                const to = last orelse all[1];
                 if (from > to) return m.startGreaterThanEnd(from, to);
                 if (to > all[1]) return m.outOfBounds(to, all[1]);
                 out[0] = all[0] + from * leaves(partType(e.ty, 0));
@@ -1764,7 +1777,11 @@ const Render = struct {
                 try w.writeAll("if (");
                 try r.expr(x.c);
                 try w.writeAll(") ");
-                try r.braced(x.then);
+                if (x.dies) {
+                    try w.writeAll("{\n");
+                    try r.stmts(x.then);
+                    try w.writeAll("@panic(\"\");\n}");
+                } else try r.braced(x.then);
                 if (x.other.len != 0) {
                     try w.writeAll(" else ");
                     try r.braced(x.other);
@@ -2472,10 +2489,11 @@ const Generator = struct {
                 0, 1, 2 => try g.total(&list),
                 3, 4 => try g.choice(&list),
                 5, 15 => try g.unused(&list),
+                14 => try g.once(&list),
                 16 => try g.restore(&list),
                 17, 18 => try g.peek(&list),
                 7, 8, 9 => try g.lend(&list),
-                12, 13, 14 => try g.update(&list),
+                12, 13 => try g.update(&list),
                 40, 41 => try g.guard(&list),
                 61, 62, 63 => try g.bounded(&list),
                 42, 43, 44 => try g.open(&list),
@@ -3007,17 +3025,64 @@ const Generator = struct {
         return (try g.place(g.any(Ty, tys), .write, 0)).?;
     }
 
+    /// A variable that only the first trip of a loop sets and every trip
+    /// reads: no other computes its value.
+    fn once(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
+        if (g.locals.items.len >= 36 or g.loops == 2) return;
+        const ty = g.any(Ty, &.{ .u8, .i32, .u32, .u64, .f64, .T, .S });
+        const value = try g.expr(ty, 2);
+        const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = true, .known = false });
+        g.seen.set(l);
+        try out.append(g.arena, .{ .undef = .{ .local = l, .ty = ty } });
+        const outer = g.visible.items.len;
+        defer g.visible.shrinkRetainingCapacity(outer);
+        const i = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
+        g.seen.set(i);
+        g.loops += 1;
+        defer g.loops -= 1;
+        const first = try g.make(.bool, .{ .cmp = .{ .tag = .eq, .l = try g.make(.usize, .{ .read = g.whole(i) }), .r = try g.lit(.usize, 0) } });
+        const set = try g.arena.dupe(Stmt, &.{.{ .assign = .{ .to = g.whole(l), .op = null, .value = value } }});
+        var body: std.ArrayList(Stmt) = .empty;
+        try body.append(g.arena, .{ .when = .{ .c = first, .then = set, .other = &.{} } });
+        try g.observe(&body, l);
+        try body.appendSlice(g.arena, try g.stmts(2));
+        try out.append(g.arena, .{ .loop = .{ .local = i, .trips = g.r.intRangeAtMost(u8, 2, 9), .limit = null, .body = body.items } });
+    }
+
     /// Writes a local, then its old value back: `old` is computed while
     /// the local's register still holds what is written between.
     fn restore(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
-        if (g.locals.items.len >= 38) return;
-        const ty = g.any(Ty, &scalars);
+        if (g.locals.items.len >= 36) return;
+        const checks = g.loops != 2 and g.chance(40);
+        const ty = if (checks and g.r.boolean()) .bool else g.any(Ty, &scalars);
         const first = try g.expr(ty, 1);
         const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = false, .known = known(g, first) });
         g.seen.set(l);
         try out.append(g.arena, .{ .let = .{ .local = l, .value = first } });
         const part = g.whole(l);
         const now = try g.make(part.ty, .{ .read = part });
+        // Its next value is known before a check of this one, in a loop, so
+        // that both are run-time values.
+        if (checks) {
+            const outer = g.visible.items.len;
+            const counter = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
+            const old = try g.local(.{ .ty = ty, .kind = .value, .fixed = true, .known = false });
+            g.seen.set(old);
+            const next = try g.expr(ty, 1);
+            const new = try g.local(.{ .ty = ty, .kind = .value, .fixed = true, .known = known(g, next) });
+            g.seen.set(new);
+            const last = try g.make(ty, .{ .read = g.whole(old) });
+            const check = if (ty == .bool) last else try g.compare(1);
+            const body = try g.arena.dupe(Stmt, &.{
+                .{ .let = .{ .local = old, .value = now } },
+                .{ .let = .{ .local = new, .value = next } },
+                if (!g.leaf and g.r.boolean()) .{ .note = last } else .{ .when = .{ .c = check, .dies = true, .then = try g.dying(), .other = &.{} } },
+                .{ .assign = .{ .to = part, .op = null, .value = try g.make(ty, .{ .read = g.whole(new) }) } },
+            });
+            g.visible.shrinkRetainingCapacity(outer);
+            try out.append(g.arena, .{ .loop = .{ .local = counter, .trips = g.r.intRangeAtMost(u8, 1, 5), .limit = null, .body = body } });
+            return g.note(out, try g.make(ty, .{ .read = part }));
+        }
         const value = if (g.r.boolean()) now else try g.make(part.ty, .{ .bin = .{ .tag = .add_wrap, .l = now, .r = try g.literal(part.ty) } });
         const old = try g.local(.{ .ty = part.ty, .kind = .value, .fixed = true, .known = known(g, value) });
         g.seen.set(old);
@@ -3059,6 +3124,16 @@ const Generator = struct {
         g.loops += 1;
         defer g.loops -= 1;
         var body: std.ArrayList(Stmt) = .empty;
+        // The value before, which a panic reads after a call.
+        if (g.chance(25)) {
+            const old = try g.local(.{ .ty = part.ty, .kind = .value, .fixed = true, .known = false });
+            g.seen.set(old);
+            try body.append(g.arena, .{ .let = .{ .local = old, .value = try g.make(part.ty, .{ .read = g.whole(sum) }) } });
+            var then: std.ArrayList(Stmt) = .empty;
+            try g.note(&then, try g.lit(.u8, 3));
+            try g.note(&then, try g.make(part.ty, .{ .read = g.whole(old) }));
+            try body.append(g.arena, .{ .when = .{ .c = try g.compare(1), .dies = true, .then = then.items, .other = &.{} } });
+        }
         const add: Stmt = .{ .assign = .{ .to = g.whole(sum), .op = .add_wrap, .value = try g.make(part.ty, .{ .read = part }) } };
         const write: Stmt = .{ .assign = .{ .to = g.alias(part), .op = if (g.chance(60)) .add_wrap else null, .value = try g.expr(part.ty, 1) } };
         switch (how) {
@@ -3179,10 +3254,35 @@ const Generator = struct {
         try g.note(out, try g.make(p.ty, .{ .read = p }));
     }
 
+    /// A value computed before a call and used after it.
+    fn held(g: *Generator, ty: Ty, d: u8) Error!*Expr {
+        const value = try g.expr(ty, d);
+        const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = true, .known = known(g, value) });
+        g.seen.set(l);
+        g.label += 1;
+        const label = g.label;
+        const body = try g.arena.dupe(Stmt, &.{ .{ .let = .{ .local = l, .value = value } }, .{ .note = try g.lit(.u8, 4) } });
+        return g.make(ty, .{ .block = .{ .label = label, .stmts = body, .c = try g.lit(.bool, 0), .early = try g.lit(ty, 0), .last = try g.make(ty, .{ .read = g.whole(l) }) } });
+    }
+
     fn scope(g: *Generator, n: i32) Error![]Stmt {
         const outer = g.visible.items.len;
         defer g.visible.shrinkRetainingCapacity(outer);
         return g.stmts(n);
+    }
+
+    /// What a function does before it panics: it reads values after calls
+    /// that no path which continues makes.
+    fn dying(g: *Generator) Error![]Stmt {
+        const outer = g.visible.items.len;
+        defer g.visible.shrinkRetainingCapacity(outer);
+        var list: std.ArrayList(Stmt) = .empty;
+        if (g.chance(30)) try list.appendSlice(g.arena, try g.stmts(1));
+        for (0..g.r.intRangeAtMost(u8, 1, 3)) |_| {
+            const ty = g.any(Ty, &numbers);
+            try g.note(&list, try g.read(ty, 0) orelse try g.expr(ty, 1));
+        }
+        return list.items;
     }
 
     fn local(g: *Generator, l: Local) Error!u16 {
@@ -3236,7 +3336,8 @@ const Generator = struct {
                 const atomic_ = op == null and isAtomic(ty) and !packedPart(to, .pointer) and g.chance(15);
                 break :s .{ .assign = .{ .to = to, .op = op, .atomic = atomic_, .value = try g.expr(ty, 2) } };
             },
-            17, 18 => .{ .when = .{ .c = try g.expr(.bool, 1), .then = try g.scope(3), .other = if (g.chance(50)) try g.scope(3) else &.{} } },
+            17 => .{ .when = .{ .c = try g.expr(.bool, 1), .then = try g.scope(3), .other = if (g.chance(50)) try g.scope(3) else &.{} } },
+            18 => .{ .when = .{ .c = try g.expr(.bool, 1), .dies = true, .then = try g.dying(), .other = &.{} } },
             19, 34, 35 => .{ .pick = .{ .on = try g.expr(.u8, 1), .bodies = .{ try g.scope(2), try g.scope(2), try g.scope(2) } } },
             20, 21, 22 => s: {
                 if (full or g.loops == 2) return;
@@ -3545,7 +3646,7 @@ const Generator = struct {
                     body.clearRetainingCapacity();
                     g.visible.shrinkRetainingCapacity(outer);
                 };
-                return g.make(ty, .{ .block = .{ .label = label, .stmts = body.items, .c = try g.expr(.bool, d), .early = try g.expr(ty, d), .last = try g.expr(ty, d) } });
+                return g.make(ty, .{ .block = .{ .label = label, .stmts = body.items, .c = try g.expr(.bool, d), .early = try g.expr(ty, d), .last = if (isScalar(ty) and !g.leaf and g.chance(40)) try g.held(ty, d) else try g.expr(ty, d) } });
             },
             else => {},
         }
