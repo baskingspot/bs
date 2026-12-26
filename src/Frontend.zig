@@ -284,10 +284,10 @@ pub const Options = struct {
     zigc: bool = false,
 };
 
-/// Whether testing `main_src_path` tests the std module itself: as
-/// upstream, testing `<lib>/std/std.zig` makes std the module under test
-/// rather than loading a second copy of it.
-pub fn testsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const u8) !bool {
+/// Whether `main_src_path` is the std module itself: as upstream, building
+/// or testing `<lib>/std/std.zig` makes std the main module rather than
+/// loading a second copy of it.
+pub fn mainIsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const u8) !bool {
     const resolved = try Io.Dir.path.resolveAlloc(gpa, &.{main_src_path});
     defer gpa.free(resolved);
     const std_root = try Io.Dir.path.resolveAlloc(gpa, &.{ zig_lib_dir, "std", "std.zig" });
@@ -331,12 +331,16 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
         .cache = .global,
     });
     if (options.main_src_path) |path| {
-        if (try testsStd(gpa, zig_lib_dir, path)) {
+        if (try mainIsStd(gpa, zig_lib_dir, path)) {
             fe.main_module = .std;
         } else {
             fe.main_module = @fromBackingInt(@intCast(fe.modules.items.len));
             try fe.addModule("=main", path, .local);
         }
+    } else if (options.root_dir == null and try mainIsStd(gpa, zig_lib_dir, options.root_src_path)) {
+        // `=root` stays, with no file: `@import("root")` is std.
+        fe.main_module = .std;
+        for (fe.modules.items) |*m| m.root_mod = .std;
     }
     // Where each `-M` module is. As upstream, one named `std` is the std of
     // the whole compilation, unless std itself is under test.
@@ -1582,16 +1586,17 @@ const max_roots = 8;
 pub fn loadAll(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip) !bool {
     var roots: [max_roots]Root = undefined;
     var n: usize = 0;
-    roots[n] = .{ .module = .root, .sub_path = fe.module(.root).root_file };
+    const root = fe.module(.root).root_mod;
+    roots[n] = .{ .module = root, .sub_path = fe.module(root).root_file };
     n += 1;
     // As upstream, std is always analyzed: std.start and the panic
     // handlers in `std.lang.panic` come from it.
-    if (fe.load_std) {
+    if (fe.load_std and root != .std) {
         roots[n] = .{ .module = .std, .sub_path = fe.module(.std).root_file };
         n += 1;
     }
     // `bs test` also analyzes the module under test.
-    if (fe.main_module != .root) {
+    if (fe.main_module != root) {
         roots[n] = .{ .module = fe.main_module, .sub_path = fe.module(fe.main_module).root_file };
         n += 1;
     }
@@ -2338,6 +2343,30 @@ test "loads every file a compilation can start from" {
     defer errors.deinit();
     try testing.expect(try fe.loadAll(&errors));
     try testing.expectEqual(8, fe.files.items.len);
+}
+
+test "std as the root module is one module" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "std");
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "const root = @import(\"root\");\nconst start = @import(\"start.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/start.zig", .data = "const std = @import(\"std.zig\");\n" });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const lib = try arena.allocator().print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var fe: Frontend = try .init(gpa, io, lib, .{
+        .root_src_path = try arena.allocator().print("{s}/std/../std/std.zig", .{lib}),
+        .builtin_dir = "/nonexistent",
+    });
+    defer fe.deinit();
+    var errors: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer errors.deinit();
+    try testing.expect(try fe.loadAll(&errors));
+    try testing.expectEqual(2, fe.files.items.len);
+    try testing.expectEqual(fe.main_module, fe.familyModule(fe.files.items[0].module, "root").?);
 }
 
 test "reuses cached ZIR, drops stale guessed imports, and reports errors in cached files" {

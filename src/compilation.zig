@@ -95,15 +95,16 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
 /// Hashes the options that decide what analysis and CodeGen make while
 /// nothing records that they did, which a donor must share
 /// (`Incremental.donorKey`). An option not placed here does not compile.
-/// `tests_std` is whether a test build tests std itself: only the module
-/// under test has tests among its roots, so that decides which of std's
-/// containers have effects (`Sema.noteEffects`), and a donor's unit that
+/// `main_is_std` is whether std itself is the main module. In a build,
+/// `@import("root")` then names std. In a test, only the module under test
+/// has tests among its roots, so that decides which of std's containers
+/// have effects (`Sema.noteEffects`), and a donor's unit that
 /// evaluated one without them has no `effects` reference to its namespace,
 /// through which the recorded graph reaches the container's tests.
-fn donorOptions(opts: *const options.Options, tests_std: bool) u64 {
+fn donorOptions(opts: *const options.Options, main_is_std: bool) u64 {
     @setEvalBranchQuota(10_000);
     const Field = std.meta.FieldEnum(options.Options);
-    var h: std.hash.Wyhash = .init(@intFromBool(tests_std));
+    var h: std.hash.Wyhash = .init(@intFromBool(main_is_std));
     inline for (@typeInfo(options.Options).@"struct".field_names) |name| {
         const value = @field(opts, name);
         switch (@field(Field, name)) {
@@ -415,10 +416,9 @@ pub const Job = struct {
     pub fn openCache(job: *const Job, out_path: ?[]const u8) ?Incremental {
         const env = job.environ_map;
         if (out_path == null or !job.cacheable()) return null;
-        const tests_std = job.opts.command.isTest() and
-            (Frontend.testsStd(job.gpa, job.zig_lib_dir, job.opts.root_src_path) catch diag.fatal("out of memory", .{}));
+        const main_is_std = Frontend.mainIsStd(job.gpa, job.zig_lib_dir, job.opts.root_src_path) catch diag.fatal("out of memory", .{});
         // A cache that cannot be opened (a full disk, say) costs reuse, not the build.
-        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, donorOptions(&job.opts, tests_std), job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
+        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, donorOptions(&job.opts, main_is_std), job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
             std.log.warn("unable to use the cache: {t}", .{err});
             return null;
         };

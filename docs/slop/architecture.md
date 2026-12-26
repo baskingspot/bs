@@ -5424,8 +5424,9 @@ analyzing everything.
   are keyed `=root:` or `=main:` in every compilation, whether the build
   links an object,
   which CodeGen reads (an object imports what it does not define), and
-  whether a test build tests std itself (`bs test <lib>/std/std.zig`,
-  `Frontend.testsStd`). Only the module under test has tests among its
+  whether std itself is the main module (`bs test <lib>/std/std.zig`,
+  `Frontend.mainIsStd`). In a build, `@import("root")` in std then names
+  std. In a test, only the module under test has tests among its
   roots, so that decides which of std's containers have effects
   (`Sema.noteEffects`): a std container that a `bs test main.zig` donor
   evaluated has no `effects` reference, and a std test build that loaded
