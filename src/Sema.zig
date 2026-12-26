@@ -4697,6 +4697,7 @@ fn resolveBlock(sema: *Sema, parent: *Block, src: Src, child: *Block, merges: *B
         try sema.coerceBrOperand(child, br, result_ty, result, src);
     }
     try sema.addBlock(parent, merges.block_inst, result_ty, child.instructions.items);
+    if (try sema.onePossibleValue(result_ty)) |v| return .fromInterned(v);
     // A block whose result is comptime-known in every branch still runs
     // its side effects; its value is the IR block.
     return merges.block_inst.toRef();
@@ -17352,7 +17353,8 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
                     const ep = try sema.ptrElemPtrVal(slice_ptr, ip.intValue(u64, iv).?);
                     if (try sema.comptimeLoadOrNull(block, src, ep)) |v| return .fromInterned(v);
                 };
-                if (block.is_comptime) if (try sema.indexedOnePossibleValue(ty)) |v| return .fromInterned(v);
+                try sema.resolveLayout(block, src, p.child);
+                if (try sema.indexedOnePossibleValue(ty)) |v| return .fromInterned(v);
                 try sema.requireRuntimeOrDrop(block, src);
                 try sema.runtimeElemAccess(block, src, p.child);
                 if (sema.escapesComptimeVar(lhs)) try sema.validateRuntimeValue(block, src, lhs);
@@ -17997,6 +17999,8 @@ fn optionalPayload(sema: *Sema, block: *Block, src: Src, operand: Ref, safe: boo
         const ok = try sema.addUnOp(block, .is_non_null, operand);
         try sema.addSafetyCheck(block, ok, .unwrap_null, .none, .none);
     }
+    try sema.resolveLayout(block, src, child);
+    if (try sema.onePossibleValue(child)) |v| return .fromInterned(v);
     return sema.addTyOp(block, .optional_payload, child, operand);
 }
 
@@ -18100,6 +18104,8 @@ fn errUnionPayload(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileEr
         }
     }
     try sema.requireRuntimeOrDrop(block, src);
+    try sema.resolveLayout(block, src, payload_ty);
+    if (try sema.onePossibleValue(payload_ty)) |v| return .fromInterned(v);
     return sema.addTyOp(block, .unwrap_errunion_payload, payload_ty, operand);
 }
 
