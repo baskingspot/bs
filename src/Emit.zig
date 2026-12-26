@@ -1390,8 +1390,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
     const converted = try in.convert(InputResolver{ .emit = emit });
     // Zig's own array entries are ordered with the objects'.
     for (converted.places) |p| try emit.link_sections.put(emit.gpa, p.key, .{ .name = p.name, .path = "", .inst = 0, .zig = false });
-    for (in.errors.items) |msg| try emit.inputError(msg);
-    if (in.errors.items.len != 0) return false;
+    if (!try emit.reportInputErrors(in)) return false;
     emit.owner = .input;
     defer emit.owner = .link;
     for (converted.atoms) |atom| try emit.addAtom(atom);
@@ -1439,8 +1438,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
 /// no shared libraries to copy data from.
 fn convertMachOInputs(emit: *Emit, in: *MachOInput) !bool {
     const converted = try in.convert(InputResolver{ .emit = emit });
-    for (in.errors.items) |msg| try emit.inputError(msg);
-    if (in.errors.items.len != 0) return false;
+    if (!try emit.reportInputErrors(in)) return false;
     emit.owner = .input;
     defer emit.owner = .link;
     for (converted.atoms) |atom| try emit.addAtom(atom);
@@ -1682,6 +1680,12 @@ fn inputError(emit: *Emit, msg: []const u8) !void {
     return emit.linkError(null, "{s}", .{msg});
 }
 
+/// Reports the errors found in `in` so far. Returns whether it has none.
+fn reportInputErrors(emit: *Emit, in: anytype) !bool {
+    for (in.errors.items) |msg| try emit.inputError(msg);
+    return in.errors.items.len == 0;
+}
+
 /// Adds `err` with its message, and the code of the message's format.
 fn appendError(emit: *Emit, err: Zcu.ErrorMsg, comptime fmt: []const u8, args: anytype) !void {
     const zcu = emit.zcu;
@@ -1748,6 +1752,11 @@ pub fn finish(emit: *Emit) !bool {
         try emit.nameAtoms();
         return true;
     }
+    // Before the slots: an archive member that cannot be read leaves the
+    // names it defines undefined.
+    if (emit.inputs) |in| switch (in) {
+        inline else => |p| if (!try emit.reportInputErrors(p)) return false,
+    };
     // Before the slots, which can bind to its symbols.
     if (!try global_asm.assembleAll(emit)) return false;
     // Before the declarations: a slot can request an exported one.
