@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
+//! stdout: "1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n"
 //! Debug fills undefined memory with 0xaa, as upstream: small values with
 //! stores, large ones (here, past 128 bytes) with `rep stosb`, both for
 //! an undefined local and for `undefined` stored through a pointer. A
@@ -102,6 +102,26 @@ fn undefinedAgain() bool {
         @as(u64, @bitCast(f)) == 0xaaaa_aaaa_aaaa_aaaa and sum == 0xaaaa_aaaa_aaaa_aaab;
 }
 
+/// An undefined value that is a divisor in the same function, whose
+/// lowering looks at a constant one's value.
+noinline fn divisor(p: *u32, q: *i64) bool {
+    p.* = undefined;
+    const r = p.* % p.*;
+    p.* = undefined;
+    const d = 0xffff_ffff / p.*;
+    q.* = undefined;
+    return r == 0 and d == 1 and @divFloor(@as(i64, @intCast(small(three))), q.*) == -1;
+}
+
+/// An undefined index into a local whose fill may be dead.
+noinline fn index(p: *usize) bool {
+    var a: [2]u32 = undefined;
+    a[0] = 1;
+    p.* = undefined;
+    if (no) a[p.*] = 2;
+    return a[0] == 1 and a[1] == 0xaaaa_aaaa;
+}
+
 /// One field written, the whole struct read as bytes.
 fn structBytes() bool {
     const S = extern struct { a: u16, b: u16 };
@@ -177,6 +197,11 @@ fn main() callconv(.c) noreturn {
     rt.printInt(@intFromBool(loopReadFirst()));
     rt.printInt(@intFromBool(promoted()));
     rt.printInt(@intFromBool(undefinedAgain()));
+    var p: u32 = 1;
+    var q: i64 = 1;
+    rt.printInt(@intFromBool(divisor(&p, &q)));
+    var i: usize = 1;
+    rt.printInt(@intFromBool(index(&i)));
     rt.printInt(@intFromBool(structBytes()));
     rt.printInt(@intFromBool(whole()));
     rt.printInt(@intFromBool(local(128)));

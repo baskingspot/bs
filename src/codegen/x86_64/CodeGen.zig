@@ -6329,7 +6329,8 @@ fn rawFits(cg: *CodeGen, inst: Inst.Index, ty: Index) bool {
 fn binOp(cg: *CodeGen, tag: Inst.Tag, ty: Index, lhs: Ref, rhs: Ref) Error!void {
     const s = cg.signed(ty);
     try cg.load(.rax, lhs);
-    if (rhs.toInterned()) |v| switch (tag) {
+    // An undefined divisor (`x.* = undefined; y / x.*`) is loaded.
+    if (rhs.toInterned()) |v| if (cg.ip.keyTag(v) == .int) switch (tag) {
         .div_trunc, .div_floor, .div_ceil, .rem, .mod => {
             // The result is at most the dividend: it stays normalized.
             const d = intBits(cg.ip, v);

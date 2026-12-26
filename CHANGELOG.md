@@ -28,6 +28,7 @@ Changes a user of bs notices, newest first, in the
 - Errors name files without a leading `/` when bs runs in `/`, as in a container.
 - A local variable made `undefined` after its value reads as 0xaa bytes. When a function stored one value to it, as in `var x = f(); const p = &x; p.* = undefined; return a[p.*];`, bs read the old value.
 - A function that returns one of two large structs returns the right one. In `const x: Big = .{ ... }; const y = f(); if (y.ok) return y; return x;`, bs wrote `y` over `x` and always returned `y`.
+- A program compiles that divides by a value it has just made `undefined`, or indexes a local array with it, as in `p.* = undefined; return x / p.*;`. bs crashed.
 - A bounds or overflow check stays when the overflow bit it depends on was tested on only one path. After `p.v, p.o = @subWithOverflow(a, b); if (c) assert(p.o == 0);`, bs took `a - b` as not wrapped also where `c` was false, and `buf[p.v]` read past the end of `buf` without a panic.
 - A loop that waits for another thread, as in `while (true) if (s.ready.load(.acquire)) return s.data;`, reads `s.data` after the wait. When the function had read another field of `s` before the loop, bs read `s.data` before it too and returned the old value.
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.

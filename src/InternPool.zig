@@ -2439,8 +2439,10 @@ pub fn intToBig(ip: *const InternPool, index: Index, space: *[2]Limb) BigIntCons
     };
 }
 
-/// The value of an integer that fits in `T`, or null.
+/// The value of an integer that fits in `T`, or null. An undefined one has
+/// none.
 pub fn intValue(ip: *const InternPool, comptime T: type, index: Index) ?T {
+    if (ip.keyTag(index) == .undef) return null;
     const int = ip.keyPayload(.int, index);
     return switch (int.storage) {
         .u64 => |v| std.math.cast(T, v),
