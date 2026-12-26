@@ -1815,6 +1815,35 @@ test "a variable in a section is linked while the program names it" {
     }.check);
 }
 
+test "a declaration's data is linked while the program refers to it, not to its value" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const program =
+                \\const table: [4]u8 = .{ 1, 2, 3, 4 };
+                \\noinline fn len() u8 {
+                \\    return table.len;
+                \\}
+                \\noinline fn first() u8 {
+                \\    return for (&table) |*x| {
+                \\        if (x.* > 2) break x.*;
+                \\    } else 0;
+                \\}
+                \\
+            ;
+            for ([_]struct { []const u8, u8 }{
+                .{ "len() + first()", 7 },
+                .{ "len()", 4 },
+                .{ "len() + first()", 7 },
+                .{ "9", 9 },
+                .{ "len()", 4 },
+            }) |step| {
+                try p.write("main.zig", try p.arena.print("{s}pub fn main() u8 {{\n    return {s};\n}}\n", .{ program, step[0] }));
+                try p.expectExit("main.zig", .{}, step[1]);
+            }
+        }
+    }.check);
+}
+
 // The section of a variable or a function is a result of its declaration,
 // whatever file its name comes from.
 test "edits to the name of a linksection" {

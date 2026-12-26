@@ -3471,6 +3471,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
             if (ref.kind == .analyze or (ref.kind == .root and m.node(@intCast(x)).tag == @backingInt(Tag.namespace) and m.node(ref.value).tag != @backingInt(Tag.comptime_decl)))
                 return inc.lazyFallback("exports or tests no longer reached", .{});
         };
+        try inc.checkData(rp, final, write, node_refs.items, ref_starts, &reached, &gone);
     }
     // Which nodes are live now: those the walk reached, and those written
     // with what they depend on, but not one only analyzed to compare what
@@ -5655,6 +5656,47 @@ fn checkGone(inc: *const Incremental, rp: *const Replay, final: []const u32, wri
             if (!kept.isSet(p)) continue;
             if (reaches(m, p, x)) return inc.lazyFallback("node {d} (tag {d}) names node {d} (tag {d}), which is gone", .{ p, m.node(p).tag, x, m.node(x).tag });
         };
+    }
+}
+
+/// Falls back if a reached declaration has data that nothing refers to:
+/// `reached` includes the declarations of which only the value is read
+/// (`table.len`), whose data a full build does not emit. That can only
+/// happen to one that a node of `gone` referred to (those that refer to
+/// something else now, or are not reached) and to one reached again.
+fn checkData(inc: *const Incremental, rp: *const Replay, final: []const u32, write: []const bool, node_refs: []const NodeRef, ref_starts: []const u32, reached: *const std.bit_set.Dynamic, gone: *const std.bit_set.Dynamic) !void {
+    const gpa = inc.gpa;
+    const m = rp.m;
+    // The nodes to look at: not those written, whose data this build has.
+    var data: std.ArrayList(u32) = .empty;
+    defer data.deinit(gpa);
+    var gone_it = gone.iterator(.{});
+    while (gone_it.next()) |x| for (m.nodeRefs(@intCast(x))) |ref| if (ref.kind == .nav and reached.isSet(ref.value)) try data.append(gpa, ref.value);
+    var came = try m.reachedSet(gpa);
+    defer came.deinit(gpa);
+    const word_bits = @bitSizeOf(std.bit_set.Dynamic.MaskInt);
+    for (came.masks[0 .. (m.nodeCount() + word_bits - 1) / word_bits], 0..) |*w, k| w.* = reached.masks[k] & ~w.*;
+    var came_it = came.iterator(.{});
+    // The last word may have new nodes, which are written.
+    while (came_it.next()) |x| if (x < m.nodeCount() and m.node(@intCast(x)).tag == @backingInt(Tag.nav_val)) try data.append(gpa, @intCast(x));
+    var written: std.bit_set.Dynamic = try .initEmpty(gpa, reached.bit_length);
+    defer written.deinit(gpa);
+    var held: std.bit_set.Dynamic = try .initEmpty(gpa, reached.bit_length);
+    defer held.deinit(gpa);
+    for (final, write, 0..) |f, w, ni| if (w) {
+        written.set(f);
+        if (reached.isSet(f)) for (node_refs[ref_starts[ni]..ref_starts[ni + 1]]) |nr| if (nr.ref.kind == .nav) held.set(final[nr.ref.value]);
+    };
+    next: for (data.items) |t| {
+        if (held.isSet(t) or written.isSet(t) or m.atoms(t).len == 0) continue;
+        for (m.rrefs(t)) |part| for (part) |p| {
+            if (p == t or written.isSet(p) or !reached.isSet(p)) continue;
+            for (m.nodeRefs(p)) |ref| if (ref.kind == .nav and ref.value == t) {
+                held.set(t);
+                continue :next;
+            };
+        };
+        return inc.lazyFallback("nothing refers to the data of node {d}", .{t});
     }
 }
 

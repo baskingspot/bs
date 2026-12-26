@@ -5233,6 +5233,9 @@ records only what changed, and links from the manifest.
   record, or every later build would start from it and fail too, and a
   build in which a kept node names a gone one falls back to eager
   (`Incremental.checkGone`).
+  So does one that leaves a declaration's data with nothing that refers to
+  it while code still reads its value (`checkData`): the walk reaches the
+  declaration either way, and a full build does not emit the data.
   `BS_CACHE_CHECK` walks the graph the build leaves in full
   (`checkLiveReach`) and requires the same `reached` flags and linked
   nodes, and fails the build, as for an eager one, if they differ. It
