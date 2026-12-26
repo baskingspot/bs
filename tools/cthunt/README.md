@@ -110,6 +110,27 @@ first of each signature, and counts them all in its summary. A
 `wrong-value` whose comptime value is right but whose run time result
 is not is a backend bug; route it to whoever owns the backend.
 
+## Mutated programs
+
+`mutate.py` starts from programs people wrote: upstream's `test/behavior`,
+its refused programs (`test/cases/compile_errors`) and the corpus of
+`test/programs`. It changes a few tokens (a type, a value, an operator, a
+builtin, a name) and compares the place and text of every compile error of
+upstream zig and bs, or, with `--run`, which tests of an accepted program
+fail and what it prints. It reaches the rejected neighbors of ordinary
+programs, which `gen.py` rarely writes. A difference is reduced to the
+mutations it needs and saved in `.work/mutants/`.
+
+```sh
+python3 tools/cthunt/mutate.py --hours 1
+python3 tools/cthunt/mutate.py --run --only behavior/union
+python3 tools/cthunt/mutate.py --one 1234        # one seed, with its outcomes
+```
+
+Differences in text alone are often deliberate: bs names types where
+upstream names an operator. A program that only one compiler accepts, or
+another value, is a bug in one of them.
+
 ## Known noise
 
 - NaN sign and payload differ between compilers; the hunter prints no
