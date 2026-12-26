@@ -1671,6 +1671,7 @@ fn analyzeReifiedStructLayout(sema: *Sema, key: InternPool.ContainerType, info: 
     const backing = ip.keyPayload(.opt, key.captures[1]).val;
     const offsets = try ip.arena(Zcu.tid).alloc(u64, info.field_types.len);
     const src = block.nodeSrc(.zero);
+    try sema.checkReifiedNames(&block, src, .@"struct", info.field_names);
     try sema.structLayout(&block, src, info, layout, backing, offsets, info.field_aligns);
     if (layout == .@"extern") for (info.field_types) |t|
         try sema.checkExtern(&block, sema.callArgSrc(src, false, 3), t, .struct_field, "extern structs cannot contain fields of type '{f}'", .{FmtType{ .ip = ip, .ty = t, .decl_note = false }});
@@ -1805,7 +1806,54 @@ fn analyzeArgBody(sema: *Sema, block: *Block, baseline: Ast.Node.Index, body: []
     return sema.analyzeAsType(block, block.nodeSrc(.zero), try sema.resolveMemberBody(block, body, zir_inst, member_arg));
 }
 
+/// Checks an enum's explicit tag type. As upstream, an exhaustive enum
+/// without fields is backed by `noreturn`, and only such an enum.
+fn checkEnumTagType(sema: *Sema, block: *Block, src: Src, tag_ty: Index, empty_exhaustive: bool) CompileError!void {
+    switch (Type.class(sema.ip, tag_ty)) {
+        .int => if (empty_exhaustive) return sema.fail(block, src, "empty exhaustive enums must be backed by 'noreturn'", .{}),
+        .noreturn => if (!empty_exhaustive) return sema.fail(block, src, "non-empty enums cannot be backed by 'noreturn'", .{}),
+        else => return sema.fail(block, src, "expected integer tag type, found '{f}'", .{sema.fmtType(tag_ty)}),
+    }
+}
+
+/// Checks the field names of a type made by `@Struct`, `@Union` or `@Enum`
+/// at `src`. As upstream, a duplicate is at the names, noting the earlier
+/// field.
+fn checkReifiedNames(sema: *Sema, block: *Block, src: Src, kind: Zcu.ContainerKind, names: []const InternPool.String) CompileError!void {
+    const names_src = sema.callArgSrc(src, false, 2);
+    for (names, 0..) |name, i| for (names[0..i], 0..) |prev, k| if (prev == name) {
+        const err = sema.fail(block, names_src, "duplicate {t} field '{s}' at index '{d}'", .{ kind, sema.ip.stringSlice(prev), i });
+        try sema.zcu.addNote(sema.file, names_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "previous field at index '{d}'", .{k});
+        return err;
+    };
+}
+
+/// An `@Enum` type's fields and tag type were set when it was created.
+fn analyzeReifiedEnumLayout(sema: *Sema, info: *InternPool.ContainerInfo, node: Ast.Node.Index) CompileError!void {
+    const ip = sema.ip;
+    var block = sema.rootBlock(info.namespace, node, true);
+    defer block.deinitInsts();
+    const src = block.nodeSrc(.zero);
+    info.status = .layout_wip;
+    const names = info.field_names;
+    const tag_ty = info.tag_type;
+    try sema.checkReifiedNames(&block, src, .@"enum", names);
+    try sema.checkEnumTagType(&block, sema.callArgSrc(src, false, 0), tag_ty, names.len == 0 and !info.nonexhaustive);
+    const values_src = sema.callArgSrc(src, false, 3);
+    for (info.field_defaults, 0..) |v, i| for (info.field_defaults[0..i], 0..) |prev, k| if (prev == v) {
+        const err = sema.fail(&block, values_src, "enum tag value '{f}' for field '{s}' already taken", .{ sema.fmtValue(v), ip.stringSlice(names[i]) });
+        try sema.zcu.addNote(sema.file, values_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "previous occurrence in field '{s}'", .{ip.stringSlice(names[k])});
+        return err;
+    };
+    if (info.nonexhaustive and namesEveryValue(ip, tag_ty, names.len)) return sema.fail(&block, src, "non-exhaustive enum specifies every value", .{});
+    info.size = Type.abiSize(ip, tag_ty);
+    info.alignment = Type.abiAlignment(ip, tag_ty);
+    info.status = .have_layout;
+    try sema.finish();
+}
+
 fn analyzeEnumLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternPool.ContainerInfo) CompileError!void {
+    if (reifyNode(sema.code, key.zir_inst)) |node| return sema.analyzeReifiedEnumLayout(info, node);
     const ip = sema.ip;
     const decl = sema.code.getEnumDecl(key.zir_inst);
     var block = sema.rootBlock(info.namespace, decl.fields_baseline_src_node, true);
@@ -1814,15 +1862,8 @@ fn analyzeEnumLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternPo
     info.status = .field_types_wip;
     const tag_ty: Index = if (decl.tag_type_body) |body| blk: {
         const t = try sema.analyzeArgBody(&block, decl.arg_baseline_src_node, body, key.zir_inst);
-        // As upstream, an exhaustive enum without fields is backed by
-        // `noreturn`, and only such an enum.
         const empty_exhaustive = decl.field_names.len == 0 and !decl.nonexhaustive;
-        const arg_src: Src = .{ .base = decl.src_node, .loc = .{ .container_arg = .zero } };
-        switch (Type.class(ip, t)) {
-            .int => if (empty_exhaustive) return sema.fail(&block, arg_src, "empty exhaustive enums must be backed by 'noreturn'", .{}),
-            .noreturn => if (!empty_exhaustive) return sema.fail(&block, arg_src, "non-empty enums cannot be backed by 'noreturn'", .{}),
-            else => return sema.fail(&block, arg_src, "expected integer tag type, found '{f}'", .{sema.fmtType(t)}),
-        }
+        try sema.checkEnumTagType(&block, .{ .base = decl.src_node, .loc = .{ .container_arg = .zero } }, t, empty_exhaustive);
         break :blk t;
     } else blk: {
         if (decl.nonexhaustive) return sema.fail(&block, src, "non-exhaustive enum missing integer tag type", .{});
@@ -1916,6 +1957,7 @@ fn analyzeUnionLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternP
         // A reified union's types come with it (`fillReifiedInfo`); the
         // rest of the phase still sets its tag.
         info.status = .field_types_wip;
+        if (reify_node != null) try sema.checkReifiedNames(&block, src, .@"union", info.field_names);
         if (reify_node == null) {
             const n = decl.field_names.len;
             const names = try ip.arena(Zcu.tid).alloc(InternPool.String, n);
@@ -16235,8 +16277,8 @@ fn definedField(sema: *Sema, block: *Block, src: Src, val: Index, name: []const 
 
 /// `@Struct`, `@Union`, and `@Enum`. The type's identity is the
 /// instruction and its canonicalized arguments (its captures); its fields
-/// are known at once, and a struct's or union's layout is resolved lazily
-/// like a declared type's (see `reifyNode`).
+/// are known at once, and checked when its layout is resolved, lazily like
+/// a declared type's (see `reifyNode`), as upstream.
 fn zirReifyContainer(sema: *Sema, block: *Block, inst: Zir.Inst.Index, ext: Zir.Inst.Extended.InstData, kind: Zcu.ContainerKind) CompileError!Ref {
     const ip = sema.ip;
     const node: Ast.Node.Index, const args: [4]Zir.Inst.Ref, const names_ref: Zir.Inst.Ref = switch (kind) {
@@ -16270,20 +16312,10 @@ fn zirReifyContainer(sema: *Sema, block: *Block, inst: Zir.Inst.Index, ext: Zir.
     const name_vals = try sema.constSliceElems(block, names_src, try sema.coerce(block, .slice_const_slice_const_u8_type, sema.resolveInst(names_ref), names_src), reason);
     const n = name_vals.len;
     const names = try sema.arena.alloc(InternPool.String, n);
-    for (name_vals, names, 0..) |v, *name, i| {
-        name.* = try sema.getString(try sema.resolveConstString(block, names_src, .fromInterned(v)));
-        // As upstream, at the names, noting the earlier field.
-        for (names[0..i], 0..) |prev, k| if (prev == name.*) {
-            const err = sema.fail(block, names_src, "duplicate {t} field '{s}' at index '{d}'", .{ kind, ip.stringSlice(prev), i });
-            try sema.zcu.addNote(sema.file, names_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "previous field at index '{d}'", .{k});
-            return err;
-        };
-    }
+    for (name_vals, names) |v, *name| name.* = try sema.getString(try sema.resolveConstString(block, names_src, .fromInterned(v)));
 
     if (kind == .@"enum") {
         const tag_ty = arg0;
-        // As upstream, an enum without fields may have tag type `noreturn`.
-        if (Type.class(ip, tag_ty) != .int and tag_ty != .noreturn_type) return sema.fail(block, arg0_src, "expected integer tag type, found '{f}'", .{sema.fmtType(tag_ty)});
         const mode_ty = try sema.stdLangType(block, src, "Type.Enum.Mode");
         const mode_src = sema.callArgSrc(src, false, 1);
         const mode = try sema.resolveConstDefinedValue(block, mode_src, try sema.coerce(block, mode_ty, sema.resolveInst(args[1]), mode_src), reason);
@@ -16291,20 +16323,7 @@ fn zirReifyContainer(sema: *Sema, block: *Block, inst: Zir.Inst.Index, ext: Zir.
         const values_src = sema.callArgSrc(src, false, 3);
         const values = try sema.constSliceElems(block, values_src, try sema.coerce(block, value_slice_ty, sema.resolveInst(args[2]), values_src), reason);
         if (values.len != n) return sema.fail(block, src, "{d} enum field names but {d} values", .{ n, values.len });
-        for (values, 0..) |v, i| {
-            if (sema.isUndef(v)) return sema.fail(block, values_src, "use of undefined value here causes illegal behavior", .{});
-            for (values[0..i], 0..) |prev, k| if (prev == v) {
-                const err = sema.fail(block, values_src, "enum tag value '{f}' for field '{s}' already taken", .{ sema.fmtValue(v), ip.stringSlice(names[i]) });
-                try sema.zcu.addNote(sema.file, values_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "previous occurrence in field '{s}'", .{ip.stringSlice(names[k])});
-                return err;
-            };
-        }
-        // As a declared enum (`analyzeEnumLayout`).
-        const nonexhaustive = std.mem.eql(u8, sema.enumTagName(mode).?, "nonexhaustive");
-        const empty_exhaustive = n == 0 and !nonexhaustive;
-        if (tag_ty == .noreturn_type and !empty_exhaustive) return sema.fail(block, arg0_src, "non-empty enums cannot be backed by 'noreturn'", .{});
-        if (tag_ty != .noreturn_type and empty_exhaustive) return sema.fail(block, arg0_src, "empty exhaustive enums must be backed by 'noreturn'", .{});
-        if (nonexhaustive and namesEveryValue(ip, tag_ty, n)) return sema.fail(block, src, "non-exhaustive enum specifies every value", .{});
+        for (values) |v| if (sema.isUndef(v)) return sema.fail(block, values_src, "use of undefined value here causes illegal behavior", .{});
         const captures = [_]Index{ tag_ty, mode, try sema.namesValue(names), try sema.intern(.{ .aggregate = .{ .ty = try sema.intern(.{ .array_type = .{ .len = n, .child = tag_ty } }), .storage = .{ .elems = values } } }) };
         const name = try sema.typeName(block, @fromBackingInt(@intCast(ext.small)), inst, kind, &captures);
         const ty = try sema.createContainerType(kind, sema.file, inst, &captures, name.name, name.key, block.namespace, .auto);
@@ -16428,9 +16447,7 @@ fn fillReified(sema: *Sema, ty: Index) Allocator.Error!void {
         info.field_defaults = elems;
         info.tag_type = tag_ty;
         info.nonexhaustive = std.mem.eql(u8, sema.enumTagName(captures[1]).?, "nonexhaustive");
-        info.size = Type.abiSize(ip, tag_ty);
-        info.alignment = Type.abiAlignment(ip, tag_ty);
-        info.status = .have_layout;
+        info.status = .have_field_types;
         return;
     }
     info.field_types = elems;

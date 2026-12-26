@@ -35,6 +35,7 @@ Changes a user of bs notices, newest first, in the
 - Data can hold the address of a compiler_rt function that no code calls, as in `export const anchor: *const anyopaque = @extern(*const anyopaque, .{ .name = "__sinx" });`. Linking stopped at `UndefinedSymbol`.
 - An error in the return type of a generic function called at comptime or inline has zig's note for the call, `generic function instantiated here`. bs said `called at comptime here`, which build scripts that check error text (`expect_errors`) do not match.
 - The error for `.a` where a union's field `a` needs a value names the union's tag type, as zig's does: `coercion from enum '@typeInfo(m.U).@"union".tag_type.?' to union 'm.U' must initialize 'u32' field 'a'`. bs named `@EnumLiteral()`.
+- `@Enum`, `@Struct` and `@Union` check field names, and `@Enum` its tag type and values, when the type is used, as with zig. An unused `@Enum(u0, .exhaustive, &.{}, &.{})` was an error.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

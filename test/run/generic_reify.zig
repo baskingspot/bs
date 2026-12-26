@@ -4,7 +4,9 @@
 //! returning comptime-only types, generic function coercion, comptime
 //! pointer equality, enum literal peers, @Struct field attributes, @Fn, and
 //! the noreturn tag of an empty enum, and a struct in a generic return
-//! type, which is the same type wherever a call instantiates it.
+//! type, which is the same type wherever a call instantiates it. Types
+//! whose fields only a use would refuse compile unused (zstdx's empty
+//! `@Enum(u0, ...)`).
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 pub export fn _start() callconv(.naked) noreturn {
@@ -12,6 +14,13 @@ pub export fn _start() callconv(.naked) noreturn {
         :
         : [main] "X" (&main),
     );
+}
+comptime {
+    _ = @Enum(u0, .exhaustive, &.{}, &.{});
+    _ = @Enum(u1, .nonexhaustive, &.{ "a", "b" }, &.{ 0, 1 });
+    _ = @Enum(u1, .exhaustive, &.{ "a", "b" }, &.{ 0, 0 });
+    _ = @Struct(.auto, null, &.{ "a", "a" }, &.{ u8, u8 }, &@splat(.{}));
+    _ = @Union(.auto, null, &.{ "a", "a" }, &.{ u8, u8 }, &@splat(.{}));
 }
 fn b(x: bool) void {
     rt.printInt(@intFromBool(x));
