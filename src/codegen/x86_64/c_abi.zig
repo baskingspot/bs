@@ -8,8 +8,9 @@ const Index = InternPool.Index;
 const Type = @import("../../Type.zig");
 
 /// The SysV class of one eightbyte of a value (the psABI's INTEGER, SSE,
-/// SSEUP, X87, X87UP, NO_CLASS, and MEMORY).
-pub const Eb = enum { none, int, sse, sseup, x87, x87up, memory };
+/// SSEUP, X87, X87UP, and NO_CLASS). One of class MEMORY puts the whole
+/// value there.
+pub const Eb = enum { none, int, sse, sseup, x87, x87up };
 
 /// How the C convention passes a value of a type:
 /// - `int`: in one GPR, a 1-, 2-, 4-, or 8-byte value of class INTEGER,
@@ -55,11 +56,6 @@ pub fn classify(ip: *const InternPool, ty: Index, is_ret: bool) Class {
     if (size > 16) return .memory;
     var ebs: [2]Eb = .{ .none, .none };
     if (!classifyInto(ip, &ebs, ty, 0, true)) return .memory;
-    for (ebs, 0..) |eb, i| switch (eb) {
-        .memory => return .memory,
-        .x87up => if (i == 0 or ebs[i - 1] != .x87) return .memory,
-        else => {},
-    };
     if (ebs[0] == .x87) return .x87;
     if (ebs[0] == .sse and ebs[1] == .sseup) return .sse;
     // SSEUP not preceded by SSE is SSE.
@@ -421,22 +417,19 @@ fn classifyInto(ip: *const InternPool, ebs: *[2]Eb, ty: Index, off: u64, top: bo
             128 => mergeEb(ebs, off, 8, .sse) and mergeEb(ebs, off + 8, 8, .sseup),
             else => unreachable,
         },
-        .@"struct", .@"union" => {
+        .@"struct", .@"union", .tuple => {
             // A packed container is its backing integer.
             if (Type.isPacked(ip, ty)) return mergeEb(ebs, off, size, .int);
-            for (0..Type.fieldCount(ip, ty)) |i| {
-                const f = Type.fieldType(ip, ty, i);
-                if (Type.comptimeFieldValue(ip, ty, i) != .none) continue;
-                if (!classifyInto(ip, ebs, f, off + Type.fieldOffset(ip, ty, i), false)) return false;
-            }
-            return true;
-        },
-        .tuple => {
+            var own: [2]Eb = .{ .none, .none };
             for (0..Type.fieldCount(ip, ty)) |i| {
                 if (Type.comptimeFieldValue(ip, ty, i) != .none) continue;
-                if (!classifyInto(ip, ebs, Type.fieldType(ip, ty, i), off + Type.fieldOffset(ip, ty, i), false)) return false;
+                if (!classifyInto(ip, &own, Type.fieldType(ip, ty, i), off + Type.fieldOffset(ip, ty, i), false)) return false;
             }
-            return true;
+            // Clang does the psABI's cleanup for each aggregate in the value,
+            // before it merges that one with its neighbors: an f80 that shares
+            // its first eightbyte puts the whole value in memory.
+            if (own[1] == .x87up and own[0] != .x87) return false;
+            return mergeEb(ebs, 0, 8, own[0]) and mergeEb(ebs, 8, 8, own[1]);
         },
         .array => {
             const a = ip.keyPayload(.array_type, ty);
@@ -465,14 +458,15 @@ fn classifyInto(ip: *const InternPool, ebs: *[2]Eb, ty: Index, off: u64, top: bo
 }
 
 /// Merges class `c` into the eightbytes that bytes `off..off + size`
-/// touch, as the psABI's merge: equal classes stay, NO_CLASS yields,
-/// MEMORY wins, then INTEGER, then X87 classes (MEMORY), else SSE.
+/// touch, as the psABI's merge: equal classes stay, NO_CLASS yields, then
+/// INTEGER wins, and X87 classes give MEMORY, else SSE. False for MEMORY,
+/// and for bytes past the second eightbyte.
 fn mergeEb(ebs: *[2]Eb, off: u64, size: u64, c: Eb) bool {
     if (off + size > 16) return false;
     var i = off / 8;
     while (i * 8 < off + size) : (i += 1) {
         const cur = ebs[i];
-        ebs[i] = if (cur == c or c == .none) cur else if (cur == .none) c else if (cur == .memory or c == .memory) .memory else if (cur == .int or c == .int) .int else if (cur == .x87 or cur == .x87up or c == .x87 or c == .x87up) .memory else .sse;
+        ebs[i] = if (cur == c or c == .none) cur else if (cur == .none) c else if (cur == .int or c == .int) .int else if (cur == .x87 or cur == .x87up or c == .x87 or c == .x87up) return false else .sse;
     }
     return true;
 }

@@ -12,6 +12,7 @@ Changes a user of bs notices, newest first, in the
 - Errors name files without a leading `/` when bs runs in `/`, as in a container.
 - A loop that waits for another thread, as in `while (true) if (s.ready.load(.acquire)) return s.data;`, reads `s.data` after the wait. When the function had read another field of `s` before the loop, bs read `s.data` before it too and returned the old value.
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.
+- On x86_64, C functions get and return a union or struct of up to 16 bytes with a nested `long double` where C has it. bs put one such as `union { struct { long a; bool b; }; union { long double x; short y; }; }` in registers instead of memory.
 
 ## [0.2.2] - 2026-12-25
 

@@ -6,10 +6,14 @@
 typedef struct { _Alignas(16) long a; } A16;
 typedef struct { _Alignas(32) long a; } A32;
 typedef struct { _Alignas(64) long a; } A64;
+// The inner union is in memory, and so the outer one, though its other member
+// makes both eightbytes integers.
+typedef union { struct { long a; _Bool b; } pair; union { long double x; short y; } wide; } Nested;
 
 extern long zig_fixed(long, long, long, long, long, long, long, A32, long, A64);
 extern long zig_variadic(int, ...);
 extern long zig_split(__int128, __int128, long, __int128, A16);
+extern long zig_nested(Nested, long);
 extern int zig_calls_c(void);
 
 long c_fixed(long a, long b, long c, long d, long e, long f, long g, A32 h, long i, A64 j) {
@@ -34,6 +38,10 @@ long c_split(__int128 a, __int128 b, long c, __int128 d, A16 e) {
     return a + b + c + 10 * (long)d + 100 * e.a;
 }
 
+long c_nested(Nested a, long b) {
+    return a.pair.a + 10 * a.pair.b + 100 * b;
+}
+
 __attribute__((noinline)) static int c_calls_zig(void) {
     A16 a = { 5 };
     A32 b = { 2 };
@@ -41,6 +49,8 @@ __attribute__((noinline)) static int c_calls_zig(void) {
     if (zig_fixed(0, 0, 0, 0, 0, 1, 1, b, 4, c) != 34211) return 1;
     if (zig_variadic(2, 1L, b, c, 4L, b, c) != 645) return 2;
     if (zig_split(1, 0, 1, 3, a) != 532) return 3;
+    Nested d = { { 2, 1 } };
+    if (zig_nested(d, 4) != 412) return 7;
     return 0;
 }
 
