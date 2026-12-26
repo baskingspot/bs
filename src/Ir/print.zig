@@ -335,6 +335,10 @@ pub const TemplateBuilder = struct {
 const Ctx = struct {
     ip: *const InternPool,
     names: Names = .render,
+    /// The type whose name this one is part of.
+    within: ?*const Within = null,
+
+    const Within = struct { ty: InternPool.Index, next: ?*const Within };
 };
 
 pub fn printType(ip: *const InternPool, ty: InternPool.Index, w: *Writer) Writer.Error!void {
@@ -381,14 +385,21 @@ fn typeNameIn(cx: Ctx, ty: InternPool.Index, w: *Writer) Writer.Error!void {
         .template => |b| return b.hole(ty),
         .render, .read => {},
     }
+    // Each of two types can be named after the other (`F(G(T))` and
+    // `G(F(T))`, if neither type keeps `T`).
+    var outer = cx.within;
+    while (outer) |o| : (outer = o.next) if (o.ty == ty) return w.writeAll("...");
     const name = cx.ip.nameOf(ty);
     if (cx.names == .read) name.read = true;
     if (name.pinned) |pinned| return w.writeAll(pinned);
     const t = name.template;
+    const within: Ctx.Within = .{ .ty = ty, .next = cx.within };
+    var inner = cx;
+    inner.within = &within;
     var at: usize = 0;
     for (t.holes) |h| {
         try w.writeAll(t.bytes[at..h.at]);
-        try typeNameIn(cx, h.ty, w);
+        try typeNameIn(inner, h.ty, w);
         at = h.at;
     }
     try w.writeAll(t.bytes[at..]);
