@@ -45,6 +45,9 @@ pub const Codegen = enum { modes, own };
 pub const Options = struct {
     codegen: Codegen = .modes,
     command: Command,
+    /// The arguments these options were read from, those of response files
+    /// in their files' places, without `run_args`.
+    args: []const []const u8 = &.{},
     root_src_path: []const u8,
     /// The root module's directory if not `root_src_path`'s: only for a
     /// tool bs builds, which no flag sets (`BuildRunner.compileTool`).
@@ -511,12 +514,13 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         if (std.mem.cutPrefix(u8, arg, "@")) |path| {
             // Its arguments take its place.
             const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 30)) catch |err| diag.fatal("unable to read response file '{s}': {t}", .{ path, err });
-            args = try std.mem.concat(arena, []const u8, &.{ try parseResponseFile(arena, text), args[i + 1 ..] });
-            i = std.math.maxInt(usize);
+            args = try std.mem.concat(arena, []const u8, &.{ args[0..i], try parseResponseFile(arena, text), args[i + 1 ..] });
+            i -%= 1;
             continue;
         } else if (std.mem.eql(u8, arg, "--")) {
             if (command != .run) diag.fatal("unexpected '--' outside of 'bs run'", .{});
             opts.run_args = args[i + 1 ..];
+            args = args[0..i];
             break;
         } else if (std.mem.startsWith(u8, arg, "-femit-bin=")) {
             opts.emit_bin = .{ .path = arg["-femit-bin=".len..] };
@@ -1080,6 +1084,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         const f: CSource.Flags = .{ .sanitize_c = m.sanitize_c orelse root_sanitize, .optimize = m.optimize.? };
         if (f.sanitizeC() == .full) break true;
     } else false;
+    opts.args = args;
     return opts;
 }
 

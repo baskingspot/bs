@@ -229,7 +229,8 @@ pub const Job = struct {
         // `--listen=-` does not change what is built, so it is not part
         // of the compilation's key (nor of its output's digest).
         var compile_args: std.ArrayList([]const u8) = .empty;
-        for (args[1 .. args.len - opts.run_args.len]) |a| {
+        try compile_args.append(arena, args[1]);
+        for (opts.args) |a| {
             if (!std.mem.eql(u8, a, "--listen=-")) try compile_args.append(arena, a);
         }
         // The glibc version a -lc build links, which the arguments do not

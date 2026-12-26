@@ -740,6 +740,19 @@ test "a donor whose --deps give an import name another module" {
     }.check);
 }
 
+test "a changed response file" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "pub fn main() u8 {\n    return @intFromBool(@import(\"builtin\").single_threaded);\n}\n");
+            const flag = try p.arena.print("@{s}", .{try p.at("args.rsp")});
+            for ([_][]const u8{ "", "-fsingle-threaded", "" }) |args| {
+                try p.write("args.rsp", args);
+                try p.expectExit("m.zig", .{ .flags = &.{flag} }, @intFromBool(args.len != 0));
+            }
+        }
+    }.check);
+}
+
 test "modules rooted at ZON and plain files, and one that imports the root by its name" {
     try with(struct {
         fn check(p: *Project) !void {
