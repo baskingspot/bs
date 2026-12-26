@@ -626,18 +626,18 @@ fn localTarget(o: *const Object, index: usize, addr: u64) ?Target {
 
 pub const undefined_weak_key: SymbolKey = .fromName("mobj:undefined-weak");
 
-/// Whether the CFI record at `at` of `eh_frame` is an FDE (its CIE
-/// pointer, after the length, is not 0).
-fn isFde(eh_frame: []const u8, at: u64) bool {
+/// Where the FDEs of `eh_frame` are, in order: the records whose CIE
+/// pointer, after the length, is not 0.
+fn fdes(arena: Allocator, eh_frame: []const u8) Allocator.Error![]const u64 {
+    var list: std.ArrayList(u64) = .empty;
     var p: u64 = 0;
     while (p + 8 <= eh_frame.len) {
         const len = std.mem.readInt(u32, eh_frame[@intCast(p)..][0..4], .little);
-        if (len == 0 or len == 0xffff_ffff) return false;
-        if (p == at) return std.mem.readInt(u32, eh_frame[@intCast(p + 4)..][0..4], .little) != 0;
-        if (p > at) return false;
+        if (len == 0 or len == 0xffff_ffff) break;
+        if (std.mem.readInt(u32, eh_frame[@intCast(p + 4)..][0..4], .little) != 0) try list.append(arena, p);
         p += 4 + @as(u64, len);
     }
-    return false;
+    return list.items;
 }
 
 fn sectionAlignment(s: macho.section_64) std.mem.Alignment {
@@ -1131,6 +1131,7 @@ fn Converter(comptime Ctx: type) type {
             const o = c.o;
             const s = o.sects[index];
             const raw = o.bytes[s.reloff..][0 .. @as(usize, s.nreloc) * 8];
+            const fde_starts: []const u64 = if (std.mem.eql(u8, name16(&s.sectname), "__eh_frame")) try fdes(c.in.arena, bytes) else &.{};
             var addend: ?i64 = null;
             var k: usize = 0;
             while (k < s.nreloc) : (k += 1) {
@@ -1187,7 +1188,11 @@ fn Converter(comptime Ctx: type) type {
                             try rels.append(c.in.arena, .{ .offset = off, .kind = if (r.length == 3) .aarch64_prel64 else .aarch64_prel32, .target = a, .addend = delta });
                             // An FDE's pc_begin, 8 bytes in: the FDE of
                             // the function at `a`.
-                            if (std.mem.eql(u8, name16(&s.sectname), "__eh_frame") and off >= 8 and isFde(bytes, off - 8))
+                            if (off >= 8 and std.sort.binarySearch(u64, fde_starts, off - 8, struct {
+                                fn order(at: u64, fde: u64) std.math.Order {
+                                    return std.math.order(at, fde);
+                                }
+                            }.order) != null)
                                 try c.fdes.put(c.in.arena, .{ a.key, a.offset +% @as(u64, @bitCast(delta)) }, .{ o.keys[index], @intCast(off - 8) });
                             continue;
                         }

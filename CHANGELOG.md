@@ -67,6 +67,7 @@ Changes a user of bs notices, newest first, in the
 - `build-obj` and `build-lib` of C objects keep a common symbol (`int x;` with `-fcommon`) over a weak definition of the same name, as a link does.
 - `build-obj` of a damaged object is an error where some crashed bs, and so is one of objects with REL or CREL relocations, which bs left out. An object whose `.eh_frame` has an entry that names no CIE is an error too, as with lld, and one with an `R_X86_64_NONE` relocation at the end of a section links.
 - `build-obj` of large C and C++ objects no longer takes time that grows with the square of their functions.
+- On macOS, linking a C++ object with many functions that have destructors to run takes time in proportion to them. It grew with their square.
 - `build-obj` of C objects with compressed debug info (`-gz`) gives an object that links and whose line numbers are right.
 - Static libraries without a symbol index (`ar rcS`) link, as with zig. bs found none of their symbols.
 - On macOS, two objects with the same contents, such as two copies of one that only registers a constructor, both take part in the link. bs dropped the second one's constructor.
