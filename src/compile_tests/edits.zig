@@ -967,7 +967,12 @@ test "edits of a program whose data names an object's" {
             }) |edit| {
                 now = try std.mem.replaceOwned(u8, p.arena, now, edit[0], edit[1]);
                 try p.write("m.zig", now);
-                try p.expectFull("m.zig", .{ .object = cases.edit_moved }, edit[2]);
+                // A lazy build may place constants in another order.
+                const got = try p.result("m.zig", .{ .object = cases.edit_moved });
+                try p.expectLog(edit[2]);
+                try p.full("m.zig", .{ .object = cases.edit_moved, .output = "full" });
+                const want = try std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{try p.at("full")} });
+                try testing.expectEqual(want.term, got.term);
             }
         }
     }.check);
