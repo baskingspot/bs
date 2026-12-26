@@ -1,5 +1,6 @@
 # GCC 14.2's code for tls.c (-O1 -fPIC, its names prefixed), whose sequences
-# differ from Clang's: the link relaxes both.
+# differ from Clang's: the link relaxes both. gcc_tls_noplt has those of
+# -fno-plt.
 	.file	"tls.c"
 	.text
 	.globl	gcc_tls
@@ -25,18 +26,22 @@ gcc_tls:
 	popq	%rbp
 	ret
 	.size	gcc_tls, .-gcc_tls
-	.globl	gcc_tls_ie
-	.type	gcc_tls_ie, @function
-gcc_tls_ie:
-	subq	$8, %rsp
+	.globl	gcc_tls_noplt
+	.type	gcc_tls_noplt, @function
+gcc_tls_noplt:
+	pushq	%rbx
 	data16	leaq	gcc_ie_var@tlsgd(%rip), %rdi
-	.value	0x6666
+	.byte	0x66
 	rex64
-	call	__tls_get_addr@PLT
-	movl	(%rax), %eax
-	addq	$8, %rsp
+	call	*__tls_get_addr@GOTPCREL(%rip)
+	imull	$100, (%rax), %ebx
+	leaq	tls_ld@tlsld(%rip), %rdi
+	call	*__tls_get_addr@GOTPCREL(%rip)
+	addl	tls_ld@dtpoff(%rax), %ebx
+	movl	%ebx, %eax
+	popq	%rbx
 	ret
-	.size	gcc_tls_ie, .-gcc_tls_ie
+	.size	gcc_tls_noplt, .-gcc_tls_noplt
 	.globl	gcc_ie_var
 	.section	.tdata,"awT",@progbits
 	.align 4

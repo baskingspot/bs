@@ -3290,7 +3290,8 @@ symbol or a local becomes (section atom, value + addend).
   GD's 16 bytes to `mov rax, fs:0; lea rax, [rax + x@tpoff]`; LD's
   `lea rdi, [rip + x@tlsld]; call __tls_get_addr` to the 12-byte padded
   `mov rax, fs:0`, with each DTPOFF32 becoming `x86_64_tpoff32` on the
-  offset; IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
+  offset (both also with `-fno-plt`'s call through the GOT);
+  IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
   (`x86_64_tpoff32`); TPOFF32 as is. TLS descriptors
   (`-mtls-dialect=gnu2`, GCC's default in nixpkgs):
   GOTPC32_TLSDESC's `lea rax, [rip + x@tlsdesc]` becomes `mov rax,

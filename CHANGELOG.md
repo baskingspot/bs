@@ -43,6 +43,7 @@ Changes a user of bs notices, newest first, in the
 - An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
 - bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
 - A shared library stays needed when one C object refers to a name of it weakly and a later one strongly. bs left the library out, and the program crashed at the first call. An edit that made the reference strong did the same.
+- C objects compiled with `-fPIC -fno-plt`, as Arch Linux compiles its packages, link when they use thread-locals. bs said that it does not link `R_X86_64_TLSGD` yet.
 
 ## [0.2.2] - 2026-12-25
 

@@ -1792,12 +1792,7 @@ fn Converter(comptime Ctx: type) type {
                         try c.add(off, .x86_64_pc32, .{ .key = try c.tlsPair(t, .x86_64_dtpmod64, try c.preemptible(r.r_sym())), .offset = 0 }, r.r_addend);
                         return 0;
                     }
-                    // data16 lea rdi, [rip + x@tlsgd]; data16 data16 rex.W
-                    // call __tls_get_addr@plt
-                    const gd = [_]u8{ 0x66, 0x48, 0x8d, 0x3d };
-                    if (off < 4 or off + 12 > bytes.len or !std.mem.eql(u8, bytes[@intCast(off - 4)..][0..4], &gd) or
-                        !std.mem.eql(u8, bytes[@intCast(off + 4)..][0..4], &.{ 0x66, 0x66, 0x48, 0xe8 }) or !c.callsTlsGetAddr(relas, k, off + 8))
-                    {
+                    if (!c.isTlsGd(relas, k, bytes)) {
                         try c.unsupported(index, ty);
                         return 0;
                     }
@@ -1814,16 +1809,16 @@ fn Converter(comptime Ctx: type) type {
                         try c.add(off, .x86_64_tlsld, .{ .key = t.key, .offset = 0 }, r.r_addend);
                         return 0;
                     }
-                    // lea rdi, [rip + x@tlsld]; call __tls_get_addr@plt
-                    if (off < 3 or off + 9 > bytes.len or !std.mem.eql(u8, bytes[@intCast(off - 3)..][0..3], &.{ 0x48, 0x8d, 0x3d }) or
-                        bytes[@intCast(off + 4)] != 0xe8 or !c.callsTlsGetAddr(relas, k, off + 5))
-                    {
+                    // lea rdi, [rip + x@tlsld]; call __tls_get_addr
+                    const end = c.tlsGetAddrCall(relas, k, bytes, off + 4) orelse 0;
+                    if (end == 0 or off < 3 or !std.mem.eql(u8, bytes[@intCast(off - 3)..][0..3], &.{ 0x48, 0x8d, 0x3d })) {
                         try c.unsupported(index, ty);
                         return 0;
                     }
                     const b = try c.writable(bytes, copy);
-                    // data16 data16 data16 mov rax, fs:0
-                    b[@intCast(off - 3)..][0..12].* = .{ 0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0 };
+                    // mov rax, fs:0, after 3 or 4 data16
+                    @memset(b[@intCast(off - 3)..@intCast(end - 9)], 0x66);
+                    b[@intCast(end - 9)..][0..9].* = .{ 0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0 };
                     return 1;
                 },
                 // With rax the thread pointer after the relaxed TLSLD; in a
@@ -1870,10 +1865,7 @@ fn Converter(comptime Ctx: type) type {
                 // entry, as is.
                 .GOTTPOFF => try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_tpoff64), .offset = 0 }, r.r_addend),
                 .TLSGD => {
-                    const gd = [_]u8{ 0x66, 0x48, 0x8d, 0x3d };
-                    if (off < 4 or off + 12 > bytes.len or !std.mem.eql(u8, bytes[@intCast(off - 4)..][0..4], &gd) or
-                        !std.mem.eql(u8, bytes[@intCast(off + 4)..][0..4], &.{ 0x66, 0x66, 0x48, 0xe8 }) or !c.callsTlsGetAddr(relas, k, off + 8))
-                    {
+                    if (!c.isTlsGd(relas, k, bytes)) {
                         try c.unsupported(index, @backingInt(ty));
                         return 0;
                     }
@@ -1994,15 +1986,29 @@ fn Converter(comptime Ctx: type) type {
             return key;
         }
 
-        /// Whether relocation `k + 1` is the call to `__tls_get_addr` at
-        /// `field` that a general- or local-dynamic sequence ends with.
-        fn callsTlsGetAddr(c: *Self, relas: []align(1) const elf.Elf64_Rela, k: usize, field: u64) bool {
-            if (k + 1 >= relas.len) return false;
+        /// Whether relocation `k` is in general-dynamic's 16 bytes:
+        /// `data16 lea rdi, [rip + x@tlsgd]`, then the call, padded.
+        fn isTlsGd(c: *Self, relas: []align(1) const elf.Elf64_Rela, k: usize, bytes: []const u8) bool {
+            const off = relas[k].r_offset;
+            if (off < 4 or off + 12 > bytes.len or !std.mem.eql(u8, bytes[@intCast(off - 4)..][0..4], &.{ 0x66, 0x48, 0x8d, 0x3d })) return false;
+            const padding = std.mem.findNone(u8, bytes[@intCast(off + 4)..], &.{0x66}) orelse return false;
+            if (bytes[@intCast(off + 4 + padding)] != 0x48) return false;
+            return c.tlsGetAddrCall(relas, k, bytes, off + 5 + padding) == off + 12;
+        }
+
+        /// The end of the call of __tls_get_addr at offset `at`, which the
+        /// relocation after `k` binds: `call rel32`, or `call [rip + slot]`
+        /// (-fno-plt). Null when there is none.
+        fn tlsGetAddrCall(c: *Self, relas: []align(1) const elf.Elf64_Rela, k: usize, bytes: []const u8, at: u64) ?u64 {
+            if (k + 1 >= relas.len or at + 2 > bytes.len) return null;
             const n = relas[k + 1];
-            const ty: elf.R_X86_64 = @fromBackingInt(@intCast(n.r_type()));
-            if (n.r_offset != field or (ty != .PLT32 and ty != .PC32)) return false;
-            if (n.r_sym() >= c.o.syms.len) return false;
-            return std.mem.eql(u8, c.o.symName(c.o.syms[n.r_sym()]), "__tls_get_addr");
+            const field = at + @as(u64, switch (@as(elf.R_X86_64, @fromBackingInt(@intCast(n.r_type())))) {
+                .PLT32, .PC32 => if (bytes[@intCast(at)] == 0xe8) 1 else return null,
+                .GOTPCREL, .GOTPCRELX, .REX_GOTPCRELX => if (std.mem.eql(u8, bytes[@intCast(at)..][0..2], &.{ 0xff, 0x15 })) 2 else return null,
+                else => return null,
+            });
+            if (n.r_offset != field or field + 4 > bytes.len or n.r_sym() >= c.o.syms.len) return null;
+            return if (std.mem.eql(u8, c.o.symName(c.o.syms[n.r_sym()]), "__tls_get_addr")) field + 4 else null;
         }
 
         fn unsupported(c: *Self, index: u32, ty: u32) Allocator.Error!void {
