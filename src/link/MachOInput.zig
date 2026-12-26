@@ -22,6 +22,7 @@ const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
 const MachO = @import("MachO.zig");
 const raw_mark = MachO.raw_mark;
+const MachOObject = @import("MachOObject.zig");
 
 const MachOInput = @This();
 
@@ -31,6 +32,8 @@ inputs: std.ArrayList(Input),
 taken: usize,
 /// The loaded objects, in link order (`pull`).
 objects: std.ArrayList(Object),
+/// The objects' `Object.hash`es, each one's own.
+hashes: Hashes,
 /// The first archive member that defines each name.
 members: std.StringHashMapUnmanaged(Place),
 /// The members loaded so far.
@@ -55,13 +58,15 @@ const Input = union(enum) {
     archive: struct { path: []const u8, reader: Archive.Reader },
 };
 
+const Hashes = std.AutoHashMapUnmanaged(u64, void);
+
 /// Where an object comes from: its index in `inputs`, and in an archive
 /// its header's offset.
 const Place = struct { input: u32, header: u64 };
 
 /// A link without inputs yet.
 pub fn init(arena: Allocator) MachOInput {
-    return .{ .arena = arena, .inputs = .empty, .taken = 0, .objects = .empty, .members = .empty, .pulled = .empty, .wanted = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    return .{ .arena = arena, .inputs = .empty, .taken = 0, .objects = .empty, .hashes = .empty, .members = .empty, .pulled = .empty, .wanted = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
 }
 
 pub const Error = error{ OutOfMemory, InvalidObject, InvalidArchive, ThinArchive };
@@ -206,7 +211,7 @@ fn thinSlice(bytes: []const u8) Error![]const u8 {
 /// whose name, without its leading underscore, starts with `prefix`; true
 /// if it does not parse.
 pub fn referencesUndefined(arena: Allocator, file: []const u8, prefix: []const u8) Allocator.Error!bool {
-    const o = parseObject(arena, "", file) catch |err| switch (err) {
+    const o = parseObject(arena, "", file, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return true,
     };
@@ -217,8 +222,15 @@ pub fn referencesUndefined(arena: Allocator, file: []const u8, prefix: []const u
     return false;
 }
 
-pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8) Error!Object {
+/// `hashes`, if any, are those of the objects before it in the link.
+pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8, hashes: ?*Hashes) Error!Object {
     const bytes = try thinSlice(file);
+    // Two objects with the same contents, such as two sources that only
+    // register a constructor, are two objects.
+    var hash = std.hash.Wyhash.hash(0, bytes);
+    if (hashes) |h| while ((try h.getOrPut(arena, hash)).found_existing) {
+        hash +%= 1;
+    };
     if (bytes.len < @sizeOf(macho.mach_header_64)) return error.InvalidObject;
     const mh = std.mem.bytesToValue(macho.mach_header_64, bytes[0..@sizeOf(macho.mach_header_64)]);
     if (mh.magic != macho.MH_MAGIC_64 or mh.cputype != macho.CPU_TYPE_ARM64 or mh.filetype != macho.MH_OBJECT) return error.InvalidObject;
@@ -255,7 +267,7 @@ pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8) Error!O
     var o: Object = .{
         .path = path,
         .bytes = bytes,
-        .hash = std.hash.Wyhash.hash(0, bytes),
+        .hash = hash,
         .sects = sects.items,
         .keys = try arena.alloc(SymbolKey, sects.items.len),
         .pieces = &.{},
@@ -323,7 +335,7 @@ pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8) Error!O
 
 /// Adds an object given on the command line.
 pub fn addObject(in: *MachOInput, path: []const u8, bytes: []const u8) Error!void {
-    try in.inputs.append(in.arena, .{ .object = try parseObject(in.arena, path, bytes) });
+    try in.inputs.append(in.arena, .{ .object = try parseObject(in.arena, path, bytes, &in.hashes) });
 }
 
 /// Adds an archive, whose members load when they define a name the
@@ -442,9 +454,9 @@ fn readTlvs(in: *MachOInput, o: *Object) Error!void {
 
 /// Loads the inputs added since the last call, and the archive members
 /// that define a name the loaded objects or `wanted` need and nothing
-/// defines yet, each at its archive's place, as `ElfInput.pull` orders
-/// those of programs with Zig code: upstream's own linker links every
-/// Mach-O program.
+/// defines yet, each at its archive's place, as ld64 orders them.
+/// Upstream's linker sorts the inputs by file name, until it gets them in
+/// the command line's order (its `flush`).
 pub fn pull(in: *MachOInput, wanted: []const []const u8, ctx: anytype) !void {
     const first = in.objects.items.len;
     for (wanted) |name| try in.undefs.put(in.arena, name, {});
@@ -468,7 +480,7 @@ pub fn pull(in: *MachOInput, wanted: []const []const u8, ctx: anytype) !void {
         const ar = &in.inputs.items[place.input].archive;
         const m = try ar.reader.member(place.header);
         const path = try in.arena.print("{s}({s})", .{ ar.path, m.name });
-        try in.load(parseObject(in.arena, path, m.bytes) catch |err| switch (err) {
+        try in.load(parseObject(in.arena, path, m.bytes, &in.hashes) catch |err| switch (err) {
             error.InvalidObject => {
                 try in.errors.append(in.arena, try in.arena.print("{s}: not an arm64 Mach-O relocatable object", .{path}));
                 continue;
@@ -1339,6 +1351,35 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
 
 // Assembly may define `foo` beside C's `foo`, which is `_foo` here, as
 // crypto's does for its callers on Linux and Darwin.
+test "two objects of the same contents are two" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As one that only registers a constructor: it defines no name.
+    const atom: Atom = .{ .key = .fromName("a"), .name = "a", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(1)), .targets = &.{}, .relocs = &.{}, .zero_fill = 0, .unwind = .none };
+    const bytes = try MachOObject.emit(arena, &.{atom}, .{});
+    const Ctx = struct {
+        const Self = @This();
+        fn zigExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        fn rtExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        fn importSym(_: Self, _: []const u8, _: bool) !?SymbolKey {
+            return null;
+        }
+    };
+    var in: MachOInput = .init(arena);
+    try in.addObject("1.o", bytes);
+    try in.addObject("2.o", bytes);
+    try in.pull(&.{}, Ctx{});
+    const c = try in.convert(Ctx{});
+    try testing.expectEqual(2, c.atoms.len);
+    try testing.expect(c.atoms[0].key != c.atoms[1].key);
+}
+
 test "a name without the leading underscore is another symbol" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1349,7 +1390,7 @@ test "a name without the leading underscore is another symbol" {
     try in.addObject("main.o", main);
     // The same object, its global definitions' names without underscores.
     const raw = try arena.dupe(u8, main);
-    const o = try parseObject(arena, "", raw);
+    const o = try parseObject(arena, "", raw, null);
     const syms = @constCast(o.syms);
     for (syms) |*sym| if (!sym.isStab() and sym.isExternal() and sym.kind() != macho.N_UNDF) {
         sym.n_strx += 1;

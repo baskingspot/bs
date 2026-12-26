@@ -3224,9 +3224,11 @@ demand. Rules, as ld's:
   it, wherever the archive stands, and what that member needs in turn, so
   archive order and cycles do not matter for which members load. Where a
   member stands among the objects decides the order of constructors and
-  which weak definition wins, and is upstream's (`ElfInput.pull`): at its
-  archive's place in programs with Zig code and on Mach-O, after the object
-  that first needs it in C-only programs, as lld loads it.
+  which weak definition wins. On ELF it is upstream's (`ElfInput.pull`): at
+  its archive's place in programs with Zig code, after the object that first
+  needs it in C-only programs, as lld loads it. On Mach-O it is at its
+  archive's place, as with ld64; upstream sorts Mach-O inputs by file name
+  as long as it gets them in random order (`MachO.flush`).
 - `--force_undefined <name>` (the build API's `forceUndefinedSymbol`)
   adds a name to what the link
   wants, in `Emit.pullInputs` and in Incremental's relink, so the member

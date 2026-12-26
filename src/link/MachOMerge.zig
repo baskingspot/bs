@@ -93,7 +93,7 @@ const reloc_addend = 10;
 /// with `arena`.
 pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]const u8) Error![]u8 {
     const objects = try arena.alloc(Object, inputs.len);
-    for (objects, inputs) |*o, in| o.* = MachOInput.parseObject(arena, in.path, in.bytes) catch |err| switch (err) {
+    for (objects, inputs) |*o, in| o.* = MachOInput.parseObject(arena, in.path, in.bytes, null) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => {
             diag.* = try arena.print("{s}: not an arm64 Mach-O relocatable object", .{in.path});
@@ -516,7 +516,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     var diag: []const u8 = "";
     const merged = try merge(testing.allocator, arena, inputs.items, &diag);
     defer testing.allocator.free(merged);
-    const out = try MachOInput.parseObject(arena, "merged.o", merged);
+    const out = try MachOInput.parseObject(arena, "merged.o", merged, null);
 
     const Find = struct {
         fn sect(o: *const Object, s: macho.section_64) usize {
@@ -548,7 +548,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     // merged section.
     var cursors: std.AutoHashMapUnmanaged(usize, u64) = .empty;
     for (inputs.items) |in| {
-        const o = try MachOInput.parseObject(arena, in.path, in.bytes);
+        const o = try MachOInput.parseObject(arena, in.path, in.bytes, null);
         // Each defined symbol is in the merged object, in the same
         // section, before the same bytes (but in __compact_unwind, whose
         // function fields move with __text: the relocations below check

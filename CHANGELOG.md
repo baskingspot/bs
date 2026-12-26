@@ -24,8 +24,8 @@ Changes a user of bs notices, newest first, in the
 - On aarch64, a function with over 16 MB of local variables copies a struct from one to a global variable without corrupting the global's address, which crashed.
 - On x86_64, C functions get and return a union or struct of up to 16 bytes with a nested `long double` where C has it. bs put one such as `union { struct { long a; bool b; }; union { long double x; short y; }; }` in registers instead of memory.
 - `@atomicRmw` with `.Add`, `.Sub` or `.Nand` on an integer such as `u5` or `i24` wraps at its width. It left a carry in the memory, which later atomic operations read, and on aarch64 returned one.
-- Constructors of static library members run in zig's order. A member stands at its archive's place on the command line, and in a program of C only after the object that first needs it, as LLD puts it. bs ran them all after the constructors of the objects. The same order decides which of several weak definitions the program gets.
 - Constructors of C and C++ objects run in programs that run on glibc 2.33 or older, such as Debian 11's, which `-target x86_64-linux-gnu` covers. The program started with its C++ globals uninitialized.
+- Constructors of static library members run in zig's order, and on macOS in ld64's. A member stands at its archive's place on the command line, and in a Linux program of C only after the object that first needs it, as LLD puts it. bs ran them all after the constructors of the objects. The same order decides which of several weak definitions the program gets.
 - C and assembly objects with a `.note.*` section that code or debug info refers to link, and the program keeps the section. bs dropped it and stopped at `link failed: UndefinedSymbol`, as with the dlopen notes that systemd's and SDL's headers define.
 - Objects link whose symbols lie outside their section (`.set end, start + 64`), and whose mergeable sections have a C identifier for a name or no entry size.
 - A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) is an error too, where bs left its relocations out.
@@ -59,6 +59,7 @@ Changes a user of bs notices, newest first, in the
 - `build-obj` and `build-lib` of C objects keep a common symbol (`int x;` with `-fcommon`) over a weak definition of the same name, as a link does.
 - `build-obj` of C objects with compressed debug info (`-gz`) gives an object that links and whose line numbers are right.
 - Static libraries without a symbol index (`ar rcS`) link, as with zig. bs found none of their symbols.
+- On macOS, two objects with the same contents, such as two copies of one that only registers a constructor, both take part in the link. bs dropped the second one's constructor.
 - Variables with a large alignment have it. In a static program, bs misplaced one aligned past 2 MiB, and in a shared library one aligned past 4 KiB, depending on where the loader put the library. Several zeroed variables aligned past 4 MiB no longer stop the build with `AlignmentTooLarge`.
 
 ## [0.2.2] - 2026-12-25
