@@ -2333,6 +2333,141 @@ class Gen:
         out.append("};")
         return out, "any"
 
+    def t_switch(self, name):
+        """Switches over a value of every kind that can be switched on, at
+        run time and at comptime: items, ranges, inline prongs, captures and
+        `continue`, with prongs that may miss or repeat a value."""
+        k = self.ch(["int", "int", "enum", "open", "err", "ies", "union", "packed", "bool"])
+        names = self.r.sample(["a", "bb", "ccc", "dd", "e"], self.r.randint(2, 5))
+        out, ty, use = [], self.fresh("Sw"), None
+        lo = hi = 0
+        if k == "int":
+            signed, bits = self.p(0.4), self.ch([1, 2, 3, 5, 8, 13, 16, 32, 64, 65, 130])
+            lo, hi = (-(1 << bits - 1), (1 << bits - 1) - 1) if signed else (0, (1 << bits) - 1)
+            out.append(f"const {ty} = {'i' if signed else 'u'}{bits};")
+            use = lambda v: f"@as(usize, @as(u4, @truncate(@as(u{bits}, @bitCast({v})))))"
+        elif k in ("enum", "open"):
+            tail = ", _" if k == "open" else ""
+            out.append(f"const {ty} = enum(u4) {{ {', '.join(names)}{tail} }};")
+            use = lambda v: f"@as(usize, @backingInt({v}))"
+        elif k == "err":
+            out.append(f"const {ty} = error{{ {', '.join(names)} }};")
+        elif k == "ies":
+            f = self.fresh("fails")
+            arms = " ".join(f"{i} => error.{n}," for i, n in enumerate(names))
+            out.append(f"fn {f}(x: u8) !u8 {{ return switch (x) {{ {arms} else => x }}; }}")
+            out.append(f"const {ty} = @typeInfo(@TypeOf({f}(0))).error_union.error_set;")
+        elif k == "union":
+            tys = [self.ch(["u8", "u8", "u16", "void", "bool"]) for _ in names]
+            out.append(f"const {ty} = union(enum) {{ {', '.join(f'{n}: {t}' for n, t in zip(names, tys))} }};")
+            use = lambda v: f"switch (@typeInfo(@TypeOf({v}))) {{ .int => @as(usize, {v}), .bool => 3, else => 4 }}"
+        elif k == "packed":
+            out.append(f"const {ty} = packed struct(u3) {{ p: bool, q: u2 }};")
+            use = lambda v: f"@as(usize, {v}.q)"
+        else:
+            out.append(f"const {ty} = bool;")
+            use = lambda v: f"@as(usize, @intFromBool({v}))"
+        if k in ("err", "ies"):
+            use = lambda v: f"@errorName({v}).len"
+
+        def lit(i):
+            if k == "int":
+                return str(i)
+            if k == "packed":
+                return f".{{ .p = {'true' if i & 1 else 'false'}, .q = {i >> 1} }}"
+            if k == "bool":
+                return ["false", "true"][i]
+            return ("error." if k in ("err", "ies") else ".") + names[i]
+
+        n = {"packed": 8, "bool": 2}.get(k, len(names))
+        if k == "int":
+            pool = {lo, lo + 1, hi, hi - 1, 0, 1, 2, 3, 7, 100, self.r.randint(lo, hi)}
+            pool = sorted(v for v in pool if lo <= v <= hi)
+        else:
+            pool = list(range(n))
+        left = list(pool)
+        prongs = []
+        loop = self.p(0.25)
+        next_ = self.ch(pool)
+
+        def body(inline, cap):
+            e = str(self.r.randint(10, 99))
+            if cap and use:
+                e = f"{e} + {use('v')}"
+            if cap and inline and k in ("int", "bool") and self.p(0.3):
+                e = f"comptime {e}"
+            if loop and self.p(0.4):
+                nx = f"{ty}{{ .{names[next_]} = undefined }}" if k == "union" else lit(next_)
+                e = f"{{ {'_ = v; ' if cap else ''}n += 1; if (n > 3) return n * 1000; continue :sw @as({ty}, {nx}); }}"
+            return e
+
+        while left and self.p(0.75):
+            inline = self.p(0.3)
+            items = []
+            for _ in range(self.r.randint(1, 3)):
+                if not left:
+                    break
+                i = self.r.randrange(len(left))
+                if k == "int" and self.p(0.4):
+                    j = self.r.randrange(i, len(left))
+                    # Only over values no other prong has.
+                    free = not any(left[i] <= v <= left[j] for v in pool if v not in left)
+                    if free and (not inline or left[j] - left[i] < 300):
+                        items.append(f"{left[i]}...{left[j]}")
+                        del left[i : j + 1]
+                        continue
+                items.append(lit(left.pop(i)))
+            if self.p(0.02):
+                items.append(lit(self.ch(pool)))
+            cap = self.p(0.5)
+            c = " |v|" if cap else ""
+            prongs.append(f"{'inline ' if inline else ''}{', '.join(items)} =>{c} {body(inline, cap)},")
+        complete = not left and k != "open" and (k != "int" or hi - lo < len(pool))
+        if not complete or self.p(0.03):
+            if k == "open" and self.p(0.4):
+                prongs += [f"{lit(i)} => {body(False, False)}," for i in left]
+                prongs.append(f"_ => {body(False, False)},")
+            elif not self.p(0.03):
+                inline = self.p(0.5) and not (k == "int" and hi - lo > 5000)
+                cap = self.p(0.6)
+                under = k == "open" and self.p(0.7)
+                prongs.append(f"{'inline ' if inline else ''}else =>{' |v|' if cap else ''} {body(inline, cap)},")
+                if under:
+                    prongs.append(f"_ => {body(False, False)},")
+        self.r.shuffle(prongs)
+        f = self.fresh("sw")
+        out.append(f"fn {f}(x: {ty}) usize {{")
+        out.append("    @setEvalBranchQuota(100000);")
+        out.append("    var n: usize = 0;")
+        out.append("    _ = &n;")
+        if k == "ies" and not loop and self.p(0.7):
+            # The switch of an error union's error is an instruction of its own.
+            form = self.ch(["_ = {} catch |e| return", "if ({}) |_| {{}} else |e| return"])
+            out.append(f"    const u: {ty}!u8 = x;")
+            out.append("    " + form.format("u") + " switch (e) {")
+        else:
+            out.append(f"    return {'sw: ' if any(':sw' in p for p in prongs) else ''}switch (x) {{")
+        out += [f"        {p}" for p in prongs]
+        out.append("    };")
+        if out[-1 - len(prongs) - 1].lstrip().startswith(("_ =", "if")):
+            out.append("    return n;")
+        out.append("}")
+        payloads = {"void": "{}", "bool": "true"}
+        vals = [
+            f".{{ .{names[i]} = {payloads.get(tys[i], '9')} }}" if k == "union" else lit(i)
+            for i in (self.ch(pool) for _ in range(5))
+        ]
+        if k == "open":
+            vals.append("@fromBackingInt(9)")
+        out.append(f"fn {name}() [2][{len(vals)}]usize {{")
+        out.append(f"    const vals = [_]{ty}{{ {', '.join(vals)} }};")
+        out.append(f"    var r: [2][{len(vals)}]usize = undefined;")
+        out.append(f"    for (vals, &r[0]) |v, *o| o.* = {f}(v);")
+        out.append(f"    inline for (vals, &r[1]) |v, *o| o.* = comptime {f}(v);")
+        out.append("    return r;")
+        out.append("}")
+        return out, "call"
+
     def t_unnamed(self, name):
         """Struct and tuple literals of run-time values without a type,
         joined with null, errors, each other and typed values by the
@@ -2491,6 +2626,7 @@ class Gen:
         (t_zeroed, 2),
         (t_parent_ptr, 2),
         (t_unnamed, 3),
+        (t_switch, 3),
     )
 
     def test(self, i):

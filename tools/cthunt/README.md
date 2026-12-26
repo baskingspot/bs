@@ -74,12 +74,13 @@ target-dependent layouts and C types: extern and packed structs of C
 integer types, `c_longdouble`, `u128` and vectors (`t_target`);
 extern structs holding pointers, zeroed with `std.mem.zeroes` or
 `@memset` in comptime-built tables, their pointers cast to optionals at
-run time (`t_zeroed`); and struct and tuple literals of run-time values
+run time (`t_zeroed`); struct and tuple literals of run-time values
 without a type, joined with null, errors, each other and typed values by
-`if`, `switch`, labeled blocks and loops (`t_unnamed`). A test is a
-constant printed by `main`, or, for code that must run at run time
-(`t_destructure`'s runtime half, `t_zeroed`, `t_unnamed`), a function
-`main` calls.
+`if`, `switch`, labeled blocks and loops (`t_unnamed`); and switches over
+every kind of operand, run at run time and at comptime (`t_switch`). A test
+is a constant printed by `main`, or, for code that must run at run time
+(`t_destructure`'s runtime half, `t_zeroed`, `t_unnamed`, `t_switch`), a
+function `main` calls.
 
 Programs are meant to be well defined, but a test may hit a comptime
 error upstream reports (an overflow, the branch quota): each test has a
