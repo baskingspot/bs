@@ -4348,6 +4348,14 @@ fn destXmm(cg: *CodeGen, inst: Inst.Index) Encoder.Xmm {
     return cg.xmmOf(inst.toRef()) orelse .xmm0;
 }
 
+/// Zeroes `d` before an instruction that computes only its low lane, from
+/// `from` or a general-purpose register, and keeps the others. It would
+/// wait for whatever wrote `d` last: in a loop, the iteration before.
+fn clearXmm(cg: *CodeGen, d: Encoder.Xmm, from: ?Encoder.XmmRm) Error!void {
+    if (from) |f| if (f == .reg and f.reg == d) return;
+    try cg.e.sseLogic(.xor, .f32, d, .{ .reg = d });
+}
+
 /// Moves f32 or f64 value `inst` of type `ty`, computed in `x`, to its
 /// home.
 fn setXmm(cg: *CodeGen, inst: Inst.Index, ty: Index, x: Encoder.Xmm) Error!void {
@@ -9076,7 +9084,9 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
             const operand = try cg.valOf(data.un_op);
             if (tag == .sqrt) if (cg.sseType(ty)) |ft| {
                 const d = cg.destXmm(inst);
-                try cg.e.sse(.sqrt, ft, d, try cg.xmmOperand(operand, .xmm1));
+                const from = try cg.xmmOperand(operand, .xmm1);
+                try cg.clearXmm(d, from);
+                try cg.e.sse(.sqrt, ft, d, from);
                 return cg.setXmm(inst, ty, d);
             };
             const dst = try cg.resultMem(inst, ty) orelse return;
@@ -9167,7 +9177,11 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
             const to = Type.floatBits(ip, ty);
             if (cg.sseType(ty) != null and cg.sseType(src_ty) != null) {
                 const d = cg.destXmm(inst);
-                if (from == to) try cg.loadXmm(d, operand) else try cg.e.cvts2s(cg.sseType(ty).?, d, try cg.xmmOperand(operand, .xmm1));
+                if (from == to) try cg.loadXmm(d, operand) else {
+                    const v = try cg.xmmOperand(operand, .xmm1);
+                    try cg.clearXmm(d, v);
+                    try cg.e.cvts2s(cg.sseType(ty).?, d, v);
+                }
                 return cg.setXmm(inst, ty, d);
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
@@ -9270,6 +9284,7 @@ fn floatFromInt(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         const e = &cg.e;
         const d = cg.destXmm(inst);
         try cg.loadVal(.rax, operand);
+        try cg.clearXmm(d, null);
         if (info.bits == 64 and info.signedness == .unsigned) {
             // Halve values with the top bit set, keeping the low bit for
             // rounding, and double the result.

@@ -36,6 +36,10 @@ Changes a user of bs notices, newest first, in the
 - An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
 - bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
 
+### Changed
+
+- On x86_64, `@sqrt`, `@floatFromInt` and a cast between `f32` and `f64` no longer wait for the loop iteration before. A loop that converts an array of `u32` to `f64` runs 3 times as fast.
+
 ## [0.2.2] - 2026-12-25
 
 ### Changed
