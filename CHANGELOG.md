@@ -71,6 +71,7 @@ Changes a user of bs notices, newest first, in the
 - C sources whose `.language` a build script sets, and `-x c` and the like on the command line, compile. bs refused the step.
 - A stack trace shows every caller of a function that always panics, as in `fn fail() void { @panic("..."); }`. It lost the callers that bs inlined it into, `main` among them.
 - Options of other targets that a build script sets without asking, such as `exe.subsystem = .windows` or `entitlements`, no longer fail the step on Linux or macOS. `compress_debug_sections` is accepted too, and the sections stay uncompressed, as with zig. An option bs does not support is named in the error, not its parameter.
+- `b.addObjCopy` works: `bs objcopy` runs upstream zig's, as `cc` and `ar` do. The step crashed the build runner, and the build with it.
 
 ## [0.2.2] - 2026-12-25
 

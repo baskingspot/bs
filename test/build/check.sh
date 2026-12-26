@@ -122,3 +122,11 @@ code=0
 wait $! || code=$?
 [ "$code" = 143 ] || fail "bs build ends by SIGTERM, not with $code"
 if kill "$(cat "$work/pid")" 2>/dev/null; then fail "the build runner outlives bs build"; fi
+
+# `b.addObjCopy` runs `objcopy --listen=-`, which upstream zig answers.
+cat >"$work/zig" <<'EOF'
+#!/bin/sh
+if [ "$1" = version ]; then echo 0.17.1; else echo "zig $*"; fi
+EOF
+chmod +x "$work/zig"
+[ "$(BS_ZIG=$work/zig "$bs" objcopy a b --listen=-)" = "zig objcopy a b --listen=-" ] || fail "bs objcopy runs upstream zig"

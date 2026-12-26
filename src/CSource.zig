@@ -1631,7 +1631,7 @@ fn runCc(arena: Allocator, io: Io, argv: []const []const u8, env: *const std.pro
 pub fn forward(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
     const zig = toolchain.findZig(arena, io, environ);
     const path = zig.found orelse diag.fatal("'{s}' runs upstream zig 0.17.1; bs looked for it in BS_ZIG, as 'zig' on PATH, and in {s}", .{ args[0], zig.looked });
-    if (try checkZig(arena, io, path, "compiling C sources")) |msg| diag.fatal("{s}", .{msg});
+    if (try checkZig(arena, io, path, try arena.print("'{s}'", .{args[0]}))) |msg| diag.fatal("{s}", .{msg});
     const argv = try std.mem.concat(arena, []const u8, &.{ &.{path}, args });
     const err = std.process.replace(io, .{ .argv = argv });
     diag.fatal("unable to run '{s}': {t}", .{ path, err });

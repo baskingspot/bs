@@ -53,17 +53,10 @@ const usage =
     \\
 ;
 
-/// Commands of upstream's CLI that `zig build` runs and bs does not
-/// implement, so that they fail with a diagnostic, over the compiler
-/// protocol when asked to.
-const unsupported_commands: std.StaticStringMap([]const u8) = .initComptime(.{
-    .{ "objcopy", "bs does not implement 'objcopy'; run this step with upstream zig" },
-});
-
-/// Upstream's Clang and LLVM tools, which build scripts run as
-/// `b.graph.zig_exe` (bs under `bs build`), such as ghostty's `zig ar -M`:
-/// bs execs upstream zig with the same arguments (`CSource.forward`).
-const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"} });
+/// Upstream's tools that `zig build` runs itself (`objcopy`, for
+/// `b.addObjCopy`) or build scripts run as `b.graph.zig_exe` (bs under
+/// `bs build`), such as ghostty's `zig ar -M`: bs execs upstream zig with the same arguments (`CSource.forward`).
+const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"}, .{"objcopy"} });
 
 pub fn run(init_std: std.process.Init) !void {
     var init = init_std;
@@ -113,14 +106,6 @@ pub fn run(init_std: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try Io.File.stdout().writeStreamingAll(init.io, usage);
         return;
-    } else if (unsupported_commands.get(cmd)) |msg| {
-        const listen = for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--listen=-")) break true;
-        } else false;
-        const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
-        if (listen) return protocol.serveFailure(init, d);
-        diag.printDiagnostics(init.io, d, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
-        std.process.exit(1);
     } else diag.fatal("unknown command: {s} (`bs help` lists bs's commands; for zig's others, such as init and fetch, run upstream zig)", .{cmd});
 
     for (args[2..]) |a| {

@@ -261,8 +261,7 @@ pub const Listener = struct {
     }
 };
 
-/// Answers every update with `diags`, for a command bs does not
-/// implement.
+/// Answers every update with `diags`, for a compilation bs does not do.
 pub fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic) !void {
     const io = init.io;
     var in_buf: [256]u8 = undefined;

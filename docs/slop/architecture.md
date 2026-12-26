@@ -5840,8 +5840,8 @@ What it settled, for whoever takes it up:
   `test`, `test-obj`, `translate-c`, `ast-check` and `build`, and for the two
   commands build steps and tools run on the compiler: `fmt` (`b.addFmt`;
   upstream's src/fmt.zig, copied) and `env` (zls's tests read the lib
-  directory from it). `cc`, `c++`, `ar` and `ranlib` exec upstream zig, and
-  `objcopy` is `[unsupported]`. `options.parseOptions` sorts every option
+  directory from it). `cc`, `c++`, `ar`, `ranlib` and `objcopy`
+  (`b.addObjCopy`) exec upstream zig. `options.parseOptions` sorts every option
   upstream accepts, and
   every one upstream's build runner passes, into five classes:
   implemented (`-M`/`--dep`, `--name`, `-femit-bin`, `--cache-dir`,
@@ -6028,9 +6028,7 @@ What it settled, for whoever takes it up:
   trace keeps upstream's limit (`-freference-trace=n`, else two frames for
   the first error that has a trace) and its hidden-frame count. A step bs
   cannot build answers every update with one `[unsupported]` error, so the
-  runner reports it as that step's failure and builds the rest; a command
-  bs does not implement (`objcopy`) is
-  served the same way. Without `--listen=-`, bs renders with its own
+  runner reports it as that step's failure and builds the rest. Without `--listen=-`, bs renders with its own
   renderer (`--error-format`).
 - **Libraries and docs.** `build-lib` (static, upstream's default) writes
   a GNU ar archive of the library's object with a `/SYM64/` index of its
