@@ -1565,6 +1565,10 @@ fn addTestInputs(b: *std.Build, m: *std.Build.Module) void {
         cc.addArg("-o");
         m.addAnonymousImport(b.fmt("macho_input_objc_{s}.o", .{x}), .{ .root_source_file = cc.addOutputFileArg2(b.fmt("objc_{s}.o", .{x}), .{}) });
     }
+    const macho_every = b.addSystemCommand(&.{ zig, "c++", "-target", "aarch64-macos", "-g", "-fno-sanitize=undefined", "-c" });
+    macho_every.addFileArg(b.path("test/link_input/macho_every.cpp"));
+    macho_every.addArg("-o");
+    m.addAnonymousImport("macho_input_every.o", .{ .root_source_file = macho_every.addOutputFileArg2("every.o", .{}) });
     const every = b.addSystemCommand(&.{ zig, "cc", "-target", "x86_64-linux", "-g", "-c" });
     every.addFileArg(b.path("test/link_input/every.s"));
     every.addArg("-o");

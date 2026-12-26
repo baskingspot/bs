@@ -1034,6 +1034,20 @@ test "one strong reference makes an import strong" {
     };
 }
 
+/// Tests' damage to a field: a small, neighboring or boundary value.
+pub fn damage(random: std.Random, field: []u8) void {
+    const old = std.mem.readVarInt(u64, field, .little);
+    const new = switch (random.uintLessThan(u8, 6)) {
+        0 => random.uintLessThan(u64, 40),
+        1 => old +% 1,
+        2 => old -% 1,
+        3 => old ^ @as(u64, 1) << random.int(u6),
+        4 => @as(u64, 1) << random.int(u6),
+        else => @as(u64, std.math.maxInt(u64)) << random.uintLessThan(u6, 5),
+    };
+    for (field, 0..) |*b, i| b.* = @truncate(new >> @intCast(8 * i));
+}
+
 // A damaged object is an error, or links as what it now says. Debug's safety
 // checks catch a read past a section, and the test's time an endless loop.
 test "damaged objects" {
@@ -1114,17 +1128,7 @@ test "damaged objects" {
         for (0..1 + random.uintLessThan(usize, 2)) |_| {
             const t = tables.items[random.uintLessThan(usize, tables.items.len)];
             const field = t.fields[random.uintLessThan(usize, t.fields.len)];
-            const dst = bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]];
-            const old = std.mem.readVarInt(u64, dst, .little);
-            const new = switch (random.uintLessThan(u8, 6)) {
-                0 => random.uintLessThan(u64, 40),
-                1 => old +% 1,
-                2 => old -% 1,
-                3 => old ^ @as(u64, 1) << random.int(u6),
-                4 => @as(u64, 1) << random.int(u6),
-                else => @as(u64, std.math.maxInt(u64)) << random.uintLessThan(u6, 5),
-            };
-            for (dst, 0..) |*b, i| b.* = @truncate(new >> @intCast(8 * i));
+            damage(random, bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]]);
         }
         const len = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else bytes.len;
         linked += @intFromBool(try Link.f(arena_state.allocator(), bytes[0..len]));

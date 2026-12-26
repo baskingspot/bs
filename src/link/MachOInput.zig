@@ -12,6 +12,7 @@
 //! names are platform-neutral, and the writer adds it back.
 
 const std = @import("std");
+const print = std.debug.print;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
 
@@ -20,6 +21,7 @@ const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
+const ElfInput = @import("ElfInput.zig");
 const MachO = @import("MachO.zig");
 const raw_mark = MachO.raw_mark;
 const MachOObject = @import("MachOObject.zig");
@@ -207,6 +209,9 @@ fn thinSlice(bytes: []const u8) Error![]const u8 {
     return error.InvalidObject;
 }
 
+/// The largest zero-filled section or common symbol, as `ElfInput`'s.
+const max_size = 1 << 47;
+
 /// Whether Mach-O object `file` references, without defining, a symbol
 /// whose name, without its leading underscore, starts with `prefix`; true
 /// if it does not parse.
@@ -251,11 +256,12 @@ pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8, hashes:
             for (0..seg.nsects) |k| {
                 const at = off + @sizeOf(macho.segment_command_64) + k * @sizeOf(macho.section_64);
                 const s = std.mem.bytesToValue(macho.section_64, bytes[at..][0..@sizeOf(macho.section_64)]);
-                if (!isZeroFill(s) and @as(u64, s.offset) + s.size > bytes.len) return error.InvalidObject;
+                if (if (isZeroFill(s)) s.size > max_size else @as(u64, s.offset) +| s.size > bytes.len) return error.InvalidObject;
                 if (@as(u64, s.reloff) + @as(u64, s.nreloc) * 8 > bytes.len) return error.InvalidObject;
                 try sects.append(arena, s);
             }
         } else if (cmd == @backingInt(macho.LC.SYMTAB)) {
+            if (size < @sizeOf(macho.symtab_command)) return error.InvalidObject;
             const st = std.mem.bytesToValue(macho.symtab_command, bytes[off..][0..@sizeOf(macho.symtab_command)]);
             if (@as(u64, st.symoff) + @as(u64, st.nsyms) * @sizeOf(Sym) > bytes.len or @as(u64, st.stroff) + st.strsize > bytes.len) return error.InvalidObject;
             syms = std.mem.bytesAsSlice(Sym, bytes[st.symoff..][0 .. @as(usize, st.nsyms) * @sizeOf(Sym)]);
@@ -263,7 +269,12 @@ pub fn parseObject(arena: Allocator, path: []const u8, file: []const u8, hashes:
         }
         off += size;
     }
-    for (syms) |s| if (!s.isStab() and s.kind() == macho.N_SECT and (s.n_sect == 0 or s.n_sect >= sects.items.len)) return error.InvalidObject;
+    for (syms) |s| if (!s.isStab()) switch (s.kind()) {
+        macho.N_SECT => if (s.n_sect == 0 or s.n_sect >= sects.items.len) return error.InvalidObject,
+        // A common symbol's value is its size.
+        macho.N_UNDF => if (s.n_value > max_size) return error.InvalidObject,
+        else => {},
+    };
     var o: Object = .{
         .path = path,
         .bytes = bytes,
@@ -442,9 +453,8 @@ fn readTlvs(in: *MachOInput, o: *Object) Error!void {
         for (0..s.nreloc) |k| {
             const r: Reloc = .read(relocs[k * 8 ..][0..8]);
             if (r.address % 24 != 16 or r.type != @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED) or !r.external or r.address / 24 >= list.len) continue;
-            if (r.symbolnum >= o.syms.len) return error.InvalidObject;
-            const sym = o.syms[r.symbolnum];
-            if (sym.kind() != macho.N_SECT) continue;
+            const sym = if (r.symbolnum < o.syms.len) o.syms[r.symbolnum] else continue;
+            if (sym.isStab() or sym.kind() != macho.N_SECT) continue;
             list[r.address / 24] = localTarget(o, sym.n_sect, sym.n_value);
         }
         t.* = list;
@@ -964,6 +974,10 @@ fn Converter(comptime Ctx: type) type {
                 return null;
             }
             const sym = o.syms[s];
+            if (sym.isStab()) {
+                try c.fail("{s}: relocation against debug symbol {d}", .{ o.path, s });
+                return null;
+            }
             if (sym.isExternal()) {
                 const name = o.linkName(sym);
                 if (try c.global(name, sym.n_desc & n_weak_ref != 0)) |t| return t;
@@ -1378,6 +1392,91 @@ test "two objects of the same contents are two" {
     const c = try in.convert(Ctx{});
     try testing.expectEqual(2, c.atoms.len);
     try testing.expect(c.atoms[0].key != c.atoms[1].key);
+}
+
+// A damaged object is an error, or links as what it now says, as in
+// `ElfInput`.
+test "damaged Mach-O objects" {
+    const testing = std.testing;
+    const every = @embedFile("macho_input_every.o");
+    const Ctx = struct {
+        const Self = @This();
+        fn zigExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        fn rtExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        fn importSym(_: Self, name: []const u8, _: bool) !?SymbolKey {
+            return .fromName(name);
+        }
+    };
+    const Link = struct {
+        /// Whether the object links.
+        fn f(arena: Allocator, bytes: []const u8) !bool {
+            const entry: SymbolKey = .fromName("entry");
+            var in: MachOInput = .init(arena);
+            in.addObject("every.o", bytes) catch |err| return if (err == error.InvalidObject) false else err;
+            try in.pull(&.{}, Ctx{});
+            const c = try in.convert(Ctx{});
+            if (in.errors.items.len != 0) return false;
+            var atoms: std.ArrayList(Atom) = .empty;
+            try atoms.append(arena, .{ .key = entry, .name = "entry", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .targets = &.{}, .relocs = &.{}, .zero_fill = 0, .unwind = .none });
+            try atoms.appendSlice(arena, c.atoms);
+            var imports: std.array_hash_map.Auto(SymbolKey, MachO.Import) = .empty;
+            for (in.objects.items) |o| for (o.syms) |sym| {
+                const name = o.linkName(sym);
+                try imports.put(arena, .fromName(name), .{ .key = .fromName(name), .name = name });
+            };
+            // The image is in memory here.
+            var size: u64 = 0;
+            for (c.atoms) |a| size += a.bytes.len + a.zero_fill;
+            if (size > 1 << 24) return true;
+            var diag: Elf.Diagnostic = .{};
+            _ = MachO.emit(arena, testing.io, atoms.items, .{ .entry = entry, .threads = 1, .diag = &diag, .values = c.values, .local_symbols = c.symbols, .unwind = c.unwind, .imports = imports.values() }) catch |err| switch (err) {
+                error.RelocationOverflow, error.InvalidRelocation, error.InvalidInput, error.AlignmentTooLarge, error.UndefinedSymbol, error.OutOfMemory => return false,
+                else => return err,
+            };
+            return true;
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expect(try Link.f(arena_state.allocator(), every));
+
+    // Where the fields of each table are, and their sizes.
+    const o = try parseObject(arena_state.allocator(), "", every, null);
+    const Table = struct { at: usize, n: usize, entry: usize, fields: []const [2]u8 };
+    var tables: std.ArrayList(Table) = .empty;
+    defer tables.deinit(testing.allocator);
+    const symbols: Table = .{ .at = @intFromPtr(o.syms.ptr) - @intFromPtr(o.bytes.ptr), .n = o.syms.len, .entry = 16, .fields = &.{ .{ 0, 4 }, .{ 4, 1 }, .{ 5, 1 }, .{ 6, 2 }, .{ 8, 8 } } };
+    // The header and the load commands, the section headers among them.
+    const commands = @sizeOf(macho.mach_header_64) + std.mem.bytesToValue(macho.mach_header_64, every[0..@sizeOf(macho.mach_header_64)]).sizeofcmds;
+    try tables.appendNTimes(testing.allocator, .{ .at = 0, .n = commands / 8, .entry = 8, .fields = &.{ .{ 0, 4 }, .{ 4, 4 }, .{ 0, 8 } } }, 8);
+    try tables.appendNTimes(testing.allocator, symbols, 4);
+    for (o.sects[1..]) |s| {
+        if (std.mem.eql(u8, name16(&s.segname), "__DWARF")) continue;
+        if (s.nreloc != 0) try tables.appendNTimes(testing.allocator, .{ .at = s.reloff, .n = s.nreloc, .entry = 8, .fields = &.{ .{ 0, 4 }, .{ 4, 4 }, .{ 7, 1 } } }, 2);
+        if (!isZeroFill(s) and s.size >= 8) try tables.append(testing.allocator, .{ .at = s.offset, .n = @intCast(s.size / 8), .entry = 8, .fields = &.{ .{ 0, 1 }, .{ 0, 4 }, .{ 4, 4 }, .{ 0, 8 } } });
+    }
+    var linked: usize = 0;
+    const seeds = 1500;
+    for (0..seeds) |seed| {
+        errdefer print("seed {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        _ = arena_state.reset(.retain_capacity);
+        const bytes = try arena_state.allocator().dupe(u8, every);
+        for (0..1 + random.uintLessThan(usize, 2)) |_| {
+            const t = tables.items[random.uintLessThan(usize, tables.items.len)];
+            const field = t.fields[random.uintLessThan(usize, t.fields.len)];
+            ElfInput.damage(random, bytes[t.at + random.uintLessThan(usize, t.n) * t.entry + field[0] ..][0..field[1]]);
+        }
+        const len = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else bytes.len;
+        linked += @intFromBool(try Link.f(arena_state.allocator(), bytes[0..len]));
+    }
+    // Most damage is found, and some leaves another object.
+    try testing.expect(linked > seeds / 20 and linked < seeds);
 }
 
 test "a name without the leading underscore is another symbol" {
