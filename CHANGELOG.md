@@ -70,6 +70,7 @@ Changes a user of bs notices, newest first, in the
 - On macOS, linking a C++ object with many functions that have destructors to run takes time in proportion to them. It grew with their square.
 - On aarch64 Linux, C objects compiled with `-mtls-size=32` link. bs stopped at `InvalidRelocation` when they used a thread-local.
 - C objects that GCC compiled with `-O2 -fno-pie` link when they store two pointers at once, as zlib does. bs stopped at `relocations in merged section '.rodata.cst8' are not supported`.
+- Programs that `g++ -fno-pie` compiled and that use a shared libstdc++ catch their exceptions. bs left out the personality function that their unwind info names, without an error, and every `throw` ended the program. When nothing defines that function, bs now says so.
 - `build-obj` of C objects with compressed debug info (`-gz`) gives an object that links and whose line numbers are right.
 - Static libraries without a symbol index (`ar rcS`) link, as with zig. bs found none of their symbols.
 - On macOS, two objects with the same contents, such as two copies of one that only registers a constructor, both take part in the link. bs dropped the second one's constructor.

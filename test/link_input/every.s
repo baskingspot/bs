@@ -12,6 +12,7 @@ once:
 	.type entry,@function
 entry:
 	.cfi_startproc
+	.cfi_personality 3, personality
 	call once
 	call external@PLT
 	movq external@GOTPCREL(%rip), %rax

@@ -1058,6 +1058,56 @@ test "one strong reference makes an import strong" {
     };
 }
 
+test "unwind info names a personality function of a shared library or an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Ctx = struct {
+        library: bool,
+
+        const Self = @This();
+        pub fn zigExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn rtExport(_: Self, name: []const u8) !?SymbolKey {
+            return if (std.mem.eql(u8, name, "personality")) null else .fromName(name);
+        }
+        pub fn sectionBound(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn importSym(self: Self, name: []const u8, _: bool) !?SymbolKey {
+            return if (self.library) .fromName(name) else null;
+        }
+        pub fn weakImport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn copySym(_: Self, _: []const u8) !?u64 {
+            return null;
+        }
+    };
+    for ([_]bool{ true, false }) |library| {
+        var in: ElfInput = .init(arena);
+        try in.addObject("every.o", @embedFile("elf_input_every.o"));
+        const ctx: Ctx = .{ .library = library };
+        try in.pull(&.{}, ctx);
+        const c = try in.convert(ctx);
+        if (!library) {
+            try testing.expectEqual(1, in.errors.items.len);
+            try testing.expect(std.mem.find(u8, in.errors.items[0], "personality") != null);
+            continue;
+        }
+        try testing.expectEqual(0, in.errors.items.len);
+        const stub = for (c.atoms) |a| {
+            if (std.mem.eql(u8, a.name, "personality@plt")) break a.key;
+        } else return error.NoStub;
+        var reached = false;
+        for (c.sections) |s| for (s.relocs) |r| {
+            if (s.kind == .eh_frame and r.kind == .abs32) reached = reached or s.targets[r.target] == stub;
+        };
+        try testing.expect(reached);
+    }
+}
+
 /// Tests' damage to a field: a small, neighboring or boundary value.
 pub fn damage(random: std.Random, field: []u8) void {
     const old = std.mem.readVarInt(u64, field, .little);
@@ -1391,8 +1441,10 @@ fn Converter(comptime Ctx: type) type {
         };
 
         /// Where a relocation of an unwind or debug section against
-        /// symbol `s` points, `addend` bytes on.
-        fn inputTarget(c: *Self, s: u32, addend: i64) !InputTarget {
+        /// symbol `s` points, `addend` bytes on. Unwind sections, `unwind`,
+        /// reach a shared library's personality function, which non-PIC
+        /// code names without the GOT, through a stub.
+        fn inputTarget(c: *Self, s: u32, addend: i64, unwind: bool) !InputTarget {
             const o = c.o;
             if (s >= o.syms.len) {
                 try c.fail("{s}: relocation against symbol {d}, which does not exist", .{ o.path, s });
@@ -1402,8 +1454,13 @@ fn Converter(comptime Ctx: type) type {
             const bind = sym.st_bind();
             const plus: u64 = @bitCast(addend);
             if (s >= o.first_global and isGlobal(sym)) {
-                if (try c.global(o.symName(sym), bind == elf.STB_WEAK)) |t| return if (t.import) .none else .{ .atom = t };
+                if (try c.global(o.symName(sym), bind == elf.STB_WEAK)) |t| {
+                    if (!t.import) return .{ .atom = t };
+                    if (!unwind) return .none;
+                    return .{ .atom = .{ .key = if (c.in.arch == .aarch64) try c.stubA64(t, .aarch64_abs64) else try c.stub(t, .x86_64_abs64, o.symName(sym)), .offset = 0 } };
+                }
                 if (sym.st_shndx == elf.SHN_ABS) return .{ .constant = sym.st_value +% plus };
+                if (unwind and bind != elf.STB_WEAK) try c.undefinedSymbol(o.symName(sym));
                 return .none;
             }
             const shndx = sym.st_shndx;
@@ -1417,7 +1474,7 @@ fn Converter(comptime Ctx: type) type {
         /// Converts relocation `r` of an unwind or debug section. A
         /// reference to what the link dropped becomes `tombstone`, as
         /// lld's.
-        fn inputReloc(c: *Self, index: u32, relocs: *std.ArrayList(Elf.InputReloc), r: elf.Elf64_Rela, new_offset: u64, tombstone: u64) !void {
+        fn inputReloc(c: *Self, index: u32, relocs: *std.ArrayList(Elf.InputReloc), r: elf.Elf64_Rela, new_offset: u64, tombstone: u64, unwind: bool) !void {
             const R = elf.R_X86_64;
             // aarch64's data relocations, as x86_64's of the same width.
             const ty: R = if (c.in.arch == .aarch64) switch (std.enums.fromInt(elf.R_AARCH64, r.r_type()) orelse return c.unsupported(index, r.r_type())) {
@@ -1433,7 +1490,7 @@ fn Converter(comptime Ctx: type) type {
                 else => return c.unsupported(index, r.r_type()),
             };
             var rel: Elf.InputReloc = .{ .offset = @intCast(new_offset), .target = 0, .addend = r.r_addend, .kind = undefined };
-            switch (try c.inputTarget(r.r_sym(), r.r_addend)) {
+            switch (try c.inputTarget(r.r_sym(), r.r_addend, unwind)) {
                 .atom => |t| {
                     rel.kind = switch (ty) {
                         .@"32" => .abs32,
@@ -1472,7 +1529,7 @@ fn Converter(comptime Ctx: type) type {
             const tombstone: u64 = @intFromBool(s.kind == .debug_ranges or s.kind == .debug_loc);
             for (try c.o.sortedRelas(c.in.arena, index)) |r| {
                 if (r.r_offset >= s.bytes.len) return c.fail("{s}: relocation at offset {d} past the end of section '{s}'", .{ c.o.path, r.r_offset, c.o.sectionName(index) });
-                try c.inputReloc(index, relocs, r, r.r_offset, tombstone);
+                try c.inputReloc(index, relocs, r, r.r_offset, tombstone, false);
             }
         }
 
@@ -1502,7 +1559,7 @@ fn Converter(comptime Ctx: type) type {
                     const pc32: u32 = if (c.in.arch == .aarch64) @backingInt(elf.R_AARCH64.PREL32) else @backingInt(elf.R_X86_64.PC32);
                     if (ri == relas.len or relas[ri].r_offset != off + 8 or relas[ri].r_type() != pc32)
                         return c.fail("{s}: the FDE at offset {d} of .eh_frame is not PC-relative, which bs does not link yet", .{ o.path, off });
-                    drop = switch (try c.inputTarget(relas[ri].r_sym(), relas[ri].r_addend)) {
+                    drop = switch (try c.inputTarget(relas[ri].r_sym(), relas[ri].r_addend, false)) {
                         .atom => false,
                         else => true,
                     };
@@ -1529,7 +1586,7 @@ fn Converter(comptime Ctx: type) type {
                     if (kept) |k| std.mem.writeInt(u32, k[rec.off - rec.removed + 4 ..][0..4], @intCast(id - (rec.removed - recs.items[cie].removed)), .little);
                 }
                 while (ri < relas.len and relas[ri].r_offset < rec.off + rec.len) : (ri += 1) {
-                    try c.inputReloc(index, relocs, relas[ri], relas[ri].r_offset - rec.removed, 0);
+                    try c.inputReloc(index, relocs, relas[ri], relas[ri].r_offset - rec.removed, 0, true);
                 }
             }
             s.bytes = kept orelse bytes[0..off];
