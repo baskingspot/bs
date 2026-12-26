@@ -726,6 +726,23 @@ test "modules rooted at ZON and plain files, and one that imports the root by it
     }.check);
 }
 
+// bs has modules of its own for compiler_rt and `builtin.zig`.
+test "a project's modules named compiler_rt and builtin" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("app.zig", "pub fn main() u8 {\n    return @import(\"compiler_rt\").n + @import(\"b\").n + @src().module.len;\n}\n");
+            try p.write("b.zig", "pub const n: u8 = 20;\n");
+            for ([_]u8{ 1, 2 }) |n| {
+                try p.write("c.zig", try p.arena.print("pub const n: u8 = {d};\n", .{n}));
+                try p.expectExit("app.zig", .{ .deps = &.{ "compiler_rt", "b=builtin" }, .modules = &.{
+                    .{ .name = "compiler_rt", .path = "c.zig", .deps = &.{} },
+                    .{ .name = "builtin", .path = "b.zig", .deps = &.{} },
+                } }, n + 20 + 4);
+            }
+        }
+    }.check);
+}
+
 test "@src names the root module, also after a donor whose root has another name" {
     try with(struct {
         fn check(p: *Project) !void {

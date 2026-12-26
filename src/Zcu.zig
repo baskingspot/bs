@@ -1902,18 +1902,20 @@ pub fn addDeps(zcu: *Zcu, unit: AnalUnit, more: []const Dependee) !void {
     gop.value_ptr.* = all;
 }
 
+const rt_prefix = Frontend.compiler_rt_name ++ ":";
+
 /// The stable key of compiler_rt function `name`, declared in
 /// `lib/compiler_rt/<file>`, or with an empty `file_name` in
 /// `lib/compiler_rt.zig`, the module's root: the key of its function unit
 /// (its symbol), whose file part is empty for the root (`fileKey`).
 pub fn compilerRtKey(buf: *[128]u8, file_name: []const u8, name: []const u8) []const u8 {
-    if (file_name.len == 0) return std.mem.print(buf, "compiler_rt::{s}", .{name}) catch unreachable;
-    return std.mem.print(buf, "compiler_rt:compiler_rt/{s}:{s}", .{ file_name, name }) catch unreachable;
+    if (file_name.len == 0) return std.mem.print(buf, rt_prefix ++ ":{s}", .{name}) catch unreachable;
+    return std.mem.print(buf, rt_prefix ++ "compiler_rt/{s}:{s}", .{ file_name, name }) catch unreachable;
 }
 
 /// The file and declaration names `compilerRtKey` made `key` from.
 pub fn compilerRtKeyParts(key: []const u8) struct { []const u8, []const u8 } {
-    const rest = key["compiler_rt:".len..];
+    const rest = key[rt_prefix.len..];
     const colon = std.mem.findScalarLast(u8, rest, ':').?;
     const path = rest[0..colon];
     return .{ if (std.mem.startsWith(u8, path, "compiler_rt/")) path["compiler_rt/".len..] else "", rest[colon + 1 ..] };
@@ -1993,7 +1995,7 @@ fn linksFuzzer(zcu: *Zcu) bool {
 
 fn resolveCompilerRt(zcu: *Zcu, key: []const u8) !void {
     const no_span: Ast.Span = .{ .start = 0, .end = 0, .main = 0 };
-    const rest = key["compiler_rt:".len..];
+    const rest = key[rt_prefix.len..];
     const colon = std.mem.findScalarLast(u8, rest, ':').?;
     const name = rest[colon + 1 ..];
     // compiler_rt's files load on demand, like its analysis.

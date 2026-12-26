@@ -298,11 +298,11 @@ pub fn testsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const 
 pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !Frontend {
     var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .unloaded = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
     errdefer fe.deinit();
-    // The root module and the module under test are named by their roles,
-    // not their `-M` name (`root_name`): cache keys name modules
-    // (`Zcu.fileKey`), and the root file of a `bs test` must not stand
-    // for the root module of a `bs build-exe`, which `@import("root")`
-    // finds. The names start with '=', which no `-M` name can hold, so no
+    // Modules of bs's own, the root module and the module under test are
+    // named by their roles, not a `-M` name (`root_name`): cache keys name
+    // modules (`Zcu.fileKey`), a project may call one `compiler_rt`, and
+    // the root file of a `bs test` must not stand for the root module of a
+    // `bs build-exe`, which `@import("root")` finds. The names start with '=', which no `-M` name can hold, so no
     // other module's keys are theirs.
     if (options.root_dir) |dir| try fe.modules.append(gpa, .{
         .name = "=root",
@@ -318,14 +318,14 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     });
     // Content-addressed in the global cache, like std.
     try fe.modules.append(gpa, .{
-        .name = "builtin",
+        .name = builtin_name,
         .root_dir = try gpa.dupe(u8, options.builtin_dir),
         .root_file = try gpa.dupe(u8, "builtin.zig"),
         .cache = .global,
     });
     // Its functions are analyzed only when CodeGen calls them.
     try fe.modules.append(gpa, .{
-        .name = "compiler_rt",
+        .name = compiler_rt_name,
         .root_dir = try gpa.dupe(u8, zig_lib_dir),
         .root_file = try gpa.dupe(u8, "compiler_rt.zig"),
         .cache = .global,
@@ -353,17 +353,14 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     }
     const builtins = fe.modules.items.len;
     const resolve = struct {
-        fn f(f_fe: *Frontend, root_name: []const u8, specs: []const []const u8) ![]const Dep {
+        fn f(f_fe: *Frontend, o: *const Options, at: []const usize, specs: []const []const u8) ![]const Dep {
             const deps = try f_fe.gpa.alloc(Dep, specs.len);
             for (deps, specs) |*d, spec| {
                 const eq = std.mem.findScalar(u8, spec, '=');
                 const name = if (eq) |e| spec[0..e] else spec;
                 const target = if (eq) |e| spec[e + 1 ..] else spec;
-                // By `-M` name: under `bs test` no `--dep` names the test
-                // runner.
-                const main: usize = @backingInt(f_fe.main_module);
-                const idx = if (std.mem.eql(u8, target, root_name)) main else for (f_fe.modules.items, 0..) |m, k| {
-                    if (k == 0 or (k == main and f_fe.main_module != .std)) continue;
+                // By `-M` name, which no module of bs's own has.
+                const idx = if (std.mem.eql(u8, target, o.root_name)) @backingInt(f_fe.main_module) else for (o.modules, at) |m, k| {
                     if (std.mem.eql(u8, m.name, target)) break k;
                 } else std.process.fatal("no module named '{s}' for --dep '{s}'", .{ target, spec });
                 d.* = .{ .name = name, .module = @fromBackingInt(@intCast(idx)) };
@@ -371,9 +368,9 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
             return deps;
         }
     }.f;
-    fe.modules.items[@backingInt(fe.main_module)].deps = try resolve(&fe, options.root_name, options.root_deps);
+    fe.modules.items[@backingInt(fe.main_module)].deps = try resolve(&fe, &options, extra, options.root_deps);
     if (options.custom_test_runner) fe.modules.items[@backingInt(Module.Index.root)].deps = try gpa.dupe(Dep, fe.modules.items[@backingInt(fe.main_module)].deps);
-    for (options.modules, extra) |m, k| fe.modules.items[k].deps = try resolve(&fe, options.root_name, m.deps);
+    for (options.modules, extra) |m, k| fe.modules.items[k].deps = try resolve(&fe, &options, extra, m.deps);
     // `-ffuzz` per module: the main module's flag for it, std, builtin
     // and the test runner; each other module's resolved by `main`.
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].fuzz = options.fuzz;
@@ -440,6 +437,11 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     }
     return fe;
 }
+
+/// `Module.name` of bs's own `builtin.zig` and compiler_rt, which begins
+/// their files' keys (`Zcu.fileKey`).
+pub const builtin_name = "=builtin";
+pub const compiler_rt_name = "=compiler_rt";
 
 /// compiler_rt's stack protector, a root with C objects (`ssp_root`).
 pub const ssp_sub_path = "compiler_rt/ssp.zig";
@@ -552,9 +554,9 @@ pub fn displayName(fe: *const Frontend, index: Module.Index) []const u8 {
     if (index == fe.main_module) return fe.root_name;
     if (index == .root) return "root";
     const name = fe.module(index).name;
-    // The fuzzer's family (`=std@fuzzer`), named as in upstream's
-    // separate compilation of it.
-    if (std.mem.startsWith(u8, name, "=")) return name[1..std.mem.findScalar(u8, name, '@').?];
+    // bs's own (`=compiler_rt`), and the fuzzer's family (`=std@fuzzer`),
+    // named as in upstream's separate compilation of it.
+    if (std.mem.startsWith(u8, name, "=")) return name[1 .. std.mem.findScalar(u8, name, '@') orelse name.len];
     return name;
 }
 

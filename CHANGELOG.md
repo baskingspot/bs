@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.
+
 ## [0.2.2] - 2026-12-25
 
 ### Changed

@@ -5349,7 +5349,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
     var missed: usize = 0;
     var keyer: Keyer = .init(r.zcu, gpa);
     defer keyer.deinit();
-    const test_functions_key = try keyer.keyOf(.nav_val, &.{"builtin::test_functions"});
+    const test_functions_key = try keyer.keyOf(.nav_val, &.{Frontend.builtin_name ++ "::test_functions"});
     for (nodes) |n| {
         const i = m.find(n.key) orelse continue;
         if (m.node(i).result_hash == n.result_hash) continue;
