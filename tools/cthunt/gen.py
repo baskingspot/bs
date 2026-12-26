@@ -19,6 +19,7 @@ its test and a test can be cut out on its own.
 """
 
 import random
+import re
 import sys
 
 # ---------------------------------------------------------------- types
@@ -2332,6 +2333,130 @@ class Gen:
         out.append("};")
         return out, "any"
 
+    def t_unnamed(self, name):
+        """Struct and tuple literals of run-time values without a type,
+        joined with null, errors, each other and typed values by the
+        expressions that choose a value, with and without a result type."""
+        leaves = [
+            ("u8", ["x", "x +% 1", "7", "@as(u8, 200)"]),
+            ("u16", ["y", "y ^ 3", "500", "x"]),
+            ("bool", ["c", "!c", "true"]),
+            ("i32", ["z", "-z", "-5", "y"]),
+            ("[]const u8", ["s", '"ab"', "s[1..]"]),
+            ("?u8", ["o", "null", "x"]),
+        ]
+
+        def shape(depth, tuple_):
+            names = [f'@"{i}"' for i in range(3)] if tuple_ else self.r.sample(["a", "b", "c", "len"], 3)
+            fields = []
+            for fname in names[: self.r.randint(1, 3)]:
+                nested = depth > 0 and self.p(0.2)
+                fields.append((fname, shape(depth - 1, self.p(0.5)) if nested else self.ch(leaves)))
+            return ("tuple" if tuple_ else "struct", fields)
+
+        def value(sh, exact=False):
+            """`exact`: fields known at run time, of the shape's types."""
+            if sh[0] not in ("tuple", "struct"):
+                return sh[1][0] if exact else self.ch(sh[1])
+            return (
+                ".{ "
+                + ", ".join(value(f, exact) if sh[0] == "tuple" else f".{n} = {value(f, exact)}" for n, f in sh[1])
+                + " }"
+            )
+
+        def type_of(sh):
+            if sh[0] not in ("tuple", "struct"):
+                return sh[0]
+            if sh[0] == "tuple":
+                return "struct { " + ", ".join(type_of(f) for _, f in sh[1]) + " }"
+            return "struct { " + ", ".join(f"{n}: {type_of(f)}" for n, f in sh[1]) + " }"
+
+        def join(arms, j):
+            a, b = arms[0], arms[1]
+            forms = [
+                f"if ({self.ch(['c', '!c', 'x > 9'])}) {a} else {b}",
+                f"blk: {{ if (c) break :blk {a}; break :blk {b}; }}",
+                f"for (0..x % 4) |i| {{ if (i == k) break {a}; }} else {b}",
+                f"while (k{j} < x % 4) : (k{j} += 1) {{ if (k{j} == k) break {a}; }} else {b}",
+                f"if (o) |_| {a} else {b}",
+                f"if (c) {a} else if (x > 9) {b} else {arms[-1]}",
+                f"blk: {{ if (c) break :blk {a}; for (0..k) |i| if (i == x) break :blk {b}; break :blk {arms[-1]}; }}",
+            ]
+            if len(arms) == 3:
+                forms = [
+                    *forms[-2:],
+                    f"switch (e) {{ .p => {a}, .q => {b}, {self.ch(['.r', 'else', 'inline .r'])} => {arms[2]} }}",
+                ]
+            else:
+                forms = [*forms[:5], f"switch (x % 3) {{ 0 => {a}, 1...2 => {b}, else => unreachable }}"]
+            return self.ch([f for f in forms if not re.search("break (:blk )?return", f)] or forms)
+
+        out = [
+            f"fn {name}() []const u8 {{",
+            "    const state = struct {",
+            "        var buf: [4096]u8 = undefined;",
+            "    };",
+            f"    var c = {self.ch(['true', 'false'])};",
+            f"    var x: u8 = {self.r.randint(0, 20)};",
+            f"    var y: u16 = {self.r.randint(0, 60000)};",
+            f"    var z: i32 = {self.r.randint(-1000, 1000)};",
+            f"    var k: usize = {self.r.randint(0, 2)};",
+            '    var s: []const u8 = "zig";',
+            f"    var o: ?u8 = {self.ch(['null', '4'])};",
+            f"    var e: enum {{ p, q, r }} = .{self.ch('pqr')};",
+            "    _ = .{ &c, &x, &y, &z, &k, &s, &o, &e };",
+        ]
+        res = []
+        for j in range(self.r.randint(2, 4)):
+            tuple_ = self.p(0.4)
+            sh = shape(1, tuple_)
+            lit = value(sh)
+            ty = ""
+            n = self.ch([2, 2, 3])
+            if self.p(0.5):
+                # A result type, which each arm coerces to by itself. Not a
+                # pointer to a tuple: upstream's temporary is not kept.
+                pre = self.ch(["", "", "?", "anyerror!", "anyerror!?", *(() if tuple_ else ("*const ", "?*const "))])
+                out.append(f"    const T{j} = {type_of(sh)};")
+                ty = f": {pre}T{j}"
+                ref = "&" if "*" in pre else ""
+                others = [f"{ref}{value(sh)}", f"{ref}{value(sh)}", f"{ref}@as(T{j}, {value(sh)})"]
+                others += ["null"] * ("?" in pre) + ["error.A", "error.B"] * ("!" in pre)
+                lit = ref + lit
+            else:
+                # The arms' peer type.
+                others = [self.ch(["null", "null", "error.A", 'return "none"'])]
+                if self.p(0.3):
+                    lit = "&" + lit
+                elif tuple_:
+                    lit = value(sh, exact=True)
+                    others.append(value(sh, exact=True))
+                    others.append(f"@as({type_of(sh)}, {value(sh)})")
+                    if len({type_of(f) for _, f in sh[1]}) == 1 and sh[1][0][1][0] in ("u8", "u16", "bool", "i32"):
+                        others.append(f"@as([{len(sh[1])}]{type_of(sh[1][0][1])}, {value(sh)})")
+            if self.risky():
+                others = [value(shape(1, self.p(0.5))), "x", "s", "{}", ".p", "@as([2]u8, .{ x, 1 })"]
+            arms = [lit, *(self.ch(others) for _ in range(n - 1))]
+            self.r.shuffle(arms)
+            text = join(arms, j)
+            if f"k{j}" in text:
+                out.append(f"    var k{j}: usize = 0;")
+            out.append(f"    const r{j}{ty} = {text};")
+            res.append(f"r{j}")
+            if self.p(0.4):
+                # A joined value joined again.
+                out.append(
+                    f"    const q{j} = {join([f'r{j}', self.ch(['error.C' if '!' in ty or 'error.' in text else 'null', f'r{j}'])], 'q')};".replace(
+                        "kq", "k"
+                    )
+                )
+                res.append(f"q{j}")
+        out.append(
+            f'    return std.fmt.bufPrint(&state.buf, "{" ".join(["{any}"] * len(res))}", .{{ {", ".join(res)} }}) catch "long";'
+        )
+        out.append("}")
+        return out, "text"
+
     KINDS = (
         (t_arith, 5),
         (t_fn_eval, 4),
@@ -2365,6 +2490,7 @@ class Gen:
         (t_target, 3),
         (t_zeroed, 2),
         (t_parent_ptr, 2),
+        (t_unnamed, 3),
     )
 
     def test(self, i):
@@ -2388,7 +2514,7 @@ def generate(seed, size=1.0, only=None):
         out += lines
         # A comptime block of its own analyzes the test even when an
         # earlier test's error stops main's analysis.
-        out.append(f"comptime {{ _ = {'&' if rt == 'call' else ''}t{i}; }}")
+        out.append(f"comptime {{ _ = {'&' if rt in ('call', 'text') else ''}t{i}; }}")
         out.append(f"// end {i}")
         if isinstance(rt, Float):
             # The bits too (the sign of zero, rounding), except a NaN's:
@@ -2397,8 +2523,9 @@ def generate(seed, size=1.0, only=None):
                 f'    std.debug.print("t{i} {{any}} {{x}}\\n", .{{ t{i}, if (std.math.isNan(t{i})) 0 else @as(u{rt.bits}, @bitCast(t{i})) }}); // test {i}'
             )
         else:
-            call = "()" if rt == "call" else ""
-            prints.append(f'    std.debug.print("t{i} {{any}}\\n", .{{t{i}{call}}}); // test {i}')
+            call = "()" if rt in ("call", "text") else ""
+            fmt = "s" if rt == "text" else "any"
+            prints.append(f'    std.debug.print("t{i} {{{fmt}}}\\n", .{{t{i}{call}}}); // test {i}')
     out.append("")
     out.append("pub fn main() void {")
     out += prints

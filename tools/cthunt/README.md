@@ -71,12 +71,15 @@ enums, unions and tuples rebuilt from `@typeInfo` (`t_reify`); tuples
 (`t_inline_switch`); recursive functions and types (`t_recursion`);
 destructuring of comptime-built tuples (`t_destructure`);
 target-dependent layouts and C types: extern and packed structs of C
-integer types, `c_longdouble`, `u128` and vectors (`t_target`); and
+integer types, `c_longdouble`, `u128` and vectors (`t_target`);
 extern structs holding pointers, zeroed with `std.mem.zeroes` or
 `@memset` in comptime-built tables, their pointers cast to optionals at
-run time (`t_zeroed`). A test is a constant printed by `main`, or, for
-code that must run at run time (`t_destructure`'s runtime half,
-`t_zeroed`), a function `main` calls.
+run time (`t_zeroed`); and struct and tuple literals of run-time values
+without a type, joined with null, errors, each other and typed values by
+`if`, `switch`, labeled blocks and loops (`t_unnamed`). A test is a
+constant printed by `main`, or, for code that must run at run time
+(`t_destructure`'s runtime half, `t_zeroed`, `t_unnamed`), a function
+`main` calls.
 
 Programs are meant to be well defined, but a test may hit a comptime
 error upstream reports (an overflow, the branch quota): each test has a
@@ -142,3 +145,6 @@ another value, is a bug in one of them.
   with its host's libm (musl's x87 code), which can differ in the last
   bit from compiler_rt and so from upstream's own run time result; the
   generator does not emit them for f80.
+- Upstream's x86_64 backend reads garbage through `const p: *const T =
+  if (c) &.{ x, y } else ...` for a tuple type `T` and run-time `x`, and
+  its LLVM backend crashes on it; `t_unnamed` does not write it.
