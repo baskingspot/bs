@@ -51,6 +51,9 @@ absolute = 0x1234
 	.section .rodata.cst8,"aM",@progbits,8
 	.balign 8
 .Leight: .quad 8
+	.section .rodata.cst16,"aM",@progbits,16
+	.balign 16
+	.quad entry, once
 	.section .tdata,"awT",@progbits
 	.balign 8
 local:	.quad 1

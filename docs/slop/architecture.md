@@ -3372,7 +3372,8 @@ which clang always emits) split into one content-addressed atom per
 string (`SymbolKey.fromContents`). The linker's existing dedup then
 merges equal strings across objects, and with Zig's string constants
 when the section and alignment match. Fixed-size SHF_MERGE sections
-(`.rodata.cst8`/`cst16`) split per entry the same way. A relocation into
+(`.rodata.cst8`/`cst16`) split per entry the same way. One with
+relocations, as GCC's pairs of pointers, stays whole. A relocation into
 a merged section's middle maps its offset to (the containing entry, the
 offset within it) by binary search.
 

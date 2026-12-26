@@ -554,11 +554,13 @@ pub fn hasSection(in: *const ElfInput, name: []const u8) bool {
 /// Whether section `index` of `o`, which the link takes, is split into
 /// atoms that equal ones merge with. Not one the link keeps by name: its
 /// bounds enclose every entry. Nor one that is not made of read-only
-/// entries of `sh_entsize`, which may be 0, as Rust once wrote.
+/// entries of `sh_entsize`, which may be 0, as Rust once wrote. Nor one
+/// with relocations, as GCC's pairs of pointers without `-fPIC`: equal
+/// bytes may be different addresses.
 fn isMerged(o: *const Object, index: usize) bool {
     const sh = o.shdrs[index];
     return sh.sh_flags & elf.SHF_MERGE != 0 and sh.sh_flags & elf.SHF_WRITE == 0 and sh.sh_type != elf.SHT_NOBITS and
-        sh.sh_entsize != 0 and sh.sh_size % sh.sh_entsize == 0 and !Sections.isKept(o.sectionName(index));
+        o.rela_of[index] == 0 and sh.sh_entsize != 0 and sh.sh_size % sh.sh_entsize == 0 and !Sections.isKept(o.sectionName(index));
 }
 
 /// The key of absolute value `value`, which `convert` lists in its
@@ -1300,7 +1302,6 @@ fn Converter(comptime Ctx: type) type {
                     .relocs = &.{},
                     .unwind = .none,
                 });
-                if (o.rela_of[index] != 0) return c.fail("{s}: relocations in merged section '{s}' are not supported", .{ o.path, name });
                 return;
             }
             var bytes = o.sectionBytes(index);
