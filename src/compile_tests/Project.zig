@@ -180,7 +180,8 @@ pub fn build(p: *Project, program: []const u8, options: Options) !?[]const u8 {
         const edited = try p.read(options.output);
         _ = p.compile(program, options, .full, options.output) catch |err| {
             const found = try p.failure(err);
-            return found;
+            if (!p.quiet) print("the edit build accepted what a full build refuses:\n{s}\n", .{found});
+            return error.EditBuildAccepted;
         };
         p.log = said;
         if (!std.mem.eql(u8, edited, try p.read(options.output))) try p.write(options.output, edited);

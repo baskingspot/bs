@@ -248,6 +248,17 @@ test "edits to a ZON file that nothing analyzes" {
             }
             try p.delete("message.zon");
             try p.expectErrors("m.zig", .{}, "message.zon");
+            // Changed while no build imports it, then imported again. A
+            // build that verifies would record the file as read.
+            const import = "const message: []const u8 = @import(\"message.zon\");\n";
+            for ([_]struct { []const u8, []const u8, u8 }{ .{ import, "\"hello\"\n", 3 }, .{ "", "\"changed\"\n", 4 }, .{ import, "\"changed\"\n", 5 } }) |step| {
+                const imported, const message, const code = step;
+                try p.write("message.zon", message);
+                try p.write("m.zig", try p.arena.print("{s}pub fn main() u8 {{\n    return {d};\n}}\n", .{ imported, code }));
+                try p.expectExit("m.zig", .{ .verify = false }, code);
+            }
+            try p.delete("message.zon");
+            try p.expectErrors("m.zig", .{ .verify = false }, "message.zon");
         }
     }.check);
 }

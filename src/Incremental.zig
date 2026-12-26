@@ -3378,7 +3378,8 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         const known = embedInput(m, rp, path_buf.items, key_buf.items);
         if (known) |in| {
             try zon_inputs.append(gpa, in);
-            if (!changed_input.isSet(in)) continue;
+            // One that the last build did not read is an input again.
+            if (!changed_input.isSet(in) and !m.input(in)[0].unread()) continue;
         } else n_inputs += 1;
         const bytes = Io.Dir.cwd().readFileAlloc(io, path_buf.items, gpa, .unlimited) catch return inc.lazyFallback("{s} is gone", .{path_buf.items});
         defer gpa.free(bytes);
