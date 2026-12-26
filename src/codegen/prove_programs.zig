@@ -20,39 +20,38 @@ pub const Int = struct {
     pub const i4_: Int = .{ .bits = 4, .signed = true };
     /// What a slice's length and a `for` loop's index have.
     pub const word: Int = .{ .bits = 64 };
+    pub const i64_: Int = .{ .bits = 64, .signed = true };
 
-    fn min(t: Int) i64 {
-        return if (t.signed) -(@as(i64, 1) << @intCast(t.bits - 1)) else 0;
+    fn min(t: Int) i128 {
+        return if (t.signed) -(@as(i128, 1) << @intCast(t.bits - 1)) else 0;
     }
 
-    /// Capped: no program here computes values near the end of a word.
-    fn max(t: Int) i64 {
-        return if (t.bits == 64) std.math.maxInt(i64) else (@as(i64, 1) << @intCast(t.bits - @intFromBool(t.signed))) - 1;
+    fn max(t: Int) i128 {
+        return (@as(i128, 1) << @intCast(t.bits - @intFromBool(t.signed))) - 1;
     }
 
     fn holds(t: Int, o: Int) bool {
         return t.min() <= o.min() and t.max() >= o.max();
     }
 
-    fn wrap(t: Int, v: i64) i64 {
-        if (t.bits == 64) return v;
-        const m = @mod(v, @as(i64, 1) << @intCast(t.bits));
-        return if (m > t.max()) m - (@as(i64, 1) << @intCast(t.bits)) else m;
+    fn wrap(t: Int, v: i128) i128 {
+        const m = @mod(v, @as(i128, 1) << @intCast(t.bits));
+        return if (m > t.max()) m - (@as(i128, 1) << @intCast(t.bits)) else m;
     }
 };
 
 pub const Expr = union(enum) {
     /// A constant, a variable, the slice's length, or the index of the
     /// innermost `for` loop.
-    k: i64,
+    k: i128,
     v: u8,
     len,
     index,
     /// Of a variable (by a constant): `v +% k`, `v & k`, `v / k`, `v % k`.
-    plus: struct { u8, i64 },
-    mask: struct { u8, i64 },
-    div: struct { u8, i64 },
-    rem: struct { u8, i64 },
+    plus: struct { u8, i128 },
+    mask: struct { u8, i128 },
+    div: struct { u8, i128 },
+    rem: struct { u8, i128 },
     min: struct { u8, u8 },
     /// A variable's bits in the type of the other signedness.
     cast: u8,
@@ -79,12 +78,13 @@ pub const Stmt = union(enum) {
     add: struct { u8, Expr, Want },
     sub: struct { u8, Expr, Want },
     mul: struct { u8, Expr, Want },
-    /// `v +%= e` and `v -%= e`.
+    /// `v +%= e`, `v -%= e` and `v *%= e`.
     add_wrap: struct { u8, Expr },
     sub_wrap: struct { u8, Expr },
-    /// `v, over = @subWithOverflow(v, e)`, or add: no check, though a later
+    mul_wrap: struct { u8, Expr },
+    /// `v, over = @subWithOverflow(v, e)`, or another: no check, though a later
     /// one may be of `over`.
-    over: struct { enum { add, sub }, u8, Expr },
+    over: struct { enum { add, sub, mul }, u8, Expr },
     /// `v = switch (x) { case.lo...case.hi => case.k, else => return 1 }`,
     /// or `case.lo, case.hi =>` for a `pair`.
     pick: struct { v: u8, x: u8, cases: []const Case },
@@ -96,7 +96,7 @@ pub const Stmt = union(enum) {
     when: struct { Cond, []const Stmt, []const Stmt },
     /// `while (cond) : (v += k)`, a check on its own line, or `v +%= k`
     /// when `wrap`; without a step when `k` is 0.
-    loop: struct { cond: Cond, v: u8, k: i64, wrap: bool = false, want: Want = .any, body: []const Stmt },
+    loop: struct { cond: Cond, v: u8, k: i128, wrap: bool = false, want: Want = .any, body: []const Stmt },
     /// `for (s, 0..) |_, i|`.
     each: []const Stmt,
     /// Stores to a field, not through its own pointer: through another one
@@ -106,7 +106,7 @@ pub const Stmt = union(enum) {
     /// other signedness.
     poke: struct { enum { alias, call, whole, cast }, u8, Expr },
     /// `t.s.len = @min(t.s.len, k)`.
-    cut: i64,
+    cut: i128,
     /// With `Place.node`: the struct to use from the next `via` on is the
     /// other one.
     turn,
@@ -123,7 +123,7 @@ pub const Stmt = union(enum) {
 pub const Place = enum { local, field, inner, payload, node };
 
 // ast-grep-ignore: public-struct-field-default -- record: a range unless it says
-pub const Case = struct { lo: i64, hi: i64, k: i64, pair: bool = false };
+pub const Case = struct { lo: i128, hi: i128, k: i128, pair: bool = false };
 
 // ast-grep-ignore: public-struct-field-default -- record: each case says what it is about
 pub const Program = struct {
@@ -183,7 +183,7 @@ pub fn render(p: *const Program, name: []const u8, w: *Io.Writer, sites: *[max_s
             .field, .inner, .payload => r.name(v),
         };
         // The input's low bits, in the variable's type.
-        if (i >= p.inputs) try r.line("{s} = @as({f}, 0);", .{ to, fmt(t) }) else if (t.bits == 64) try r.line("{s} = @as(u64, in[{d}]);", .{ to, i }) else try r.line("{s} = @as({f}, @bitCast(@as(u{d}, @truncate(in[{d}]))));", .{ to, fmt(t), t.bits, i });
+        if (i >= p.inputs) try r.line("{s} = @as({f}, 0);", .{ to, fmt(t) }) else if (t.bits == 64) try r.line("{s} = @as({f}, @bitCast(wide(in[{d}])));", .{ to, fmt(t), i }) else try r.line("{s} = @as({f}, @bitCast(@as(u{d}, @truncate(in[{d}]))));", .{ to, fmt(t), t.bits, i });
         if (place == .local) try r.line("_ = &{s};", .{r.name(v)});
     }
     try r.body(p.body);
@@ -225,6 +225,7 @@ const Render = struct {
             .set => |x| try r.line("{s} = {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .add_wrap => |x| try r.line("{s} +%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .sub_wrap => |x| try r.line("{s} -%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
+            .mul_wrap => |x| try r.line("{s} *%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .over => |x| try r.line("{s}, {s} = @{t}WithOverflow({s}, @as({f}, {f}));", .{ r.name(x[1]), if (r.p.fields()) "t.over" else "over", x[0], r.name(x[1]), fmt(r.p.types[x[1]]), r.expr(x[2]) }),
             .pick => |x| {
                 try r.line("{s} = switch ({s}) {{", .{ r.name(x.v), r.name(x.x) });
@@ -387,6 +388,9 @@ const Render = struct {
 
 /// Rendered before the programs. A call, so that a condition is unknown.
 pub const prelude =
+    \\noinline fn wide(x: u8) u64 {
+    \\    return x;
+    \\}
     \\fn Tag(comptime T: type) type {
     \\    return enum(T) { _ };
     \\}
@@ -403,6 +407,10 @@ pub const prelude =
     \\
 ;
 
+/// What `wide` stands for, whose result `prove` knows nothing of: a word
+/// near 0, or near where its sign or itself wraps.
+const wide_inputs = [16]i128{ 0, 1, 2, 3, 4, 5, 6, 7, 1 << 63, (1 << 63) - 1, (1 << 63) - 2, (1 << 63) + 1, (1 << 64) - 1, (1 << 64) - 2, (1 << 64) - 3, 1 << 32 };
+
 /// Runs `p` on every input of a wide enough sample, and sets in `failed`
 /// the checks that fail for one, by site.
 pub fn run(p: *const Program, failed: *[max_sites]bool) void {
@@ -410,7 +418,7 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
     var n: [4]usize = @splat(1);
     for (n[0..p.inputs], p.types[0..p.inputs]) |*x, t| x.* = @as(usize, 1) << @min(t.bits, 4);
     // Programs of more inputs do without most lengths and coins.
-    const lens: []const i64 = if (p.inputs > 2) &.{3} else &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 18 };
+    const lens: []const i128 = if (p.inputs > 2) &.{3} else &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 18 };
     const all_coins: []const u8 = if (p.inputs > 2) &.{0x55} else &.{ 0, 0xff, 0x55, 0xfe, 0x01, 0x9b, 0x24, 0xe0 };
     for (0..n[0] * n[1] * n[2] * n[3]) |k| for (lens) |len| {
         var read_len = false;
@@ -418,7 +426,7 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
             var r: Run = .{ .p = p, .failed = failed, .vars = undefined, .len = len, .coins = coins };
             var rest = k;
             for (&r.vars, n, p.types) |*v, of, t| {
-                v.* = t.wrap(@intCast(rest % of));
+                v.* = t.wrap(if (t.bits == 64) wide_inputs[rest % of] else @intCast(rest % of));
                 rest /= of;
             }
             r.other = @splat(1);
@@ -435,15 +443,15 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
 const Run = struct {
     p: *const Program,
     failed: *[max_sites]bool,
-    vars: [4]i64,
-    len: i64,
+    vars: [4]i128,
+    len: i128,
     coins: u8,
     over: bool = false,
-    index: i64 = 0,
+    index: i128 = 0,
     /// The variables of `Place.node` in the struct not used: `vars` holds
     /// the one the innermost `via` uses, struct `at`. `cur` is the one the
     /// next uses.
-    other: [4]i64 = undefined,
+    other: [4]i128 = undefined,
     at: u1 = 0,
     cur: u1 = 0,
     /// Whether the run read the length, or a coin.
@@ -475,26 +483,26 @@ const Run = struct {
         switch (st) {
             .set => |x| r.vars[x[0]] = r.eval(x[1]),
             .add_wrap => |x| r.vars[x[0]] = r.p.types[x[0]].wrap(r.vars[x[0]] + r.eval(x[1])),
-            .sub_wrap => |x| {
-                // Below 0, a word is out of what this evaluates.
-                const v = r.vars[x[0]] - r.eval(x[1]);
-                if (r.p.types[x[0]].bits == 64 and v < 0) return .stop;
-                r.vars[x[0]] = r.p.types[x[0]].wrap(v);
-            },
+            .sub_wrap => |x| r.vars[x[0]] = r.p.types[x[0]].wrap(r.vars[x[0]] - r.eval(x[1])),
+            .mul_wrap => |x| r.vars[x[0]] = r.p.types[x[0]].wrap(r.vars[x[0]] *% r.eval(x[1])),
             .over => |x| {
-                const v = if (x[0] == .add) r.vars[x[1]] +| r.eval(x[2]) else r.vars[x[1]] -| r.eval(x[2]);
+                const with = r.eval(x[2]);
+                const v = switch (x[0]) {
+                    .add => r.vars[x[1]] + with,
+                    .sub => r.vars[x[1]] - with,
+                    .mul => r.vars[x[1]] *| with,
+                };
                 const t = r.p.types[x[1]];
-                // As `sub_wrap` and `arith`.
-                if (t.bits == 64 and (v < 0 or v >= 1 << 61)) return .stop;
                 r.over = v < t.min() or v > t.max();
-                r.vars[x[1]] = t.wrap(v);
+                // The largest product is more than an i128 holds, but its low bits are right.
+                r.vars[x[1]] = t.wrap(if (x[0] == .mul) r.vars[x[1]] *% with else v);
             },
             .pick => |x| r.vars[x.v] = for (x.cases) |c| {
                 const at_end = r.vars[x.x] == c.lo or r.vars[x.x] == c.hi;
                 if (if (c.pair) at_end else r.vars[x.x] >= c.lo and r.vars[x.x] <= c.hi) break c.k;
             } else return .stop,
-            .add => |x| return r.arith(x[0], r.vars[x[0]] +| r.eval(x[1]), site),
-            .sub => |x| return r.arith(x[0], r.vars[x[0]] -| r.eval(x[1]), site),
+            .add => |x| return r.arith(x[0], r.vars[x[0]] + r.eval(x[1]), site),
+            .sub => |x| return r.arith(x[0], r.vars[x[0]] - r.eval(x[1]), site),
             .mul => |x| return r.arith(x[0], r.vars[x[0]] *| r.eval(x[1]), site),
             .at => |x| return r.check(r.eval(x[0]) < r.length() and r.eval(x[0]) >= 0, site),
             .assert => |x| return r.check(r.decide(x[0]), site),
@@ -551,15 +559,12 @@ const Run = struct {
     fn use(r: *Run, at: u1) void {
         if (r.at == at) return;
         r.at = at;
-        for (r.p.places, &r.vars, &r.other) |place, *v, *o| if (place == .node) std.mem.swap(i64, v, o);
+        for (r.p.places, &r.vars, &r.other) |place, *v, *o| if (place == .node) std.mem.swap(i128, v, o);
     }
 
-    fn arith(r: *Run, v: u8, to: i64, site: usize) Exit {
+    fn arith(r: *Run, v: u8, to: i128, site: usize) Exit {
         const t = r.p.types[v];
         r.vars[v] = to;
-        // A word this large took a loop longer than any run here lasts: cut
-        // the run off.
-        if (t.bits == 64 and to >= 1 << 61) return .stop;
         return r.check(to >= t.min() and to <= t.max(), site);
     }
 
@@ -586,12 +591,12 @@ const Run = struct {
         };
     }
 
-    fn length(r: *Run) i64 {
+    fn length(r: *Run) i128 {
         r.read_len = true;
         return r.len;
     }
 
-    fn eval(r: *Run, e: Expr) i64 {
+    fn eval(r: *Run, e: Expr) i128 {
         return switch (e) {
             .k => |k| k,
             .v => |v| r.vars[v],
@@ -608,13 +613,13 @@ const Run = struct {
             },
             .bits => |x| count: {
                 const n = r.p.types[x[1]].bits;
-                var ones: i64 = 0;
-                var low: i64 = n;
-                var high: i64 = n;
-                for (0..n) |i| if (r.vars[x[1]] >> @intCast(@min(i, 63)) & 1 == 1) {
+                var ones: i128 = 0;
+                var low: i128 = n;
+                var high: i128 = n;
+                for (0..n) |i| if (r.vars[x[1]] >> @intCast(i) & 1 == 1) {
                     ones += 1;
-                    low = @min(low, @as(i64, @intCast(i)));
-                    high = n - 1 - @as(i64, @intCast(i));
+                    low = @min(low, @as(i128, @intCast(i)));
+                    high = n - 1 - @as(i128, @intCast(i));
                 };
                 break :count switch (x[0]) {
                     .popCount => ones,
@@ -651,7 +656,7 @@ fn val(i: u8) Expr {
     return .{ .v = i };
 }
 
-fn num(n: i64) Expr {
+fn num(n: i128) Expr {
     return .{ .k = n };
 }
 
@@ -660,11 +665,11 @@ fn lt(x: Expr, y: Expr) Cond {
 }
 
 /// Variable `x`, as an enum, is the one of tag `k`.
-fn isTag(x: u8, k: i64) Cond {
+fn isTag(x: u8, k: i128) Cond {
     return .{ .op = .eq, .a = val(x), .b = num(k), .tags = true };
 }
 
-fn notTag(x: u8, k: i64) Cond {
+fn notTag(x: u8, k: i128) Cond {
     return .{ .op = .ne, .a = val(x), .b = num(k), .tags = true };
 }
 
@@ -718,7 +723,7 @@ fn count1(want: Want) Stmt {
 }
 
 /// `for (s) |_| d += a & 3` where `s.len <= most`, `d` from `from`.
-fn sum(comptime name: []const u8, comptime most: i64, comptime from: i64, comptime want: Want) Program {
+fn sum(comptime name: []const u8, comptime most: i128, comptime from: i128, comptime want: Want) Program {
     return .{ .name = name, .types = u4s, .body = &.{
         holds(le(.len, num(most)), .kept),
         set(vd, num(from)),
@@ -727,7 +732,7 @@ fn sum(comptime name: []const u8, comptime most: i64, comptime from: i64, compti
 }
 
 /// `d` counts by 2 to below `most`, and `c` adds up to 3 each time.
-fn sumBy2(comptime name: []const u8, comptime most: i64, comptime want: Want) Program {
+fn sumBy2(comptime name: []const u8, comptime most: i128, comptime want: Want) Program {
     return .{ .name = name, .types = u4s, .body = &.{
         .{ .loop = .{ .cond = lt(val(vd), num(most)), .v = vd, .k = 2, .want = .gone, .body = &.{add(vc, .{ .mask = .{ va, 3 } }, want)} } },
     } };
@@ -951,6 +956,10 @@ pub const named = cases_ends_and_tags ++ [_]Program{
 /// Those of `named` about switch cases, what holds after a loop, bounds
 /// that are sums or differences, and enums.
 const cases_ends_and_tags = [_]Program{
+    // The least `b + 1` is no `u64` where `c` is above the largest one.
+    .{ .name = "a sum that never runs", .types = @splat(.word), .inputs = 3, .body = &.{
+        set(vd, val(va)), when(le(num((1 << 64) - 1), val(vb)), &.{when(lt(val(vb), val(vc)), &.{add(vd, val(vc), .any)})}), holds(le(val(va), val(vd)), .any),
+    } },
     // A case of two values: at least the one, at most the other.
     .{ .name = "a case of two values", .types = u3s, .body = &.{
         .{ .pick = .{ .v = vc, .x = va, .cases = &.{.{ .lo = 2, .hi = 5, .k = 1, .pair = true }} } },
@@ -1179,7 +1188,7 @@ pub const Random = struct {
     root: @FieldType(Program, "root") = .any,
 
     pub fn program(g: *Random) Allocator.Error!Program {
-        const ints = [_]Int{ .u3_, .u3_, .u3_, .u2_, .u4_, .i3_, .i4_, .word };
+        const ints = [_]Int{ .u3_, .u3_, .u3_, .u2_, .u4_, .i3_, .i4_, .word, .word, .i64_ };
         const main = ints[g.r.uintLessThan(usize, ints.len)];
         for (&g.types) |*t| t.* = if (g.r.uintLessThan(u8, 3) != 0) main else ints[g.r.uintLessThan(usize, ints.len)];
         g.sites = 0;
@@ -1225,8 +1234,8 @@ pub const Random = struct {
         };
     }
 
-    fn few(g: *Random) i64 {
-        return g.r.intRangeAtMost(i64, 0, 2);
+    fn few(g: *Random) i128 {
+        return g.r.intRangeAtMost(i128, 0, 2);
     }
 
     fn list(g: *Random, items: []const Stmt) Allocator.Error![]const Stmt {
@@ -1234,7 +1243,7 @@ pub const Random = struct {
     }
 
     fn order(g: *Random, a: u8, b: u8) Cond {
-        return .{ .op = if (g.r.uintLessThan(u8, 3) == 0) .le else .lt, .a = .{ .v = a }, .b = if (g.r.uintLessThan(u8, 4) == 0) .{ .plus = .{ b, 1 } } else .{ .v = b } };
+        return .{ .op = if (g.r.uintLessThan(u8, 3) == 0) .le else .lt, .a = if (g.r.uintLessThan(u8, 6) == 0) .{ .plus = .{ a, 1 } } else .{ .v = a }, .b = if (g.r.uintLessThan(u8, 4) == 0) .{ .plus = .{ b, 1 } } else .{ .v = b } };
     }
 
     /// The shapes the rules are for, often slightly wrong: another step,
@@ -1249,7 +1258,7 @@ pub const Random = struct {
         var more = try g.stmts(g.r.uintLessThan(usize, 3), 2);
         // Statements follow it.
         if (jumps(more)) more = more[0 .. more.len - 1];
-        switch (g.r.uintLessThan(u8, 7)) {
+        switch (g.r.uintLessThan(u8, 8)) {
             // A count (c) and an index (d), up to b.
             0 => {
                 const start = g.few();
@@ -1347,6 +1356,21 @@ pub const Random = struct {
                     then,
                 });
             },
+            // c = a * k above b, so a, and with it d = a * m, is not 0 (unless
+            // that wrapped).
+            6 => {
+                if (!same) return more;
+                const by: Expr = .{ .k = @min(1 + g.few() + g.few(), t.max()) };
+                return g.list(&.{
+                    .{ .set = .{ 2, .{ .v = 0 } } },
+                    if (g.r.uintLessThan(u8, 4) == 0) .{ .mul_wrap = .{ 2, .{ .k = @min(1 + g.few(), t.max()) } } } else .{ .mul = .{ 2, .{ .k = @min(1 + g.few(), t.max()) }, .any } },
+                    .{ .set = .{ 3, .{ .v = 0 } } },
+                    .{ .when = .{ g.order(1, 2), try g.list(&.{
+                        if (g.r.boolean()) .{ .mul_wrap = .{ 3, by } } else .{ .mul = .{ 3, by, .any } },
+                        .{ .sub = .{ 3, .{ .k = 1 }, .any } },
+                    }), &.{} } },
+                });
+            },
             // a less a base picked by which case it is in.
             else => {
                 if (!same or t.bits < 3) return more;
@@ -1385,7 +1409,7 @@ pub const Random = struct {
                 .node => return .turn,
                 .local => {},
             },
-            19 => if (g.slice) return .{ .cut = g.r.intRangeAtMost(i64, 0, 4) },
+            19 => if (g.slice) return .{ .cut = g.r.intRangeAtMost(i128, 0, 4) },
             0, 1 => return .{ .set = .{ v, g.expr(t) } },
             2, 3, 4 => if (site) {
                 g.sites += 1;
@@ -1395,14 +1419,18 @@ pub const Random = struct {
                 g.sites += 1;
                 return .{ .sub = .{ v, if (g.r.boolean()) g.expr(t) else .{ .k = g.small(t) }, .any } };
             },
-            6 => if (site and g.r.boolean()) {
-                g.sites += 1;
-                return .{ .mul = .{ v, .{ .k = g.small(t) }, .any } };
+            6 => switch (g.r.uintLessThan(u8, 4)) {
+                0, 1 => if (site) {
+                    g.sites += 1;
+                    return .{ .mul = .{ v, .{ .k = g.small(t) }, .any } };
+                },
+                2 => return .{ .mul_wrap = .{ v, .{ .k = g.small(t) } } },
+                else => {},
             },
             7 => {
                 if (g.r.boolean()) return .{ .add_wrap = .{ v, .{ .k = g.small(t) } } };
                 g.overs += 1;
-                return .{ .over = .{ if (g.r.boolean()) .add else .sub, v, g.expr(t) } };
+                return .{ .over = .{ g.r.enumValue(@FieldType(@FieldType(Stmt, "over"), "0")), v, g.expr(t) } };
             },
             8, 9 => if (site) {
                 g.sites += 1;
@@ -1447,19 +1475,19 @@ pub const Random = struct {
         };
     }
 
-    fn small(g: *Random, t: Int) i64 {
+    fn small(g: *Random, t: Int) i128 {
         return @min(1 + g.r.uintLessThan(u8, 2), t.max());
     }
 
     /// A value that type `t` holds. (The lengths and the index are words.)
     fn expr(g: *Random, t: Int) Expr {
         while (true) switch (g.r.uintLessThan(u8, 15)) {
-            0, 1 => return .{ .k = g.r.intRangeAtMost(i64, @max(t.min(), -8), @min(t.max(), 7)) },
+            0, 1 => return if (t.bits == 64 and g.r.uintLessThan(u8, 4) == 0) .{ .k = t.max() - g.few() } else .{ .k = g.r.intRangeAtMost(i128, @max(t.min(), -8), @min(t.max(), 7)) },
             2, 3, 4, 5, 6 => {
                 const v = g.r.uintLessThan(u8, 4);
                 if (t.holds(g.types[v])) return .{ .v = v };
             },
-            7, 8 => if (t.bits == 64) return if (g.fors != 0 and g.r.boolean()) .index else .len,
+            7, 8 => if (t.bits == 64 and !t.signed) return if (g.fors != 0 and g.r.boolean()) .index else .len,
             9, 10, 11, 12 => |k| {
                 const v = g.r.uintLessThan(u8, 4);
                 const o = g.types[v];
@@ -1490,7 +1518,7 @@ pub const Random = struct {
         const v = g.r.uintLessThan(u8, 4);
         const t = g.types[v];
         if (g.overs != 0 and g.r.uintLessThan(u8, 3) == 0) return .{ .op = if (g.r.boolean()) .over else .fits };
-        if (t.bits != 64 and g.r.uintLessThan(u8, 6) == 0) return .{ .op = if (g.r.boolean()) .eq else .ne, .a = val(v), .b = num(g.r.intRangeAtMost(i64, t.min(), t.max())), .tags = true };
+        if (t.bits != 64 and g.r.uintLessThan(u8, 6) == 0) return .{ .op = if (g.r.boolean()) .eq else .ne, .a = val(v), .b = num(g.r.intRangeAtMost(i128, t.min(), t.max())), .tags = true };
         const c: Cond = .{ .op = switch (g.r.uintLessThan(u8, 7)) {
             0, 1, 2 => .lt,
             3, 4 => .le,

@@ -1845,7 +1845,11 @@ const Walker = struct {
             for ([2][2]Term{ p, .{ p[1], p[0] } }) |q| {
                 if (q[0].isConst()) continue;
                 const k = w.over(q[0], x, depth - 1) orelse continue;
-                return std.math.add(u64, k, @intCast(@max(w.range(q[1], info).lo, 0))) catch null;
+                const r = w.range(q[1], info);
+                // An empty range: the facts contradict, so this code is
+                // never reached. Its least value may be above any `u64`.
+                if (r.hi < r.lo) return null;
+                return std.math.add(u64, k, @intCast(r.lo)) catch null;
             }
             return null;
         }
