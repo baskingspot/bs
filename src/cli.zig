@@ -55,9 +55,9 @@ const usage =
 
 /// Upstream's tools that `zig build` runs itself (`objcopy`, for
 /// `b.addObjCopy`) or build scripts run as `b.graph.zig_exe` (bs under
-/// `bs build`), such as ghostty's `zig ar -M` and quill's `zig libc`: bs
-/// execs upstream zig with the same arguments (`CSource.forward`).
-const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"}, .{"objcopy"}, .{"libc"}, .{"targets"} });
+/// `bs build`), such as ghostty's `zig ar -M` and winbin's `zig dlltool`:
+/// bs execs upstream zig with the same arguments (`CSource.forward`).
+const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"}, .{"objcopy"}, .{"objdump"}, .{"dlltool"}, .{"lib"}, .{"rc"}, .{"libc"}, .{"targets"}, .{"ld.lld"}, .{"lld-link"}, .{"wasm-ld"} });
 
 pub fn run(init_std: std.process.Init) !void {
     var init = init_std;
