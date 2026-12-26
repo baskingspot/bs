@@ -8466,6 +8466,7 @@ fn analyzeDeclLiteral(sema: *Sema, block: *Block, src: Src, name: []const u8, or
         return sema.coerce(block, orig_ty, lit, src);
     };
     const val = try sema.navVal(block, src, nav);
+    if (sema.resolveValue(val) == null) return sema.fail(block, src, "decl literal must be comptime-known", .{});
     if (!do_coerce) return val;
     return sema.coerce(block, orig_ty, val, src);
 }

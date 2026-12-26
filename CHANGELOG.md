@@ -28,7 +28,7 @@ Changes a user of bs notices, newest first, in the
 - Constructors of static library members run in zig's order, and on macOS in ld64's. A member stands at its archive's place on the command line, and in a Linux program of C only after the object that first needs it, as LLD puts it. bs ran them all after the constructors of the objects. The same order decides which of several weak definitions the program gets.
 - C and assembly objects with a `.note.*` section that code or debug info refers to link, and the program keeps the section. bs dropped it and stopped at `link failed: UndefinedSymbol`, as with the dlopen notes that systemd's and SDL's headers define.
 - Objects link whose symbols lie outside their section (`.set end, start + 64`), and whose mergeable sections have a C identifier for a name or no entry size.
-- A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) is an error too, where bs left its relocations out.
+- A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) of code or data is an error too, where bs left its relocations out.
 - Link errors no longer claim to be at line 1 of the root file. `undefined symbol` is at the `extern` declaration of the symbol, and an error that no Zig code causes, such as a symbol two C files define, has no location. An undefined symbol that an object refers to has the code `undefined-symbol`, as others have.
 - Under `bs build`, errors name files of the Zig lib directory by their whole path, as zig does. They said `std/Build.zig:1:1`, which is no file in the project.
 - A root source file that does not exist is a compile error like any other, `nofile.zig:1:1: error[bad-import]: unable to load "nofile.zig": FileNotFound`, instead of one that ends bs. `bs build --watch` builds the step once the file is there, and `--error-format=json` reports it.
@@ -65,6 +65,7 @@ Changes a user of bs notices, newest first, in the
 - An inline switch prong takes a range of more than 4,096 values, as in `inline 0...4999 => |v|`. The branch quota bounds it, as in zig.
 - `comptime switch (x)` of a run-time `x` is a compile error also when one prong takes every value.
 - An operation on run-time values in a `comptime` block, such as `comptime @memset(buf, 0);`, is a compile error where zig's is. bs dropped it silently.
+- A decl literal such as `.state` that names a `var` is a compile error, as in zig.
 
 ## [0.2.2] - 2026-12-25
 

@@ -38,6 +38,16 @@ pub fn main() void {
     init(1);
 }
 
+const D = struct {
+    a: u32,
+    var state: D = .{ .a = 1 };
+};
+
+export fn declLiteral() u32 {
+    const d: D = .state;
+    return d.a;
+}
+
 // error
 // comptime_runtime.zig:4:15: error[comptime-only]: value with comptime-only type 'comptime_int' depends on runtime control flow
 //   | const x = if (cond) 1 else 2;
@@ -59,4 +69,6 @@ pub fn main() void {
 //   | sw: switch (@as(comptime_int, 3)) {
 //   note comptime_runtime.zig:27:17: switch loops are evaluated at runtime outside of comptime scopes
 //   ref: main comptime_runtime.zig:35:15 (+3 std frames)
-// 5 errors
+// comptime_runtime.zig:47:19: error[comptime-required]: decl literal must be comptime-known
+//   | const d: D = .state;
+// 6 errors

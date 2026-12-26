@@ -2273,6 +2273,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "function called at runtime cannot return value at comptime", .@"comptime-required" },
     .{ "no offset available for comptime field", .@"comptime-required" },
     .{ "string must be comptime-known", .@"comptime-required" },
+    .{ "decl literal must be comptime-known", .@"comptime-required" },
     .{ "tuple index must be comptime-known", .@"comptime-required" },
     .{ "unable to call variadic function at comptime", .@"comptime-required" },
     .{ "unable to cast runtime value to 'comptime_float'", .@"comptime-required" },
