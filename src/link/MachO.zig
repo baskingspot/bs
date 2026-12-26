@@ -1970,7 +1970,8 @@ fn LinkOf(comptime Input: type) type {
                         l.fail(chunk, i, error.OutOfMemory, .{ .atom = a.name });
                         continue;
                     },
-                    .gap = std.math.cast(u21, off - c.sizes[s]) orelse {
+                    // A zero-filled section has no bytes to fill.
+                    .gap = std.math.cast(u21, if (a.section.isZeroFill()) 0 else off - c.sizes[s]) orelse {
                         l.fail(chunk, i, error.AlignmentTooLarge, .{ .atom = a.name });
                         continue;
                     },

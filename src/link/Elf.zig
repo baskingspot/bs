@@ -676,6 +676,21 @@ fn shndxOf(front: u16, has_tls: bool, has_relro: bool, has_arrays: bool) [n_sect
 /// that hold absolute addresses (`Options.pic`).
 const n_sections = std.enums.values(Atom.Section).len + 1;
 const data_rel_ro = n_sections - 1;
+/// `offset` rounded up so that `base` plus it has `alignment`.
+fn forward(alignment: std.mem.Alignment, base: u64, offset: u64) u64 {
+    return alignment.forward(base + offset) - base;
+}
+
+/// The p_align of a segment of `sections`: as they need in an image that the
+/// loader places, a shared object, which it aligns only as far as that says.
+fn segmentAlignment(minimum: u64, base: u64, aligns: *const [n_sections]std.mem.Alignment, sections: []const usize) u64 {
+    var result = minimum;
+    if (base == 0) for (sections) |s| {
+        result = @max(result, aligns[s].toByteUnits());
+    };
+    return result;
+}
+
 /// Padding within each section: int3 in code, zeros elsewhere.
 const fills = [n_sections]u8{ 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 /// Sections with no bytes in the file.
@@ -1115,13 +1130,14 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         rela_off = std.mem.alignForward(u64, verdef_off + t.verdef.len, 8);
         r_tables_end = rela_off + n_rela * @sizeOf(elf.Elf64.Rela);
     }
+    const base = options.base_address;
     var starts: [n_sections]u64 = undefined;
-    starts[rodata] = aligns[rodata].forward(r_tables_end);
+    starts[rodata] = forward(aligns[rodata], base, r_tables_end);
     const rodata_end = starts[rodata] + sizes[rodata];
     // `.objc` atoms are Mach-O's only: an empty section anywhere.
     starts[@backingInt(Atom.Section.objc)] = rodata_end;
     // The coverage PC table, if any, follows .rodata in the R segment.
-    starts[pcs] = aligns[pcs].forward(rodata_end);
+    starts[pcs] = forward(aligns[pcs], base, rodata_end);
     const pcs_end = starts[pcs] + sizes[pcs];
     // Room for an FDE per debug entry, and the terminator. Each entry's
     // atom is a distinct one (`Dwarf.layOutDebug` checks that they
@@ -1137,24 +1153,24 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const seg_align: u64 = if (options.arch == .aarch64) 0x10000 else page_size;
     const rx_start = if (has_rx) std.mem.alignForward(u64, r_end, seg_align) else r_end;
     const plt_off = if (has_dyn) std.mem.alignForward(u64, rx_start, 16) else rx_start;
-    starts[text] = aligns[text].forward(plt_off + plt_size);
+    starts[text] = forward(aligns[text], base, plt_off + plt_size);
     const text_end = starts[text] + sizes[text];
     const rw_start = if (has_rw) std.mem.alignForward(u64, text_end, seg_align) else text_end;
     // The TLS segment: its start and every thread's copy are aligned to
     // its alignment, so offsets within it keep theirs.
     const tls_align = aligns[tdata].max(aligns[tbss]);
-    const tls_start = tls_align.forward(rw_start);
+    const tls_start = forward(tls_align, base, rw_start);
     starts[tdata] = tls_start;
     const tdata_end = tls_start + sizes[tdata];
-    starts[tbss] = aligns[tbss].forward(tdata_end);
+    starts[tbss] = forward(aligns[tbss], base, tdata_end);
     const tls_end = starts[tbss] + sizes[tbss];
     // .tbss takes no room in the image: what follows overlaps it, as with
     // lld, since each thread's block copies only .tdata (PT_TLS filesz).
-    starts[data_rel_ro] = aligns[data_rel_ro].forward(tdata_end);
+    starts[data_rel_ro] = forward(aligns[data_rel_ro], base, tdata_end);
     // The init and fini arrays are read-only once loaded, like .data.rel.ro.
-    starts[preinit] = aligns[preinit].forward(starts[data_rel_ro] + sizes[data_rel_ro]);
-    starts[init] = aligns[init].forward(starts[preinit] + sizes[preinit]);
-    starts[fini] = aligns[fini].forward(starts[init] + sizes[init]);
+    starts[preinit] = forward(aligns[preinit], base, starts[data_rel_ro] + sizes[data_rel_ro]);
+    starts[init] = forward(aligns[init], base, starts[preinit] + sizes[preinit]);
+    starts[fini] = forward(aligns[fini], base, starts[init] + sizes[init]);
     const relro_end = starts[fini] + sizes[fini];
     // A shared object's .dynamic and .got end PT_GNU_RELRO, which ends
     // on a page boundary so that the loader protects all of it.
@@ -1168,17 +1184,16 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         got_size = if (exe_dyn) 0 else 16 * @as(u64, @intFromBool(tls_pair)) + 8 * n_imports;
         data_floor = std.mem.alignForward(u64, got_off + got_size, page_size);
     }
-    starts[data] = aligns[data].forward(data_floor);
+    starts[data] = forward(aligns[data], base, data_floor);
     const file_end = starts[data] + sizes[data];
-    starts[bss] = aligns[bss].forward(file_end);
+    starts[bss] = forward(aligns[bss], base, file_end);
     // The coverage counters, if any, are memory only after .bss.
-    starts[cntrs] = aligns[cntrs].forward(starts[bss] + sizes[bss]);
+    starts[cntrs] = forward(aligns[cntrs], base, starts[bss] + sizes[bss]);
     const mem_end = starts[cntrs] + sizes[cntrs];
     // Call frame information holds 32-bit offsets between any two parts of
     // the image.
     if (has_cfi and mem_end > std.math.maxInt(i32)) return error.OutOfMemory;
 
-    const base = options.base_address;
     // Numbered symbols keep addresses as 31-bit offsets from the base.
     if (numbered != null and mem_end >= value_tag) return error.OutOfMemory;
     for (&l.section_addrs, starts) |*sa, st| sa.* = base + st;
@@ -1587,9 +1602,9 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const phdrs = [ph_present.len]struct { elf.PT, elf.PF, u64, u64, u64, u64, u64 }{
         .{ .PHDR, .{ .R = true }, @sizeOf(elf.Elf64.Ehdr), base + @sizeOf(elf.Elf64.Ehdr), ph_size, ph_size, 8 },
         .{ .INTERP, .{ .R = true }, interp_off, base + interp_off, interp_size, interp_size, 1 },
-        .{ .LOAD, .{ .R = true }, 0, base, r_end, r_end, seg_align },
-        .{ .LOAD, .{ .R = true, .X = true }, rx_start, base + rx_start, text_end - rx_start, text_end - rx_start, seg_align },
-        .{ .LOAD, .{ .R = true, .W = true }, rw_start, base + rw_start, file_end - rw_start, mem_end - rw_start, seg_align },
+        .{ .LOAD, .{ .R = true }, 0, base, r_end, r_end, segmentAlignment(seg_align, base, &aligns, &.{ rodata, pcs }) },
+        .{ .LOAD, .{ .R = true, .X = true }, rx_start, base + rx_start, text_end - rx_start, text_end - rx_start, segmentAlignment(seg_align, base, &aligns, &.{text}) },
+        .{ .LOAD, .{ .R = true, .W = true }, rw_start, base + rw_start, file_end - rw_start, mem_end - rw_start, segmentAlignment(seg_align, base, &aligns, &.{ tdata, tbss, data_rel_ro, data, bss, cntrs }) },
         // (Absent ones may wrap.)
         .{ .DYNAMIC, .{ .R = true, .W = true }, dynamic_off, base + dynamic_off, got_off -% dynamic_off, got_off -% dynamic_off, 8 },
         .{ .TLS, .{ .R = true }, tls_start, base + tls_start, sizes[tdata], tls_end - tls_start, tls_align.toByteUnits() },
@@ -2193,7 +2208,8 @@ fn LinkOf(comptime Input: type) type {
                         l.fail(chunk, i, error.OutOfMemory, .{ .atom = a.name });
                         continue;
                     },
-                    .gap = std.math.cast(u22, off - c.sizes[s]) orelse {
+                    // A zero-filled section has no bytes to fill.
+                    .gap = std.math.cast(u22, if (a.section.isZeroFill()) 0 else off - c.sizes[s]) orelse {
                         l.fail(chunk, i, error.AlignmentTooLarge, .{ .atom = a.name });
                         continue;
                     },
@@ -3484,6 +3500,43 @@ test "a swapped atom's code takes the old one's place" {
     try testing.expect(std.mem.isAligned(at, 64));
     const from = std.mem.find(u8, image, "caller").?;
     try testing.expectEqual(at, @as(usize, @intCast(@as(i64, @intCast(from)) + std.mem.readInt(i32, image[from - 4 ..][0..4], .little))));
+}
+
+test "zeroed variables aligned past 4 MiB" {
+    const gpa = testing.allocator;
+    const start: SymbolKey = .fromName("_start");
+    const table: SymbolKey = .fromName("table");
+    const keys = [_]SymbolKey{ .fromName("a"), .fromName("b") };
+    const large: std.mem.Alignment = .fromByteUnits(1 << 24);
+    const atoms = [_]Atom{
+        .{ .key = start, .name = "_start", .section = .text, .bytes = "\xcc", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = keys[0], .name = "a", .section = .bss, .bytes = "", .alignment = large, .zero_fill = 1, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = keys[1], .name = "b", .section = .bss, .bytes = "", .alignment = large, .zero_fill = 1, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = table, .name = "table", .section = .rodata, .bytes = "0123456789abcdef", .alignment = .@"8", .zero_fill = 0, .targets = &keys, .relocs = &.{ .init(0, .x86_64_abs64, 0, 0), .init(8, .x86_64_abs64, 1, 0) }, .unwind = .none },
+    };
+    // The loader places an image of base 0 as its segments' alignment says.
+    const loaded = try emit(gpa, testing.io, &atoms, .{ .entry = start, .base_address = 0 });
+    defer gpa.free(loaded);
+    const loaded_eh = std.mem.bytesToValue(elf.Elf64_Ehdr, loaded[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const phdrs = std.mem.bytesAsSlice(elf.Elf64.Phdr, loaded[@intCast(loaded_eh.e_phoff)..][0 .. @as(usize, loaded_eh.e_phnum) * @sizeOf(elf.Elf64.Phdr)]);
+    for (phdrs) |ph| {
+        if (ph.type == .LOAD) try testing.expectEqual(@as(u64, if (ph.flags.W) 1 << 24 else page_size), ph.@"align");
+    }
+    const image = try emit(gpa, testing.io, &atoms, .{ .entry = start });
+    defer gpa.free(image);
+    try testing.expect(image.len < 1 << 20);
+    // The table is the only read-only data.
+    const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const shdrs = std.mem.bytesAsSlice(elf.Elf64_Shdr, image[@intCast(eh.e_shoff)..][0 .. @as(usize, eh.e_shnum) * @sizeOf(elf.Elf64_Shdr)]);
+    const names = image[@intCast(shdrs[eh.e_shstrndx].sh_offset)..];
+    for (shdrs) |sh| if (std.mem.eql(u8, std.mem.sliceTo(names[sh.sh_name..], 0), ".rodata")) {
+        const a = std.mem.readInt(u64, image[@intCast(sh.sh_offset)..][0..8], .little);
+        const b = std.mem.readInt(u64, image[@intCast(sh.sh_offset + 8)..][0..8], .little);
+        try testing.expectEqual(0, a % (1 << 24));
+        try testing.expectEqual(1 << 24, b - a);
+        return;
+    };
+    return error.NoRodata;
 }
 
 test "an alias links as a reference to its target, with numbered symbols too" {
