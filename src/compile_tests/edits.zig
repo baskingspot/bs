@@ -248,17 +248,83 @@ test "edits to a ZON file that nothing analyzes" {
             }
             try p.delete("message.zon");
             try p.expectErrors("m.zig", .{}, "message.zon");
-            // Changed while no build imports it, then imported again. A
-            // build that verifies would record the file as read.
-            const import = "const message: []const u8 = @import(\"message.zon\");\n";
-            for ([_]struct { []const u8, []const u8, u8 }{ .{ import, "\"hello\"\n", 3 }, .{ "", "\"changed\"\n", 4 }, .{ import, "\"changed\"\n", 5 } }) |step| {
-                const imported, const message, const code = step;
-                try p.write("message.zon", message);
-                try p.write("m.zig", try p.arena.print("{s}pub fn main() u8 {{\n    return {d};\n}}\n", .{ imported, code }));
-                try p.expectExit("m.zig", .{ .verify = false }, code);
+        }
+    }.check);
+}
+
+// Zig, ZON and embedded files that the program leaves alone, imports or reads,
+// at one of two versions or missing. What a build gives follows from these. A
+// build that verifies would hide a record that is wrong for the next one.
+test "inputs that come and go" {
+    try with(struct {
+        const Use = enum { none, imported, read };
+        const inputs = [_]struct { file: u8, import: []const u8, read: []const u8, embedded: bool = false }{
+            .{ .file = 0, .import = "const a = @import(\"a.zig\");\n", .read = " + a.n()" },
+            .{ .file = 1, .import = "const z: u8 = @import(\"z.zon\");\n", .read = " + z * 3" },
+            .{ .file = 2, .import = "const e = @embedFile(\"e.txt\");\n", .read = " + (e[0] - '0') * 9", .embedded = true },
+            .{ .file = 1, .import = "const y = @embedFile(\"z.zon\");\n", .read = " + (y[0] - '0') * 27", .embedded = true },
+        };
+        const files = [_][]const u8{ "a.zig", "z.zon", "e.txt" };
+
+        // Of the first 71 seeds, three that between them find each rule for
+        // such inputs left out of `recordDelta`.
+        fn check(p: *Project) !void {
+            for ([_]u64{ 28, 34, 37 }) |seed| {
+                try p.delete("local");
+                try walk(p, seed);
             }
-            try p.delete("message.zon");
-            try p.expectErrors("m.zig", .{ .verify = false }, "message.zon");
+        }
+
+        fn walk(p: *Project, seed: u64) !void {
+            var rng: std.Random.DefaultPrng = .init(seed);
+            const r = rng.random();
+            var uses: [inputs.len]Use = @splat(.read);
+            // 0 is a missing file.
+            var versions: [files.len]u8 = @splat(1);
+            var about: usize = 0;
+            var failed = false;
+            var replayed: usize = 0;
+            for (0..48) |step| {
+                if (step != 0) {
+                    // Some edits in a row are mostly about one input.
+                    if (step % 16 == 0) {
+                        uses = @splat(.none);
+                        about = r.uintLessThan(usize, inputs.len);
+                    }
+                    const i = if (r.uintLessThan(u8, 4) == 0) r.uintLessThan(usize, inputs.len) else about;
+                    const version = &versions[inputs[i].file];
+                    if (failed and version.* == 0) version.* = 1 else if (r.boolean()) uses[i] = r.enumValue(Use) else version.* = r.uintLessThan(u8, 3);
+                }
+                errdefer print("seed {d}, step {d}: uses {any}, versions {any}\n", .{ seed, step, uses, versions });
+                for (files, versions) |name, version| {
+                    if (version == 0) try p.delete(name) else try p.write(name, try p.arena.print("{s}{d}{s}", if (std.mem.eql(u8, name, "a.zig")) .{ "pub noinline fn n() u8 {\n    return ", version, ";\n}\n" } else .{ "", version, "\n" }));
+                }
+                var imports: []const u8 = "";
+                var sum: []const u8 = "0";
+                var code: u8 = 0;
+                var missing: ?[]const u8 = null;
+                for (inputs, uses, [_]u8{ 1, 3, 9, 27 }) |input, use, factor| {
+                    if (use == .none) continue;
+                    imports = try p.arena.print("{s}{s}", .{ imports, input.import });
+                    if (use == .read) {
+                        sum = try p.arena.print("{s}{s}", .{ sum, input.read });
+                        code += versions[input.file] * factor;
+                    }
+                    // An embedded file is looked for only when it is read.
+                    if (versions[input.file] == 0 and (use == .read or !input.embedded)) missing = missing orelse files[input.file];
+                }
+                try p.write("m.zig", try p.arena.print("{s}pub fn main() u8 {{\n    return {s};\n}}\n", .{ imports, sum }));
+                failed = missing != null;
+                if (missing) |name| {
+                    try p.expectErrors("m.zig", .{ .verify = false }, name);
+                    continue;
+                }
+                try p.expectExit("m.zig", .{ .verify = false }, code);
+                replayed += @intFromBool(p.redone != null);
+                try p.expectExit("m.zig", .{ .verify = false }, code);
+                try p.expectLog("no input changed");
+            }
+            try testing.expect(replayed > 10);
         }
     }.check);
 }
