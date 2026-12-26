@@ -29,9 +29,11 @@ Changes a user of bs notices, newest first, in the
 - aarch64 inline assembly refuses the operands that zig's assembler refuses, such as `cbz sp`, `br w1`, `mov sp, xzr`, `add x1, w2, #1` and `ldr x2, [x3]!`. bs encoded another instruction or crashed. It also takes `ret x9`, `add x0, x0, #0x5000` and `cmp x0, #-1`.
 - `@round`, `@floor`, `@ceil` and `@trunc` pass a vector result type to their operand, so that `const v: @Vector(2, f32) = @round(.{ 1.5, 2.5 });` compiles. So does the address of a tuple's length, `&t.len`.
 - `@errorFromInt(undefined)` and a switch item that is a packed union with an undefined field are compile errors, as zig's are.
+- An initializer that leaves out a field of a struct literal's type, as `s = .{ .a = x };` after `var s = .{ .a = x, .b = y };`, is a compile error, as in zig. bs left the field uninitialized. bs also no longer accepts such a struct as a vector, or a pointer to one as a pointer to another.
 - After you delete a file that the program no longer imports or embeds, builds with nothing changed are instant again. Each one checked the sources and linked the program again.
 - An edit that both moves tests and gives the file's struct a field (`x: u8,` at the top level) runs the tests in their new order. They ran in the order from before the edit, and functions in one `linksection` kept their old order too.
 - After you take a function away and put it back, later builds no longer compile the functions that call it each time.
+- An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
 
 ## [0.2.2] - 2026-12-25
 

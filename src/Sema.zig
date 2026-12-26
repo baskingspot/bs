@@ -5629,10 +5629,10 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const ptr = sema.resolveInst(extra.ptr);
             // Not an element of what the result points to.
             const child = Type.ptrInfo(sema.ip, sema.typeOf(ptr)).child;
-            switch (Type.class(sema.ip, child)) {
-                .array, .vector, .tuple, .special => {},
-                else => return sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(child)}),
-            }
+            if (!switch (Type.class(sema.ip, child)) {
+                .array, .vector, .special => true,
+                else => Type.isTuple(sema.ip, child),
+            }) return sema.failArrayInit(block, src, child);
             if (sema.isBoolVectorPtr(sema.typeOf(ptr)) and sema.resolveValue(ptr) == null) {
                 const gop = try sema.bool_vector_inits.getOrPut(sema.arena, ptr);
                 if (!gop.found_existing) {
@@ -7556,12 +7556,12 @@ fn zirValidateDestructure(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     const extra = sema.code.extraData(Zir.Inst.ValidateDestructure, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
     const ty = sema.typeOf(sema.resolveInst(extra.operand));
-    const len: u64 = switch (ip.indexToKey(ty)) {
+    const len: u64 = @as(?u64, switch (ip.indexToKey(ty)) {
         .array_type => |a| a.len,
         .vector_type => |v| v.len,
-        .tuple_type => |t| t.types.len,
-        else => return sema.fail(block, src, "type '{f}' cannot be destructured", .{sema.fmtType(ty)}),
-    };
+        .tuple_type => |t| if (t.names.len == 0) t.types.len else null,
+        else => null,
+    }) orelse return sema.fail(block, src, "type '{f}' cannot be destructured", .{sema.fmtType(ty)});
     if (len != extra.expect_len) return sema.fail(block, src, "expected {d} elements for destructure, found {d}", .{ extra.expect_len, len });
 }
 
@@ -9189,7 +9189,7 @@ noinline fn failTypeMismatch(sema: *Sema, block: *Block, src: Src, wanted: Index
             }
             return err;
         }
-        if (!w.flags.is_const and Type.class(ip, actual) == .pointer and Type.ptrInfo(ip, actual).flags.size == .one and Type.class(ip, Type.ptrInfo(ip, actual).child) == .tuple) {
+        if (!w.flags.is_const and Type.class(ip, actual) == .pointer and Type.ptrInfo(ip, actual).flags.size == .one and Type.isTuple(ip, Type.ptrInfo(ip, actual).child)) {
             const err = sema.fail(block, src, "cannot cast pointer to tuple to '{f}'", .{sema.fmtType(wanted)});
             try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "pointers to tuples can only coerce to constant pointers", .{});
             return err;
@@ -9755,7 +9755,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
         } else if (dc == .vector and sc == .tuple) {
             const v = ip.keyPayload(.vector_type, dest_ty);
             const t = ip.keyPayload(.tuple_type, src_ty);
-            if (t.types.len != v.len) return null;
+            if (t.types.len != v.len or t.names.len != 0) return null;
             const elems = try sema.arena.alloc(Ref, v.len);
             for (elems, 0..) |*e, k| e.* = (try sema.coerceInner(block, v.child, try sema.tupleField(block, inst, @intCast(k)), src)) orelse return null;
             return try sema.aggregate(block, src, dest_ty, elems);
@@ -10218,7 +10218,8 @@ fn coercibleInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, src_t
         .tuple => {
             const d = ip.keyPayload(.tuple_type, dest_ty);
             const s = ip.keyPayload(.tuple_type, src_ty);
-            if (d.types.len != s.types.len or !std.mem.eql(InternPool.String, d.names, s.names)) return false;
+            // As other structs, two anonymous ones are two types.
+            if (d.types.len != s.types.len or d.names.len != 0 or s.names.len != 0) return false;
             if (!std.mem.eql(Index, d.values, s.values)) return false;
             for (d.types, s.types) |dt, st| if (!try sema.coercibleInMemory(block, src, dt, st, mut)) return false;
             return true;
@@ -11153,6 +11154,7 @@ fn arrayLike(sema: *Sema, ty: Index) ?ArrayLike {
         .array_type => |a| return .{ .len = a.len, .elem = a.child, .sentinel = a.sentinel },
         .vector_type => |v| return .{ .len = v.len, .elem = v.child },
         .tuple_type => |t| {
+            if (t.names.len != 0) return null; // An anonymous struct.
             for (t.types) |f| if (f != t.types[0]) return null;
             return .{ .len = t.types.len, .elem = if (t.types.len == 0) .noreturn_type else t.types[0] };
         },
@@ -19329,7 +19331,7 @@ fn structInitEmpty(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError
         else => {},
     }
     // As upstream: `{}` is an empty array initializer too.
-    return sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(ty)});
+    return sema.failArrayInit(block, src, ty);
 }
 
 fn zirStructInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
@@ -19407,11 +19409,12 @@ fn structInitTyped(sema: *Sema, block: *Block, src: Src, ty: Index, items: []con
             if (t.values[idx] != .none and sema.resolveValue(elems[idx]) != t.values[idx])
                 return sema.fail(block, item.src, "value stored in comptime field does not match the default value of the field", .{});
         }
-        for (elems, t.values, 0..) |*e, v, k| {
-            if (v != .none) {
-                e.* = .fromInterned(v);
-            } else if (e.* == .none) return sema.fail(block, src, "missing tuple field with index {d}", .{k});
-        }
+        const given = try sema.arena.alloc(bool, elems.len);
+        for (given, elems) |*g, e| g.* = e != .none;
+        try sema.checkTupleFields(block, src, t, given);
+        for (elems, t.values) |*e, v| if (v != .none) {
+            e.* = .fromInterned(v);
+        };
         return sema.aggregate(block, src, ty, elems);
     }
     if (ip.keyTag(ty) != .struct_type) return sema.fail(block, src, "type '{f}' does not support struct initialization syntax", .{sema.fmtType(ty)});
@@ -19500,15 +19503,19 @@ fn zirValidatePtrStructInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Co
         try sema.addDeclaredHereNote(ty);
         return err;
     }
-    if (ip.keyTag(ty) != .struct_type) return;
-    const info = ip.structInfo(ty);
-    const seen = try sema.arena.alloc(bool, info.field_types.len);
+    const seen = try sema.arena.alloc(bool, switch (ip.indexToKey(ty)) {
+        .struct_type => ip.structInfo(ty).field_types.len,
+        .tuple_type => |t| t.types.len,
+        else => return,
+    });
     @memset(seen, false);
     for (field_ptrs) |fp| {
         const d = sema.code.instructions.items(.data)[@backingInt(fp)].pl_node;
         const name = sema.zirString(sema.code.extraData(Zir.Inst.Field, d.payload_index).data.field_name_start);
         seen[try sema.structFieldIndex(block, src, ty, name)] = true;
     }
+    if (ip.keyTag(ty) == .tuple_type) return sema.checkTupleFields(block, src, ip.keyPayload(.tuple_type, ty), seen);
+    const info = ip.structInfo(ty);
     for (seen, 0..) |s, k| if (!s) {
         if (info.fieldIsComptime(k)) try sema.resolveLayout(block, src, ty) else try sema.resolveStructDefaults(block, src, ty);
     };
@@ -19552,7 +19559,7 @@ fn zirValidatePtrArrayInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
         },
         .tuple_type => |t| {
             if (elem_ptrs.len > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, elem_ptrs.len });
-            try sema.checkTupleRest(block, src, t, elem_ptrs.len);
+            try sema.checkTupleElems(block, src, t, elem_ptrs.len);
         },
         else => {},
     }
@@ -19606,14 +19613,18 @@ fn validateArrayInitTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compile
     switch (sema.ip.indexToKey(ty)) {
         .array_type => |a| if (a.len != n) return sema.fail(block, src, "expected {d} array elements; found {d}", .{ a.len, n }),
         .vector_type => |v| if (v.len != n) return sema.fail(block, src, "expected {d} vector elements; found {d}", .{ v.len, n }),
-        .tuple_type => |t| if (n > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, n }),
-        else => {
-            const err = sema.fail(block, ty_src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(ty)});
-            if (Type.class(sema.ip, ty) == .pointer and Type.isSlice(sema.ip, ty))
-                try sema.zcu.addNote(sema.file, ty_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "inferred array length is specified with an underscore: '[_]{f}'", .{sema.fmtType(Type.childType(sema.ip, ty))});
-            return err;
-        },
+        .tuple_type => |t| if (t.names.len != 0) {
+            return sema.failArrayInit(block, ty_src, ty);
+        } else if (n > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, n }),
+        else => return sema.failArrayInit(block, ty_src, ty),
     }
+}
+
+fn failArrayInit(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError {
+    const err = sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(ty)});
+    if (Type.class(sema.ip, ty) == .pointer and Type.isSlice(sema.ip, ty))
+        try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "inferred array length is specified with an underscore: '[_]{f}'", .{sema.fmtType(Type.childType(sema.ip, ty))});
+    return err;
 }
 
 /// Element `k` of the array initialization at `src`, whose node offset is
@@ -19622,9 +19633,8 @@ fn arrayElemSrc(src: Src, off: ?Ast.Node.Offset, k: usize) Src {
     return if (off) |o| .{ .base = src.base, .loc = .{ .init_elem = .{ .node = o, .index = @intCast(k) } } } else src;
 }
 
-fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, result_ty: Index, inits: []const Zir.Inst.Ref) CompileError!Ref {
+fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, ty: Index, inits: []const Zir.Inst.Ref) CompileError!Ref {
     const ip = sema.ip;
-    var ty = result_ty;
     const off = src.nodeOffset();
     switch (ip.indexToKey(ty)) {
         .array_type => |a| {
@@ -19641,6 +19651,7 @@ fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, result_ty: Index, inits:
             return sema.initAggregate(block, src, ty, elems);
         },
         .tuple_type => |t| {
+            if (t.names.len != 0) return sema.failArrayInit(block, src, ty);
             if (inits.len > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, inits.len });
             const elems = try sema.arena.alloc(Ref, t.types.len);
             for (inits, elems[0..inits.len], 0..) |e, *r, k| {
@@ -19650,28 +19661,42 @@ fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, result_ty: Index, inits:
                 if (t.values[k] != .none and try sema.resolveConstValue(block, elem_src, r.*, "value stored to a comptime field must be comptime-known") != t.values[k])
                     return sema.fail(block, elem_src, "value stored in comptime field does not match the default value of the field", .{});
             }
-            try sema.checkTupleRest(block, src, t, inits.len);
+            try sema.checkTupleElems(block, src, t, inits.len);
             // Comptime fields left out have their values.
             for (elems[inits.len..], t.values[inits.len..]) |*r, v| r.* = .fromInterned(v);
             return sema.initAggregate(block, src, ty, elems);
         },
-        else => {
-            ty = ty;
-            return sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(ty)});
-        },
+        else => return sema.failArrayInit(block, src, ty),
     }
 }
 
-/// Fails if a field of tuple type `t` from `start` on, which an
-/// initializer leaves out, is not a comptime field.
-fn checkTupleRest(sema: *Sema, block: *Block, src: Src, t: InternPool.TupleType, start: usize) CompileError!void {
+/// `checkTupleFields` where the first `n` fields are given.
+fn checkTupleElems(sema: *Sema, block: *Block, src: Src, t: InternPool.TupleType, n: usize) CompileError!void {
+    if (n == t.types.len) return;
+    const given = try sema.arena.alloc(bool, t.types.len);
+    for (given, 0..) |*g, k| g.* = k < n;
+    return sema.checkTupleFields(block, src, t, given);
+}
+
+/// Fails if an initializer leaves out a field of `t` that is not a
+/// comptime field.
+fn checkTupleFields(sema: *Sema, block: *Block, src: Src, t: InternPool.TupleType, given: []const bool) CompileError!void {
     var err: ?CompileError = null;
-    for (t.values[start..], start..) |v, k| {
-        if (v != .none) continue;
-        if (err == null)
-            err = sema.fail(block, src, "missing tuple field with index {d}", .{k})
-        else
-            try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "missing tuple field with index {d}", .{k});
+    for (given, t.values, 0..) |g, v, k| {
+        if (g or v != .none) continue;
+        const span = src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
+        if (t.names.len == 0) {
+            if (err == null)
+                err = sema.fail(block, src, "missing tuple field with index {d}", .{k})
+            else
+                try sema.zcu.addNote(sema.file, span, "missing tuple field with index {d}", .{k});
+        } else {
+            const name = sema.ip.stringSlice(t.names[k]);
+            if (err == null)
+                err = sema.fail(block, src, "missing struct field: {s}", .{name})
+            else
+                try sema.zcu.addNote(sema.file, span, "missing struct field: {s}", .{name});
+        }
     }
     if (err) |e| return e;
 }

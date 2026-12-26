@@ -66,6 +66,7 @@ pub fn main() void {
 //   ref: main init_through_pointer.zig:42:72 (+3 std frames)
 // init_through_pointer.zig:28:14: error[bad-init]: type '[]const u8' does not support array initialization syntax
 //   | p.* = .{ x, x };
+//   note init_through_pointer.zig:28:14: inferred array length is specified with an underscore: '[_]u8'
 //   ref: main init_through_pointer.zig:42:87 (+3 std frames)
 // init_through_pointer.zig:31:20: error[type-mismatch]: expected type 'lang.ReduceOp', found 'type'
 //   | return @reduce(u8, v);
