@@ -650,12 +650,13 @@ fn addLinkTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
     run_weak.addCheck(.{ .expect_stdout_exact = "fn=-1 data=-1 ptr=0\nfn=42 data=7 ptr=0\n" });
     step.dependOn(&run_weak.step);
     // An executable of a C object alone, whose undefined behavior checks
-    // call the runtime that the link brings.
-    const checked = b.addSystemCommand(&.{ zig, "cc", "-c", "-target", "x86_64-linux-gnu" });
+    // call the runtime that the link brings, and whose constructor the start
+    // code runs, as glibc before 2.34 needs.
+    const checked = b.addSystemCommand(&.{ zig, "cc", "-c", "-DOLD_START", "-target", "x86_64-linux-gnu.2.31" });
     checked.addFileArg(b.path("test/link_input/cmain.c"));
     const objects = b.addRunArtifact(bs);
     objects.step.dependOn(first);
-    objects.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
+    objects.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu.2.31" });
     objects.addFileArg(checked.addOutputFileArg2("cmain.o", .{ .prefix = "-o" }));
     const run_objects = std.Build.Step.Run.create(b, "run bs's link of a C object alone");
     run_objects.addFileArg(objects.addOutputFileArg2("cmain", .{ .prefix = "-femit-bin=" }));

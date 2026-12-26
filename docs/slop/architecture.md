@@ -3719,7 +3719,7 @@ against glibc
 as x86_64-linux-gnu's: abilists' aarch64-linux-gnu symbols (`Glibc.arch`;
 the oldest version is 2.17), the loader `/lib/ld-linux-aarch64.so.1` as
 interpreter and DT_NEEDED soname, bs's start code
-(`Builtin.glibc_start_aarch64`, sysdeps/aarch64/start.S: the
+(`Builtin.glibcStart`, sysdeps/aarch64/start.S: the
 destructors' function arrives in x0), and libc_nonshared.a built with
 glibc's aarch64 include directories. The Zig code's extern slots to
 imports become R_AARCH64_ABS64 against the symbol, and copies
@@ -6408,8 +6408,7 @@ Options:
      stack, `__libc_start_main(main, argc, argv, init, fini, rtld_fini =
      rdx, stack_end)`, hlt), and `_IO_stdin_used`. For glibc ≥ 2.34, init
      and fini are null, as glibc's own crt1.o passes; for older targets
-     they are the file's `__libc_csu_init`/`__libc_csu_fini`, which run
-     the preinit, init and fini arrays as libc_nonshared.a's did. std's
+     init runs the init array. std's
      start code then exports `main`, as upstream.
    - **libc_nonshared.a** members are Zig functions in a second file,
      resolved by name only when something references them (the
@@ -6656,12 +6655,13 @@ libraries as inputs. To be agreed with that thread.
   versions and dynamic linker. A native OS's resolved values go into the
   compilation's key (`--bs-native=`), since the arguments do not spell
   them.
-- **Start code** (`Builtin.glibc_start`): a naked `_start` (CFI
+- **Start code** (`Builtin.glibcStart`): a naked `_start` (CFI
   undefined rip) passes the stack pointer and rdx to `startMain`, which
-  calls `__libc_start_main(main, argc, argv, null, null, rtld_fini,
-  sp)`; it also exports `_IO_stdin_used`. Init and fini are null for
-  every glibc version: no Zig code needs init arrays, and C objects
-  (step 3) bring the question back for targets before 2.34.
+  calls `__libc_start_main(main, argc, argv, init, null, rtld_fini,
+  sp)`; it also exports `_IO_stdin_used`. glibc 2.34 and later run the
+  executable's init array when `init` is null. For an earlier target it is
+  `runInitArray`, which does what `__libc_csu_init` did, without needing
+  libc_nonshared.a. Every version runs the fini array itself.
 - **Imports** (`src/link/Glibc.zig`, `Emit.exportTarget`): the abilists
   parser keeps, per name, the first library in upstream's link order
   (m, c, ld, resolv, then the libraries merged into libc in 2.34, only
@@ -6950,7 +6950,7 @@ libraries as inputs. To be agreed with that thread.
 - **Executables of C only** (libxml2's xmllint): a rootless root
   module, or C files and no module, in `build-exe` or `run` with `-lc`
   (`Options.c_root`). Upstream analyzes no Zig and links glibc's crt1.o;
-  bs's start code is Zig (`Builtin.glibc_start`), so the root file is
+  bs's start code is Zig (`Builtin.glibcStart`), so the root file is
   bs's `Builtin.c_main` (`<global>/bs/c_main/<hash>/c_main.zig`),
   which declares `_start` so that std's start code exports neither
   `_start` nor `main`. glibc_start.zig calls C's `main`, and the build

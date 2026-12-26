@@ -868,7 +868,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     if (positional_c) rootless_root = true;
     if (root == null and rootless_root) {
         // An executable whose main is C's, as upstream's; on x86_64-linux
-        // bs needs glibc for its start code (`Builtin.glibc_start`), and
+        // bs needs glibc for its start code (`Builtin.glibcStart`), and
         // on aarch64-macos dyld calls C's `main`. A shared library of
         // C is linked from bs's root too, for compiler_rt and ubsan_rt.
         // So is an executable linked from objects alone, one of which

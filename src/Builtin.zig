@@ -55,7 +55,7 @@ pub const Options = struct {
     /// ABI is gnu, and glibc makes code position-independent
     /// (`requiresPic`), which bs's executables need not be. The start
     /// code, which glibc's crt1.o would provide, comes with it
-    /// (`glibc_start`).
+    /// (`glibcStart`).
     glibc: ?std.SemanticVersion = null,
     /// `-lc` with a musl target: musl's libc.a and crt1.o, linked
     /// statically, which bring the start code; code stays as it is
@@ -82,12 +82,16 @@ pub const Options = struct {
 /// crt1.o (see "C interop" in docs/slop/architecture.md). It sits next to
 /// builtin.zig, which imports it from a `comptime` block (not a
 /// declaration, so `@typeInfo(builtin)` is upstream's).
-pub const glibc_start =
+pub fn glibcStart(arch: std.Target.Cpu.Arch) []const u8 {
+    return if (arch == .aarch64) glibc_start ++ glibc_start_aarch64 else glibc_start ++ glibc_start_x86_64;
+}
+
+const glibc_start =
     \\//! bs's start code for executables that link glibc, in place of
     \\//! glibc's crt1.o: `_start` calls `__libc_start_main` with the `main`
-    \\//! that std's start code exports, as glibc's sysdeps/x86_64/start.S
-    \\//! does. glibc 2.34 and later run the init arrays themselves when
-    \\//! `init` is null, as their own crt1.o passes it.
+    \\//! that std's start code exports, as glibc's start.S does.
+    \\
+    \\const builtin = @import("builtin");
     \\
     \\comptime {
     \\    @export(&_start, .{ .name = "_start" });
@@ -97,17 +101,41 @@ pub const glibc_start =
     \\/// The stdio ABI version, which glibc's crt1.o defines.
     \\const _IO_stdin_used: c_int = 0x20001;
     \\
+    \\const Init = fn (c_int, [*]?[*:0]u8, [*]?[*:0]u8) callconv(.c) void;
+    \\
     \\extern fn main(argc: c_int, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) callconv(.c) c_int;
     \\extern fn __libc_start_main(
     \\    main: *const fn (c_int, [*]?[*:0]u8, [*]?[*:0]u8) callconv(.c) c_int,
     \\    argc: c_int,
     \\    argv: [*]?[*:0]u8,
-    \\    init: ?*const fn () callconv(.c) void,
+    \\    init: ?*const Init,
     \\    fini: ?*const fn () callconv(.c) void,
     \\    rtld_fini: ?*const fn () callconv(.c) void,
     \\    stack_end: *anyopaque,
     \\) callconv(.c) noreturn;
     \\
+    \\/// glibc 2.34 and later run the executable's init array themselves when
+    \\/// `init` is null. Earlier ones leave it to `init`, `__libc_csu_init` in
+    \\/// their own start code. Every version runs the fini array itself.
+    \\const init: ?*const Init = if (builtin.os.version_range.linux.glibc.minor < 34) &runInitArray else null;
+    \\
+    \\fn runInitArray(argc: c_int, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) callconv(.c) void {
+    \\    @setRuntimeSafety(false);
+    \\    const start = @extern([*]const *const Init, .{ .name = "__init_array_start" });
+    \\    const end = @extern([*]const *const Init, .{ .name = "__init_array_end" });
+    \\    for (start[0 .. end - start]) |f| f(argc, argv, envp);
+    \\}
+    \\
+    \\fn startMain(sp: [*]usize, rtld_fini: ?*const fn () callconv(.c) void) callconv(.c) noreturn {
+    \\    @setRuntimeSafety(false);
+    \\    __libc_start_main(&main, @intCast(sp[0]), @ptrCast(sp + 1), init, null, rtld_fini, sp);
+    \\}
+    \\
+    \\
+;
+
+/// As glibc's sysdeps/x86_64/start.S.
+const glibc_start_x86_64 =
     \\fn _start() callconv(.naked) noreturn {
     \\    asm volatile (".cfi_undefined %%rip");
     \\    // The loader passes the function that runs the libraries'
@@ -123,43 +151,14 @@ pub const glibc_start =
     \\    );
     \\}
     \\
-    \\fn startMain(sp: [*]usize, rtld_fini: ?*const fn () callconv(.c) void) callconv(.c) noreturn {
-    \\    @setRuntimeSafety(false);
-    \\    __libc_start_main(&main, @intCast(sp[0]), @ptrCast(sp + 1), null, null, rtld_fini, sp);
-    \\}
-    \\
 ;
 
-/// `glibc_start` for aarch64, as glibc's sysdeps/aarch64/start.S: the
-/// loader passes the destructors' function in x0.
-pub const glibc_start_aarch64 =
-    \\//! bs's start code for executables that link glibc, in place of
-    \\//! glibc's crt1.o: `_start` calls `__libc_start_main` with the `main`
-    \\//! that std's start code exports, as glibc's sysdeps/aarch64/start.S
-    \\//! does. glibc 2.34 and later run the init arrays themselves when
-    \\//! `init` is null, as their own crt1.o passes it.
-    \\
-    \\comptime {
-    \\    @export(&_start, .{ .name = "_start" });
-    \\    @export(&_IO_stdin_used, .{ .name = "_IO_stdin_used" });
-    \\}
-    \\
-    \\/// The stdio ABI version, which glibc's crt1.o defines.
-    \\const _IO_stdin_used: c_int = 0x20001;
-    \\
-    \\extern fn main(argc: c_int, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) callconv(.c) c_int;
-    \\extern fn __libc_start_main(
-    \\    main: *const fn (c_int, [*]?[*:0]u8, [*]?[*:0]u8) callconv(.c) c_int,
-    \\    argc: c_int,
-    \\    argv: [*]?[*:0]u8,
-    \\    init: ?*const fn () callconv(.c) void,
-    \\    fini: ?*const fn () callconv(.c) void,
-    \\    rtld_fini: ?*const fn () callconv(.c) void,
-    \\    stack_end: *anyopaque,
-    \\) callconv(.c) noreturn;
-    \\
+/// As glibc's sysdeps/aarch64/start.S.
+const glibc_start_aarch64 =
     \\fn _start() callconv(.naked) noreturn {
     \\    asm volatile (".cfi_undefined lr");
+    \\    // The loader passes the function that runs the libraries'
+    \\    // destructors in x0.
     \\    asm volatile (
     \\        \\ mov fp, #0
     \\        \\ mov lr, #0
@@ -172,17 +171,7 @@ pub const glibc_start_aarch64 =
     \\    );
     \\}
     \\
-    \\fn startMain(sp: [*]usize, rtld_fini: ?*const fn () callconv(.c) void) callconv(.c) noreturn {
-    \\    @setRuntimeSafety(false);
-    \\    __libc_start_main(&main, @intCast(sp[0]), @ptrCast(sp + 1), null, null, rtld_fini, sp);
-    \\}
-    \\
 ;
-
-/// The start code `glibc_start` names for `arch`.
-pub fn glibcStart(arch: std.Target.Cpu.Arch) []const u8 {
-    return if (arch == .aarch64) glibc_start_aarch64 else glibc_start;
-}
 
 /// The root file of an executable whose main is C's (a module of C sources
 /// only, linking glibc) or of a shared library of C only. Upstream analyzes
