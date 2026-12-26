@@ -859,18 +859,21 @@ pub fn addDeclNote(zcu: *Zcu, file_index: u32, span: Ast.Span, comptime fmt: []c
 
 /// Fails on two strong exports of one name, as upstream's
 /// `processExports`: an error at the later export, with a note at the
-/// first. The linker chooses among weak ones.
+/// first, but not at std's (`_start`, which a root file's `_start` that is
+/// not `pub` collides with). The linker chooses among weak ones.
 pub fn checkExportCollisions(zcu: *Zcu) !void {
     var first: std.AutoHashMapUnmanaged(InternPool.String, usize) = .empty;
     defer first.deinit(zcu.gpa);
-    for (zcu.exports.items, 0..) |x, i| {
-        if (x.linkage != .strong) continue;
-        const gop = try first.getOrPut(zcu.gpa, x.name);
+    for (zcu.exports.items, 0..) |later, i| {
+        if (later.linkage != .strong) continue;
+        const gop = try first.getOrPut(zcu.gpa, later.name);
         if (!gop.found_existing) {
             gop.value_ptr.* = i;
             continue;
         }
-        const other = zcu.exports.items[gop.value_ptr.*];
+        var x = later;
+        var other = zcu.exports.items[gop.value_ptr.*];
+        if (zcu.file(x.file).module == .std) std.mem.swap(@TypeOf(x), &x, &other);
         try zcu.addError(x.file, try x.span(zcu), "exported symbol collision: {s}", .{zcu.ip.stringSlice(x.name)});
         try zcu.addNote(other.file, try other.span(zcu), "other symbol here", .{});
     }
