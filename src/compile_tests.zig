@@ -681,6 +681,24 @@ test "an object copies with the memcpy of the program it is linked into" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 41 }, try run(pool.allocator(), built.image.?));
 }
 
+// It leaves the names it defines undefined, which is not what to fix.
+test "an archive member for another CPU is the only error" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const member = try build(arena, .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = "export fn foo() void {}\n" }},
+        .output = .Obj,
+        .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .baseline },
+    });
+    // An index, whose one symbol the member at 80 defines.
+    const header = "{s: <48}{d: <10}`\n";
+    const archive = try arena.print("!<arch>\n" ++ header ++ "\x00\x00\x00\x01\x00\x00\x00\x50foo\x00" ++ header ++ "{s}", .{ "/", 12, "foo.o/", member.image.?.len, member.image.? });
+    const built = try link(arena, "extern fn foo() void;\npub fn main() void {\n    foo();\n}\n", &.{.{ .name = "libfoo.a", .bytes = archive, .archive = true }});
+    try testing.expectEqualStrings("error[compile-error]: libfoo.a(foo.o): not a valid x86_64 ELF relocatable object\n1 error\n", built.errors);
+}
+
 // Address 0 is out of a branch's range in an image whose code starts more
 // than 128 MiB up.
 test "an aarch64 call of an undefined weak function goes to the next instruction" {

@@ -22,6 +22,7 @@ Changes a user of bs notices, newest first, in the
 - `-fstrip` (`.strip = true` in a build script) also turns off error return traces and Valgrind requests, as with zig: `builtin.have_error_return_tracing` and `builtin.valgrind_support` are false unless `-ferror-tracing` or `-fvalgrind` asks for them. bs left both on. `builtin.strip_debug_info` follows each module's own `-fstrip`, where bs reported the root module's.
 - `--show-builtin` prints the source of `@import("builtin")`, which language servers and other tools read. bs did not know the option.
 - Inline assembly in a native build may use every instruction bs's assembler knows that the host's CPU has, such as `sha256rnds2` after a check of CPUID. bs refused those past x86-64-v2, and `builtin.cpu` still leaves them out.
+- A library with objects for another CPU is reported as that, as in `libfoo.a(foo.o): not a valid x86_64 ELF relocatable object`. bs reported only that each symbol the program uses from it is undefined.
 
 ## [0.2.3] - 2026-12-26
 
