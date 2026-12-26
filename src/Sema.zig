@@ -15082,8 +15082,10 @@ fn reinterpretLoad(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileErro
     try sema.resolveLayout(block, src, sema.ip.typeOf(root_val));
     // Out of bounds, named by the pointer's own type, as upstream.
     const root_ty = sema.ip.typeOf(root_val);
-    if (root.offset > Type.abiSize(sema.ip, root_ty) or Type.abiSize(sema.ip, ty) > Type.abiSize(sema.ip, root_ty) - root.offset)
+    if (root.offset > Type.abiSize(sema.ip, root_ty) or Type.abiSize(sema.ip, ty) > Type.abiSize(sema.ip, root_ty) - root.offset) {
+        if (!try sema.coercibleInMemory(block, src, base.ty, sema.arrayBase(root_ty).ty, false)) try sema.requireDefinedLayouts(block, src, ty, root_ty);
         return sema.fail(block, src, "dereference of '{f}' exceeds bounds of containing decl of type '{f}'", .{ sema.fmtType(sema.ip.typeOf(ptr)), sema.fmtType(root_ty) });
+    }
     const result = try sema.readMem(block, src, root_val, root.offset, ty);
     return result;
 }
@@ -15215,6 +15217,13 @@ fn buildArray(sema: *Sema, ty: Index, flat: []const Index, i: *usize) CompileErr
     return sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
 }
 
+/// Fails unless both types say where their bytes are, to read a `ty` from
+/// the bytes of a `val_ty`.
+fn requireDefinedLayouts(sema: *Sema, block: *Block, src: Src, ty: Index, val_ty: Index) CompileError!void {
+    for ([_]Index{ ty, val_ty }) |t| if (!sema.wellDefinedLayout(t))
+        return sema.fail(block, src, "comptime dereference requires '{f}' to have a well-defined layout", .{sema.fmtType(t)});
+}
+
 /// The value of type `ty` at byte `offset` of value `val`.
 fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: Index) CompileError!Index {
     const ip = sema.ip;
@@ -15242,8 +15251,7 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
     }
     if (offset == 0 and sema.isPtrAtRuntime(val_ty) and sema.isPtrAtRuntime(ty)) return sema.retypePtrValue(val, ty);
     // Reinterpreting bytes: both types must define theirs, as upstream.
-    for ([_]Index{ ty, val_ty }) |t| if (!sema.wellDefinedLayout(t))
-        return sema.fail(block, src, "comptime dereference requires '{f}' to have a well-defined layout", .{sema.fmtType(t)});
+    try sema.requireDefinedLayouts(block, src, ty, val_ty);
     const n: usize = @intCast(Type.abiSize(ip, val_ty));
     const buf = try sema.arena.alloc(u8, n);
     const undef = try sema.arena.alloc(bool, n);
