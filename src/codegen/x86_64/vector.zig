@@ -487,8 +487,9 @@ fn chunk(cg: *CodeGen, ref: Ref, k: u32) Error!Chunk {
             if (bits == lenMask(lb * 8)) return .ones;
         };
         return switch (try cg.locOf(ref)) {
-            .mem => |m| .{ .mem = CodeGen.offsetMem(m, 16 * k) },
-            else => unreachable, // a vector constant lives in memory
+            // An array, which a bitcast reads, is aligned as its elements.
+            .mem => |m| if (Type.abiAlignment(ip, ty) >= 16) .{ .mem = CodeGen.offsetMem(m, 16 * k) } else .{ .umem = CodeGen.offsetMem(m, 16 * k) },
+            else => unreachable, // a vector or array constant lives in memory
         };
     }
     const i = ref.toIndex().?;
