@@ -418,17 +418,27 @@ EXTRA_DECL = {
     ],
     # 3. Inline asm naming register-pinned operands.
     "asmpin": [
+        "const arm = @import(\"builtin\").cpu.arch == .aarch64;",
         "fn asmTarget() callconv(.c) u64 { return 0x1234; }",
         "fn asmTarget2() callconv(.c) u64 { return 0xfeed; }",
         "noinline fn asmNop() void { std.mem.doNotOptimizeAway(@as(u8, 1)); }",
         "noinline fn asmCall(f: *const fn () callconv(.c) u64) u64 {",
         "    asmNop();",
+        "    if (arm) return asm volatile (\"blr %[callee]\"",
+        "        : [ret] \"={x0}\" (-> u64),",
+        "        : [callee] \"{x0}\" (f),",
+        "        : .{ " + "".join(f".x{i} = true, " for i in [*range(1, 18), 30]) + ".memory = true });",
         "    return asm volatile (\"callq *%[callee]\"",
         "        : [ret] \"={rax}\" (-> u64),",
         "        : [callee] \"{rax}\" (f),",
         "        : .{ .rcx = true, .rdx = true, .rsi = true, .rdi = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });",
         "}",
         "noinline fn asmAdd(a: u64, b: u64) u64 {",
+        "    if (arm) return asm (\"add %[a], %[a], %[b]\"",
+        "        : [ret] \"={x0}\" (-> u64),",
+        "        : [a] \"{x0}\" (a),",
+        "          [b] \"{x3}\" (b),",
+        "    );",
         "    return asm (\"addq %[b], %[a]\"",
         "        : [ret] \"={rax}\" (-> u64),",
         "        : [a] \"{rax}\" (a),",
@@ -438,7 +448,12 @@ EXTRA_DECL = {
         "noinline fn asmXchg(a: u64, b: u64) u64 {",
         "    var x = a;",
         "    var y = b;",
-        "    asm (\"xchgq %[x], %[y]\"",
+        "    if (arm) asm (\"mov x9, %[x]\\nmov %[x], %[y]\\nmov %[y], x9\"",
+        "        : [x] \"={x2}\" (x),",
+        "          [y] \"={x1}\" (y),",
+        "        : [xi] \"{x2}\" (x),",
+        "          [yi] \"{x1}\" (y),",
+        "        : .{ .x9 = true }) else asm (\"xchgq %[x], %[y]\"",
         "        : [x] \"={rdx}\" (x),",
         "          [y] \"={rsi}\" (y),",
         "        : [xi] \"{rdx}\" (x),",
@@ -3482,7 +3497,10 @@ class Gen:
                 elif w == 4:
                     e(f"sfPutG({big()});")
                 elif w == 5:
-                    e(f'asm volatile ("movq %[v], (%%rdi)" : : [p] "{{rdi}}" ({p}), [v] "r" ({big()}) : .{{ .memory = true }});')
+                    v = self.fresh("fw")
+                    e(f"const {v}: u64 = {big()};")
+                    e(f'if (@import("builtin").cpu.arch == .aarch64) asm volatile ("str %[v], [x0]" : : [p] "{{x0}}" ({p}), [v] "r" ({v}) : .{{ .memory = true }}) else '
+                      f'asm volatile ("movq %[v], (%%rdi)" : : [p] "{{rdi}}" ({p}), [v] "r" ({v}) : .{{ .memory = true }});')
                 elif w == 6:
                     vp = self.fresh("fv")
                     e(f"const {vp}: *volatile usize = {p};")
@@ -5167,7 +5185,8 @@ class Gen:
         import re
 
         counts = {}
-        for w in re.findall(r"[A-Za-z_]\w*", text):
+        # Fields and strings (asm templates) may spell a register `x9`.
+        for w in re.findall(r"(?<![^.]\.)\b[A-Za-z_]\w*", re.sub(r'"[^"\n]*"', "", text)):
             counts[w] = counts.get(w, 0) + 1
 
         def rep(m):

@@ -111,7 +111,8 @@ upstream Debug alone is wrong too often (`-|` on i32 lanes at
 
 `--target` and `--mcpu` add `-target` and `-mcpu` to every
 configuration, upstream and bs alike; aarch64 binaries on an x86_64
-host run under `qemu-aarch64-static -cpu cortex-a53`. Both are saved in
+host run under `qemu-aarch64-static -cpu cortex-a53`, or `-cpu max`
+with `--mcpu`. Both are saved in
 a finding's `meta.json`, so reduction, rechecks and `bisect_bs.py` use
 them too.
 

@@ -41,7 +41,8 @@ def target_meta():
 def target_for(target=None, mcpu=None):
     """The flags and runner for a `-target` triple and an `-mcpu` CPU.
     aarch64 binaries on another host run under qemu as a Cortex-A53,
-    as tools/conformance/run.py runs them."""
+    as tools/conformance/run.py runs them, or with every feature qemu has
+    for a chosen CPU."""
     flags, runner = [], []
     if target:
         flags += ["-target", target]
@@ -53,7 +54,7 @@ def target_for(target=None, mcpu=None):
             q = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
             if q is None:
                 raise SystemExit("no qemu-aarch64: .agents/setup installs qemu-user-static")
-            runner = [q, "-cpu", "cortex-a53"]
+            runner = [q, "-cpu", "max" if mcpu else "cortex-a53"]
     # The native target's CPU is the host's, which bs clamps to what it
     # supports and upstream does not: pin both compilers to one.
     if mcpu or not target:
