@@ -24872,6 +24872,11 @@ fn vectorMap(sema: *Sema, block: *Block, src: Src, len: u32, result_ty: Index, o
 /// bookkeeping costs more than unrolling.
 const vector_loop_min_len = 4;
 
+/// As `vector_loop_min_len`, for `@reduce`: an element past the first costs
+/// a shuffle and the operation, less than the loop itself, which also
+/// spills the vector to index it.
+const reduce_loop_min_len = 17;
+
 /// Whether a vector operation on `operands` runs at runtime on elements
 /// with runtime bits (zero-bit elements fold to their only value).
 fn vectorLoopable(sema: *Sema, operands: []const Ref) bool {
@@ -25131,7 +25136,7 @@ fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         const payload = try sema.addExtra(Ir.Reduce{ .operand = operand, .op = @backingInt(red_op) });
         return sema.addInst(block, .{ .tag = .reduce, .data = .{ .ty_pl = .{ .ty = elem_ty, .payload = payload } } });
     }
-    if (len >= vector_loop_min_len and !block.is_comptime and sema.vectorLoopable(&.{operand}))
+    if (len >= reduce_loop_min_len and !block.is_comptime and sema.vectorLoopable(&.{operand}))
         return sema.reduceLoop(block, src, tag, operand, len);
     // A left fold, in element order.
     var acc = try sema.vectorElem(block, operand, 0);

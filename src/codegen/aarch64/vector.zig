@@ -502,6 +502,13 @@ fn shiftImm(q: u1, u: u1, opcode: u5, immhb: u7, d: VReg, n: VReg) u32 {
     return 0x0f000400 | @as(u32, q) << 30 | @as(u32, u) << 29 | @as(u32, immhb) << 16 | @as(u32, opcode) << 11 | vn(n) << 5 | vn(d);
 }
 
+/// Moves lane `i`, of `size` bytes (4 or 8), of `n` to lane 0 of `d`:
+/// `dup sd/dd, vn.T[i]`.
+pub fn lane0(cg: *CodeGen, d: VReg, n: VReg, i: u5, size: u64) Error!void {
+    const imm5 = (2 * @as(u32, i) + 1) * @as(u32, @intCast(size));
+    try emit(cg, 0x5e000400 | imm5 << 16 | vn(n) << 5 | vn(d));
+}
+
 /// `dup vd.T, wn/xn` for lanes of element size `size`.
 fn dupGpr(size: u2, d: VReg, n: Reg) u32 {
     const imm5: u32 = @as(u32, 1) << size;

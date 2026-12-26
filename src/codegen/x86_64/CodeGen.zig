@@ -4186,7 +4186,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
         .float_cast => return if (cg.inFloat(data.ty_op.ty) and cg.inFloat(cg.typeOf(data.ty_op.operand))) .float else .none,
         .float_from_int => return if (cg.inFloat(data.ty_op.ty) and Type.intInfo(cg.ip, cg.typeOf(data.ty_op.operand)).bits <= 64) .float else .none,
         .int_from_float => return if (cg.truncatesInline(data)) .gpr else .none,
-        .load, .struct_field_val, .slice_elem_val, .arg, .call => if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) {
+        .load, .struct_field_val, .slice_elem_val, .array_elem_val, .arg, .call => if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) {
             if (tag == .arg and cg.fn_ty.cc != .auto) return .none;
             // Vectors: loads, and `.auto` arguments and results.
             if (Type.class(cg.ip, ir.typeOfIndex(inst, cg.ip)) == .vector) return switch (tag) {
@@ -4215,7 +4215,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
         .load, .int_from_bool, .int_from_ptr, .is_non_null, .is_non_err, .cmp_lt_errors_len => true,
         // `setupParams` moves it from where `.auto` passes it.
         .arg => cg.fn_ty.cc == .auto,
-        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .slice_elem_val => true,
+        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .slice_elem_val, .array_elem_val => true,
         .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set => true,
         .wrap_errunion_err => true,
         .wrap_errunion_payload => !Type.hasRuntimeBits(cg.ip, cg.typeOf(data.ty_op.operand)) or cg.passInRegs(cg.typeOf(data.ty_op.operand)),
@@ -5585,13 +5585,41 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
         },
         .array_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
-            const dst = try cg.resultMem(inst, ty) orelse return;
             const size = Type.abiSize(ip, ty);
-            const src = try cg.memOf(data.bin_op.lhs);
-            try cg.e.lea(.qword, .r10, src);
+            const packed_bool = ty == .bool_type and ip.keyTag(cg.typeOf(data.bin_op.lhs)) == .vector_type;
+            // A constant index needs no address, nor for a float the vector
+            // in memory. One out of bounds is in code that never runs.
+            if (!packed_bool and cg.passInRegs(ty)) if (data.bin_op.rhs.toInterned()) |v| if (ip.intValue(u31, v)) |i| if (i * size < Type.abiSize(ip, cg.typeOf(data.bin_op.lhs))) {
+                const off = i * size;
+                if (cg.inFloat(ty)) if (cg.xmmOf(data.bin_op.lhs)) |x| {
+                    const d = cg.destXmm(inst);
+                    try cg.e.pshuf(.d, d, .{ .reg = x }, switch (cg.sseType(ty).?) {
+                        .f32 => @intCast(off / 4 * 0b01_01_01_01),
+                        .f64 => if (off == 0) 0b01_00_01_00 else 0b11_10_11_10,
+                    });
+                    return cg.setXmm(inst, ty, d);
+                };
+                return cg.loadResult(inst, ty, offsetMem(try cg.memOf(data.bin_op.lhs), off));
+            };
+            var src = try cg.memOf(data.bin_op.lhs);
+            const in_regs = !packed_bool and cg.passInRegs(ty);
+            // An array in the frame is indexed there.
+            if (!in_regs or !std.meta.eql(src.base, .{ .reg = .rbp })) {
+                try cg.e.lea(.qword, .r10, src);
+                src = Mem.at(.r10, 0);
+            }
+            if (in_regs) {
+                src.index = .{ .reg = try cg.regOf(data.bin_op.rhs, .rcx), .scale = switch (size) {
+                    1 => .@"1",
+                    2 => .@"2",
+                    4 => .@"4",
+                    else => .@"8",
+                } };
+                return cg.loadResult(inst, ty, src);
+            }
             try cg.load(.rcx, data.bin_op.rhs);
-            if (ip.keyTag(cg.typeOf(data.bin_op.lhs)) == .vector_type and ty == .bool_type) {
-                // Bit-packed bool vector: bit rcx % 8 of byte rcx / 8.
+            if (packed_bool) {
+                // Bit rcx % 8 of byte rcx / 8.
                 try cg.e.mov(.qword, .{ .reg = .rax }, .{ .reg = .rcx });
                 try cg.e.shift(.shr, .qword, .{ .reg = .rax }, 3);
                 try cg.e.alu(.add, .qword, .{ .reg = .r10 }, .{ .reg = .rax });
@@ -5599,9 +5627,10 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 try cg.e.alu(.@"and", .dword, .{ .reg = .rcx }, .{ .imm = 7 });
                 try cg.e.shift(.shr, .dword, .{ .reg = .rax }, null);
                 try cg.e.alu(.@"and", .dword, .{ .reg = .rax }, .{ .imm = 1 });
-                return cg.storeReg(dst, .rax, 1);
+                return cg.setResult(inst, ty, .rax);
             }
             try cg.scaleAdd(.r10, .rcx, size);
+            const dst = try cg.resultMem(inst, ty) orelse return;
             try cg.copyLoaded(dst, Mem.at(.r10, 0), ty);
         },
         .slice_ptr, .slice_len => {

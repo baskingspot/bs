@@ -3354,12 +3354,29 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
         },
         .array_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
-            const dst = try cg.resultMem(inst, ty) orelse return;
             const size = Type.abiSize(ip, ty);
+            const packed_bool = ty == .bool_type and ip.keyTag(cg.typeOf(data.bin_op.lhs)) == .vector_type;
+            // A constant index needs no address, nor for a float the vector
+            // in memory. One out of bounds is in code that never runs.
+            if (!packed_bool and cg.passInRegs(ty)) if (data.bin_op.rhs.toInterned()) |v| if (ip.intValue(u31, v)) |i| if (i * size < Type.abiSize(ip, cg.typeOf(data.bin_op.lhs))) {
+                if (size >= 4 and cg.isFloat(ty)) if (data.bin_op.lhs.toIndex()) |x| switch (cg.homes[@backingInt(x)]) {
+                    .vreg => |n| {
+                        const d = cg.fpResult(inst, .v0);
+                        try vector.lane0(cg, d, n, @intCast(i), size);
+                        return cg.setFpResult(inst, ty, d);
+                    },
+                    else => {},
+                };
+                const src = (try cg.memOf(data.bin_op.lhs)).plus(i * size);
+                const d = cg.resultReg(inst, .x9);
+                try cg.loadMem(d, src, ty);
+                return cg.setResult(inst, ty, d);
+            };
+            const dst = try cg.resultMem(inst, ty) orelse return;
             try cg.addrTo(.x12, try cg.memOf(data.bin_op.lhs));
             try cg.load(.x10, data.bin_op.rhs);
-            if (ip.keyTag(cg.typeOf(data.bin_op.lhs)) == .vector_type and ty == .bool_type) {
-                // Bit-packed bool vector: bit x10 % 8 of byte x10 / 8.
+            if (packed_bool) {
+                // Bit x10 % 8 of byte x10 / 8.
                 try cg.e.addSub(.add, .x, .x12, .x12, .{ .reg = .{ .reg = .x10, .shift = .lsr, .amount = 3 } });
                 try cg.e.ldr(.byte, .x9, .at(.x12, 0));
                 try cg.e.logic(.@"and", .x, .x10, .x10, .{ .imm = 7 });

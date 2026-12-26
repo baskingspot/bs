@@ -7228,3 +7228,27 @@ pub const case_5800 = .{ struct {
         return hundreds(4200) + hundreds(4201) + @sizeOf(known);
     }
 }.start, 46 };
+
+pub const case_6400 = .{ struct {
+    // Every lane differs, and `1e8 + 1 - 1e8 + 1` is 1 only from left to
+    // right in f32.
+    fn lanes(a: @Vector(4, f32), b: @Vector(2, f64), c: @Vector(16, i8), d: @Vector(8, u16)) u8 {
+        const s = a + a;
+        if (s[0] != 2e8 or s[1] != 2 or s[2] != -2e8 or s[3] != 2) return 1;
+        const t = b * b;
+        if (t[0] != 4 or t[1] != 9) return 2;
+        const u = c +% c;
+        if (u[0] != -2 or u[7] != 126 or u[15] != -128) return 3;
+        const v = d +% d;
+        if (v[0] != 65534 or v[5] != 10 or v[7] != 0) return 4;
+        if (@reduce(.Add, a) != 1) return 5;
+        if (@reduce(.Mul, b) != -6) return 6;
+        return 42;
+    }
+    pub fn run() u8 {
+        var c: @Vector(16, i8) = @splat(-1);
+        c[7] = 63;
+        c[15] = 64;
+        return lanes(.{ 1e8, 1, -1e8, 1 }, .{ 2, -3 }, c, .{ 32767, 0, 0, 0, 0, 5, 0, 32768 });
+    }
+}.run, 42 };
