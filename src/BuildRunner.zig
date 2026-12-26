@@ -88,10 +88,14 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     // The runner is a child, not bs's replacement, so that bs reports the
     // steps that went to upstream zig after it (`reportHandoffs`).
     const handoffs = try startHandoffs(arena, io, env, global);
+    Signals.catchAll();
     var child = std.process.spawn(io, .{ .argv = argv.items, .environ_map = env }) catch |err|
         diag.fatal("failed to spawn build runner {s}: {t}", .{ runner_path, err });
+    Signals.start(child.id.?);
     const term = child.wait(io) catch |err| diag.fatal("failed to wait build runner {s}: {t}", .{ runner_path, err });
+    Signals.runner.store(0, .monotonic);
     reportHandoffs(arena, io, handoffs);
+    Signals.end();
     // As upstream's `zig build` reports its runner's end.
     const cmd = try std.mem.join(arena, " ", argv.items);
     switch (term) {
@@ -101,6 +105,47 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         .unknown => diag.fatal("the following build command crashed:\n{s}", .{cmd}),
     }
 }
+
+/// A signal that asks `bs build` to end goes to the runner, which would
+/// otherwise build on; bs then ends by the same signal. (On a terminal's
+/// Ctrl-C the runner gets one from the terminal, too.)
+const Signals = struct {
+    const posix = std.posix;
+    const forwarded = [_]posix.SIG{ .HUP, .INT, .QUIT, .TERM };
+
+    var runner: std.atomic.Value(posix.pid_t) = .init(0);
+    var received: std.atomic.Value(u32) = .init(0);
+
+    fn catchAll() void {
+        for (forwarded) |sig| {
+            var old: posix.Sigaction = undefined;
+            posix.sigaction(sig, &.{ .handler = .{ .handler = forward }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART }, &old);
+            // As under nohup; the runner ignores it too.
+            if (old.handler.handler == posix.SIG.IGN) posix.sigaction(sig, &old, null);
+        }
+    }
+
+    fn forward(sig: posix.SIG) callconv(.c) void {
+        received.store(@backingInt(sig), .seq_cst);
+        const pid = runner.load(.seq_cst);
+        if (pid != 0) _ = posix.system.kill(pid, sig);
+    }
+
+    /// The runner runs: it gets what came while it was spawned.
+    fn start(pid: posix.pid_t) void {
+        runner.store(pid, .seq_cst);
+        const sig = received.load(.seq_cst);
+        if (sig != 0) _ = posix.system.kill(pid, @fromBackingInt(sig));
+    }
+
+    /// Ends bs by the signal it got, if any.
+    fn end() void {
+        const sig = received.load(.seq_cst);
+        if (sig == 0) return;
+        posix.sigaction(@fromBackingInt(sig), &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        posix.raise(@fromBackingInt(sig)) catch {}; // ziglint-ignore: Z026 -- bs then exits as the runner did
+    }
+};
 
 /// The environment variable that names the directory where a compile step
 /// that went to upstream zig (`main.handToZig`) leaves its name.

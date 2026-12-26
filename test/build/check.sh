@@ -104,3 +104,19 @@ for _ in full edit; do
     [ "$code" = 12 ] || fail "Zig's init entry runs before C's"
     echo 'int added;' >>"$work/init.c"
 done
+
+# A signal that ends `bs build` ends the runner too, here a script in its
+# place, and bs by that signal.
+cat >"$work/runner" <<'EOF'
+#!/bin/sh
+echo $$ >"$PIDFILE"
+exec sleep 60
+EOF
+chmod +x "$work/runner"
+PIDFILE=$work/pid BS_BUILD_RUNNER=$work/runner "$bs" build &
+until [ -s "$work/pid" ]; do sleep 0.01; done
+kill -TERM $!
+code=0
+wait $! || code=$?
+[ "$code" = 143 ] || fail "bs build ends by SIGTERM, not with $code"
+if kill "$(cat "$work/pid")" 2>/dev/null; then fail "the build runner outlives bs build"; fi
