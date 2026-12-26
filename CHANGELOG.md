@@ -19,6 +19,7 @@ Changes a user of bs notices, newest first, in the
 - C and assembly objects with a `.note.*` section that code or debug info refers to link, and the program keeps the section. bs dropped it and stopped at `link failed: UndefinedSymbol`, as with the dlopen notes that systemd's and SDL's headers define.
 - Objects link whose symbols lie outside their section (`.set end, start + 64`), and whose mergeable sections have a C identifier for a name or no entry size.
 - A damaged object or archive member is an error that names it. Some crashed bs or kept it running without end, and some linked without the damaged parts. An object with REL or CREL relocations (`-Wa,--crel`) is an error too, where bs left its relocations out.
+- Link errors no longer claim to be at line 1 of the root file. `undefined symbol` is at the `extern` declaration of the symbol, and an error that no Zig code causes, such as a symbol two C files define, has no location. An undefined symbol that an object refers to has the code `undefined-symbol`, as others have.
 
 ## [0.2.2] - 2026-12-25
 

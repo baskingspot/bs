@@ -1211,11 +1211,11 @@ pub fn sync(emit: *Emit, zcu: *Zcu) !void {
         for ([2][]const CSource.Object{ result.objects, result.runtime_objects }) |list| for (list) |o| in.addObject(o.path, o.bytes) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // As `convertInputs` reports the inputs' problems.
-            else => try zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{try emit.allocator().print("unable to link '{s}': {t}", .{ o.path, err })}),
+            else => try emit.linkError(null, "{s}", .{try emit.allocator().print("unable to link '{s}': {t}", .{ o.path, err })}),
         };
         for ((try b.wait()).archives) |a| in.addArchive(a.path, a.bytes, true) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
-            else => try zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{try emit.allocator().print("unable to link '{s}': {t}", .{ a.path, err })}),
+            else => try emit.linkError(null, "{s}", .{try emit.allocator().print("unable to link '{s}': {t}", .{ a.path, err })}),
         };
     }
     if (emit.inputs) |in| switch (in) {
@@ -1379,7 +1379,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
     const converted = try in.convert(InputResolver{ .emit = emit });
     // Zig's own array entries are ordered with the objects'.
     for (converted.places) |p| try emit.link_sections.put(emit.gpa, p.key, .{ .name = p.name, .path = "", .inst = 0, .zig = false });
-    for (in.errors.items) |msg| try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{msg});
+    for (in.errors.items) |msg| try emit.inputError(msg);
     if (in.errors.items.len != 0) return false;
     emit.owner = .input;
     defer emit.owner = .link;
@@ -1411,7 +1411,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
                 if (std.mem.eql(u8, node, version)) break @intCast(i);
             } else 0 else 0;
             if (x.version == 0) {
-                try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "symbol '{s}@{s}' names a version that no version script defines", .{ x.name, bound });
+                try emit.linkError(null, "symbol '{s}@{s}' names a version that no version script defines", .{ x.name, bound });
                 return false;
             }
             // A version that is not the default is hidden from references
@@ -1428,7 +1428,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
 /// no shared libraries to copy data from.
 fn convertMachOInputs(emit: *Emit, in: *MachOInput) !bool {
     const converted = try in.convert(InputResolver{ .emit = emit });
-    for (in.errors.items) |msg| try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{msg});
+    for (in.errors.items) |msg| try emit.inputError(msg);
     if (in.errors.items.len != 0) return false;
     emit.owner = .input;
     defer emit.owner = .link;
@@ -1656,23 +1656,31 @@ pub fn exportsView(emit: *const Emit) ExportsView {
 
 /// `Zcu.addError`, from CodeGen: a worker keeps the error for the merge.
 pub fn addError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, comptime fmt: []const u8, args: anytype) !void {
-    if (!emit.is_worker) {
-        const zcu = emit.zcu;
-        return zcu.errors.append(zcu.gpa, .{
-            .file = file_index,
-            .span = span,
-            .msg = try zcu.arena.allocator().print(fmt, args),
-            .code = comptime Diag.formatCode(fmt),
-            .codegen = true,
-        });
-    }
-    try emit.codegen_errors.append(emit.gpa, .{
-        .file = file_index,
-        .span = span,
-        .msg = try emit.allocator().print(fmt, args),
-        .code = comptime Diag.formatCode(fmt),
-        .codegen = true,
-    });
+    return emit.appendError(.{ .file = file_index, .span = span, .msg = undefined }, fmt, args);
+}
+
+/// Reports an error of the link, which is at no place in the source, or at
+/// the `extern` declaration of `symbol` if the user's files have one.
+fn linkError(emit: *Emit, symbol: ?[]const u8, comptime fmt: []const u8, args: anytype) !void {
+    return emit.appendError(.{ .file = 0, .span = .{ .start = 0, .end = 0, .main = 0 }, .msg = undefined, .no_loc = true, .symbol = symbol }, fmt, args);
+}
+
+/// Reports an error of the objects and archives the link reads.
+fn inputError(emit: *Emit, msg: []const u8) !void {
+    if (std.mem.cutPrefix(u8, msg, "undefined symbol: ")) |rest| return emit.linkError(null, "undefined symbol: {s}", .{rest});
+    return emit.linkError(null, "{s}", .{msg});
+}
+
+/// Adds `err` with its message, and the code of the message's format.
+fn appendError(emit: *Emit, err: Zcu.ErrorMsg, comptime fmt: []const u8, args: anytype) !void {
+    const zcu = emit.zcu;
+    const arena = if (emit.is_worker) emit.allocator() else zcu.arena.allocator();
+    var e = err;
+    e.msg = try arena.print(fmt, args);
+    e.code = comptime Diag.formatCode(fmt);
+    e.codegen = true;
+    if (e.symbol) |name| e.symbol = try arena.dupe(u8, name);
+    if (emit.is_worker) try emit.codegen_errors.append(emit.gpa, e) else try zcu.errors.append(zcu.gpa, e);
 }
 
 /// `BS_BENCH_CODEGEN=n`: generates every function captured during
@@ -1769,7 +1777,7 @@ pub fn finish(emit: *Emit) !bool {
     };
     emit.entry = entry;
     if (entry == null and !emit.obj) {
-        try zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "bs requires the root file to export '{s}' (std.start is not supported yet)", .{entry_name});
+        try emit.linkError(null, "undefined entry point: {s}, which no `export` defines", .{entry_name});
         return false;
     }
 
@@ -1818,7 +1826,7 @@ fn orderSections(emit: *Emit) !bool {
     const o = Sections.order(arena, input, &emit.link_sections, emit.pic != .none or emit.glibc != null, &mixed) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.MixedSection => {
-            try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "section '{s}' holds both functions and data, or thread-local and other data, which bs does not link", .{mixed});
+            try emit.linkError(null, "section '{s}' holds both functions and data, or thread-local and other data, which bs does not link", .{mixed});
             return false;
         },
     };
@@ -2451,9 +2459,9 @@ pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
         return .{ .key = try emit.contentAtom(8, &zeros, &.{imp}, &.{.init(0, kind, 0, 0)}), .local = false, .slot = true };
     }
     if (emit.shared)
-        try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "bs does not import thread-local symbols into shared objects yet: {s}", .{name})
+        try emit.linkError(null, "bs does not import thread-local symbols into shared objects yet: {s}", .{name})
     else
-        try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "undefined symbol: {s}", .{name});
+        try emit.linkError(name, "undefined symbol: {s}", .{name});
     return error.CodegenFail;
 }
 
@@ -2472,10 +2480,10 @@ pub fn pcrelTarget(emit: *Emit, name: []const u8, weak: bool) !?SymbolKey {
     if (try emit.userExport(name) orelse try emit.rtExport(name)) |key| return key;
     if (weak) return null;
     if (emit.libraryDefines(name)) {
-        try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "PC-relative reference to imported symbol {s}, which a shared library defines; reach it through an extern slot (drop '.relocation = .pcrel')", .{name});
+        try emit.linkError(null, "PC-relative reference to imported symbol {s}, which a shared library defines; reach it through an extern slot (drop '.relocation = .pcrel')", .{name});
         return error.CodegenFail;
     }
-    try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "undefined symbol: {s}", .{name});
+    try emit.linkError(name, "undefined symbol: {s}", .{name});
     return error.CodegenFail;
 }
 
@@ -2523,7 +2531,6 @@ fn findExports(emit: *Emit) !void {
 /// that is not exported is imported. Returns false after reporting an
 /// undefined strong symbol.
 fn lowerExternSlots(emit: *Emit) !bool {
-    const zcu = emit.zcu;
     const arena = emit.allocator();
     var ok = true;
     // By name, not in the order units requested them, which a replay
@@ -2539,7 +2546,7 @@ fn lowerExternSlots(emit: *Emit) !bool {
         const name, const off = parseExternSlot(slot);
         const target = try emit.externTarget(name, weak);
         if (target == null and !weak) {
-            try zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "undefined symbol: {s}", .{name});
+            try emit.linkError(name, "undefined symbol: {s}", .{name});
             ok = false;
             continue;
         }
@@ -2620,7 +2627,7 @@ pub fn externDataTarget(emit: *Emit, name: []const u8) !ExternTarget {
         return .{ .key = externSlotKey(name) };
     }
     return try emit.externTarget(name, false) orelse {
-        try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "undefined symbol: {s}", .{name});
+        try emit.linkError(name, "undefined symbol: {s}", .{name});
         return error.CodegenFail;
     };
 }

@@ -769,13 +769,13 @@ test "link errors" {
     const arena = pool.allocator();
     // One error names every object that refers to a symbol.
     const undefined_in_objects = try link(arena, "extern fn undef1(c_int) c_int;\nextern fn undef2(c_int) c_int;\npub fn main() u8 {\n    return @intCast(undef1(1) + undef2(2));\n}\n", &.{ object("undef1.o", cases.undef1), object("undef2.o", cases.undef2) });
-    try testing.expectStringStartsWith(undefined_in_objects.errors, "main.zig:1:1: error[compile-error]: undefined symbol: nope (referenced by undef1.o, undef2.o)\n");
+    try testing.expectStringStartsWith(undefined_in_objects.errors, "error[undefined-symbol]: undefined symbol: nope (referenced by undef1.o, undef2.o)\n");
     // A static image has no loader to call the resolver.
     const ifunc = try link(arena, "extern fn c_pick(c_int) c_int;\npub fn main() u8 {\n    return @intCast(c_pick(1));\n}\n", &.{object("ifunc.o", cases.ifunc)});
-    try testing.expectStringStartsWith(ifunc.errors, "main.zig:1:1: error[compile-error]: ifunc.o: bs links GNU indirect functions ");
+    try testing.expectStringStartsWith(ifunc.errors, "error[compile-error]: ifunc.o: bs links GNU indirect functions ");
     // A discarded load still links what it reads, as upstream's Debug code.
     const dead_load = try link(arena, "extern var nope: u8;\nvar p: *u8 = &nope;\npub fn main() void {\n    _ = p.*;\n}\n", &.{});
-    try testing.expect(std.mem.find(u8, dead_load.errors, "undefined symbol: nope") != null);
+    try testing.expectStringStartsWith(dead_load.errors, "main.zig:1:12: error[undefined-symbol]: undefined symbol: nope\n");
 }
 
 test {

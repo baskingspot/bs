@@ -2424,6 +2424,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "unbounded for loop", .@"unbounded-for" },
     .{ "use of undeclared identifier '{s}'", .undeclared },
     .{ "undefined symbol: {s}", .@"undefined-symbol" },
+    .{ "undefined entry point: {s}, which no `export` defines", .@"undefined-symbol" },
     .{ "symbol '{s}@{s}' names a version that no version script defines", .@"version-script" },
     .{ "PC-relative reference to imported symbol {s}, which a shared library defines; reach it through an extern slot (drop '.relocation = .pcrel')", .@"undefined-symbol" },
     .{ "cannot dereference slice with undefined length", .@"undefined-value" },
@@ -2707,7 +2708,7 @@ test "every AstGen error format has a code" {
 
 test "every Sema, linker and backend error format has a code" {
     const gpa = testing.allocator;
-    // The first string literal of every `.fail(` and `.addError(` call is
+    // The first string literal of every `.fail(`, `.addError(` and `.linkError(` call is
     // an error's format string (`failCode` and `addErrorCode` name theirs).
     var checked: usize = 0;
     var missing: usize = 0;
@@ -2725,7 +2726,7 @@ test "every Sema, linker and backend error format has a code" {
         for (toks[0 .. toks.len - 2], 0..) |t, i| {
             if (t.tag != .period or toks[i + 1].tag != .identifier or toks[i + 2].tag != .l_paren) continue;
             const callee = src[toks[i + 1].loc.start..toks[i + 1].loc.end];
-            if (!std.mem.eql(u8, callee, "fail") and !std.mem.eql(u8, callee, "addError")) continue;
+            if (!std.mem.eql(u8, callee, "fail") and !std.mem.eql(u8, callee, "addError") and !std.mem.eql(u8, callee, "linkError")) continue;
             var depth: usize = 0;
             const fmt_tok = for (toks[i + 2 ..]) |a| switch (a.tag) {
                 .l_paren, .l_brace, .l_bracket => depth += 1,

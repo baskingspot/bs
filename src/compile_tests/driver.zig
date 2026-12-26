@@ -57,7 +57,7 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
                 for ([_]Step{
                     // Only a check may leave a symbol undefined, and the build after
                     // it must not take the check's word for it.
-                    .{ .lib = "extern fn missing() u8; pub fn value() u8 { return missing(); }", .message = if (only_check) null else "undefined symbol: missing", .at = "app.zig" },
+                    .{ .lib = "extern fn missing() u8; pub fn value() u8 { return missing(); }", .message = if (only_check) null else "undefined symbol: missing" },
                     // The next edit removes the only use of compiler_rt's fmod.
                     .{ .lib = divide, .exit = 42 },
                     .{ .lib = divide, .exit = 42, .hit = true },

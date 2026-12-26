@@ -578,6 +578,9 @@ pub const ErrorMsg = struct {
     /// Rendered without a location (a dependency loop's); `file` and
     /// `span` only sort it.
     no_loc: bool = false,
+    /// With `no_loc`: a symbol that nothing defines, whose `extern`
+    /// declaration is the location if the user's files have one.
+    symbol: ?[]const u8 = null,
     /// Reported by code generation (`Emit.addError`), which reports an
     /// error in inline assembly once for each function the inliner copied
     /// it into; `diagnostics` keeps one.
@@ -965,10 +968,38 @@ pub fn diagnostics(zcu: *const Zcu, arena: Allocator, paths: diag.Paths) ![]diag
             const fix = try paths.fix(arena, zcu.file(fix_file).display_path, try zcu.fe.source(@fromBackingInt(fix_file)), f) orelse break :fixes &.{};
             break :fixes try arena.dupe(diag.Fix, &.{fix});
         } else &.{};
-        try out.append(arena, .{ .code = e.code, .loc = if (e.no_loc) null else try zcu.diagLocIn(arena, paths, e.file, e.embed, e.span), .msg = e.msg, .notes = notes.items, .refs = try zcu.referenceTrace(arena, paths, e.unit), .candidates = e.candidates, .hint = e.hint, .fixes = fixes });
+        try out.append(arena, .{ .code = e.code, .loc = if (e.symbol) |name| try zcu.externLoc(arena, paths, name) else if (e.no_loc) null else try zcu.diagLocIn(arena, paths, e.file, e.embed, e.span), .msg = e.msg, .notes = notes.items, .refs = try zcu.referenceTrace(arena, paths, e.unit), .candidates = e.candidates, .hint = e.hint, .fixes = fixes });
     }
     if (zcu.compile_logs.items.len != 0) try zcu.compileLogDiagnostics(arena, paths, &out);
     return out.items;
+}
+
+/// Where the user's files declare the symbol `name` with `extern`: the name
+/// in the first such declaration. The files are searched rather than the
+/// declarations analyzed, which are fewer in an edit build.
+fn externLoc(zcu: *const Zcu, arena: Allocator, paths: diag.Paths, name: []const u8) !?diag.Loc {
+    for (0..zcu.fe.files.items.len) |i| {
+        _, const in_lib = try paths.display(arena, zcu.file(@intCast(i)).display_path);
+        if (in_lib or std.mem.find(u8, try zcu.fe.source(@fromBackingInt(@intCast(i))), name) == null) continue;
+        const tree = try zcu.fe.tree(@fromBackingInt(@intCast(i)));
+        const tags = tree.tokens.items(.tag);
+        for (tags, 0..) |tag, t| {
+            if (tag != .identifier or t < 2) continue;
+            const token = tree.tokenSlice(@intCast(t));
+            if (!std.mem.eql(u8, if (token[0] == '@') token[2 .. token.len - 1] else token, name)) continue;
+            switch (tags[t - 1]) {
+                .keyword_fn, .keyword_var, .keyword_const => {},
+                else => continue,
+            }
+            var k = t - 2;
+            if (tags[k] == .keyword_threadlocal and k > 0) k -= 1;
+            if (tags[k] == .string_literal and k > 0) k -= 1;
+            if (tags[k] != .keyword_extern) continue;
+            const loc = try zcu.diagLoc(arena, paths, @intCast(i), tree.tokenToSpan(@intCast(t)));
+            return loc;
+        }
+    }
+    return null;
 }
 
 /// For error `e` raised in std inside a generic function that the user's
