@@ -2885,25 +2885,23 @@ replaces itself with the program (execve, as upstream does) with the
 arguments after `--` and `ZIG_EXE` set: exit status and signals are the
 program's own.
 
-### Position-independent code and shared libraries (milestone 8; designed and built 2026-11-03)
+### Position-independent code and shared libraries
 
-Scope: x86_64-linux (aarch64-linux at the end of this section). `build-obj -fPIC`/`-fPIE` and `build-lib -fPIC`
-(archives) produce objects that link into PIEs and shared objects with
-upstream zig, `cc` and `ld`; `build-lib -dynamic` produces a shared
-object that a C program and an upstream-built program load. `build-exe`
-stays static and non-PIE whatever `-fPIE` says (decided 2026-11-03,
-above), so bs's own executable link sees none of this.
+`build-obj -fPIC`/`-fPIE` and `build-lib -fPIC` (archives) produce
+objects that link into PIEs and shared objects with upstream zig, `cc`
+and `ld`. `build-lib -dynamic` produces a shared object that a C program
+and an upstream-built program load. An executable stays non-PIE whatever
+`-fPIE` says, so bs's own executable link sees none of this.
 
-**What is position-dependent today** (surveyed 2026-11-03):
+**What is position-dependent:**
 - Code reaches every symbol RIP-relative (`x86_64_pc32`). No code atom
-  has an absolute relocation: `Encoder.movAbsSym` is used only by linker
-  tests, and inline assembly has no symbol operands.
+  has an absolute relocation, except those of C inputs.
 - An `extern` is read from an 8-byte slot (`Emit.lowerExternSlots`: a
   .rodata atom holding an `x86_64_abs64` to the definition, or in an
-  object to an import). The slots are bs's GOT already: code loads a
+  object to an import). The slots are bs's GOT: code loads a
   slot RIP-relative and calls through it, so no PLT is needed for them.
   An executable's or shared object's .symtab does not list a slot
-  (`extern.<name>`, since 2026-11-14), as upstream has none and lists
+  (`extern.<name>`), as upstream has none and lists
   only the symbol; an object's lists it, as its relocations name it.
 - Imports are the only symbols another module can preempt. Every
   reference from Zig code to Zig code, exported functions and variables
@@ -2913,23 +2911,23 @@ above), so bs's own executable link sees none of this.
   reaches only `extern` functions through the PLT. bs does the same, so
   exports need no GOT entries and cannot be interposed from inside.
 - Data pointers are `x86_64_abs64` in .rodata and .data atoms.
-- Thread-locals use local-exec (`x86_64_tpoff32`) only.
 
-So making code position-independent is a matter of thread-locals and of
+So position-independent code differs only in its thread-locals and in
 where data with absolute relocations goes. Everything else is the
 linkers'.
 
-**Modes.** As upstream (checked with `--show-builtin`): `-fPIC` on
+**Modes.** As upstream: `-fPIC` on
 `build-obj`/`build-lib` sets `position_independent_code`; `-fPIE` on
 `build-obj` sets both it and `position_independent_executable`;
-`build-lib -dynamic` forces PIC and sets `link_mode = .dynamic`. Below,
+`build-lib -dynamic` forces PIC and sets `link_mode = .dynamic`. An
+object or library that links glibc is PIC too. Below,
 *pic* means position-independent code that may end up in a shared
 object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
 
-**Thread-locals in code** (CodeGen and Encoder; the only change in code):
-- Not pic, or pie: local-exec, as today. An executable's thread-locals
-  are in its static TLS block, so `-fPIE` keeps `TPOFF32`, as `gcc
-  -fPIE` does for variables the object defines.
+**Thread-locals in code:**
+- Not pic, or pie: local-exec (`x86_64_tpoff32`). An executable's
+  thread-locals are in its static TLS block, so `-fPIE` keeps `TPOFF32`,
+  as `gcc -fPIE` does for variables the object defines.
 - pic: local-dynamic, upstream's sequence for pic code,
   `lea rdi, [rip + x@tlsld]; call __tls_get_addr@plt; lea dst, [rax +
   x@dtpoff]`. It is the canonical form linkers relax to local-exec
@@ -2937,10 +2935,7 @@ object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
   A thread-local the compilation defines (its own, or an export that an
   `extern threadlocal` names) always uses these two models.
 - Thread-local externs (`extern threadlocal var`, `@extern` with
-  `.is_thread_local`; IR `extern_tls`, built 2026-11-03). Before, Sema
-  rejected the `@extern` form, but lowered `extern threadlocal var` to
-  an ordinary extern, so code reached the variable's initial image
-  instead of the thread's copy. Now the name resolves to the
+  `.is_thread_local`; IR `extern_tls`). The name resolves to the
   compilation's export, as above, or in an object to an import of type
   STT_TLS, reached by the model the final link needs: local-exec
   (TPOFF32) in a non-pic object, which needs an executable, as upstream's
@@ -2948,11 +2943,11 @@ object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
   x@gottpoff]`, R_X86_64_GOTTPOFF); general-dynamic in a pic object
   (`data16 lea rdi, [rip + x@tlsgd]; data16 data16 rex.W call
   __tls_get_addr@plt`, R_X86_64_TLSGD, the padded 16 bytes linkers
-  relax), a call like local-dynamic's. Weak thread-local externs stay
-  `[unsupported]`, and so do imports into bs's shared objects, which
+  relax), a call like local-dynamic's. bs refuses weak thread-local
+  externs, and imports of thread-locals into its shared objects, which
   would need a GOT pair with DTPMOD64/DTPOFF64 against the symbol.
-  In an executable with object, archive or C inputs (`Emit.has_inputs`,
-  built 2026-11-04), a name no export has binds to an input object's
+- In an executable with object, archive or C inputs (`Emit.has_inputs`),
+  a name no export has binds to an input object's
   definition, as a constant's address of extern data does: the code
   relocates to `externAddrKey(name)` (local-exec), and the unit requests
   the name's slot, which the link binds and aliases (archive pulls,
@@ -2961,11 +2956,9 @@ object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
   library defines as a thread-local is imported, and the code reads its
   offset initial-exec from the same slot C objects use (`mov dst, fs:0;
   add dst, [rip + slot]`, `Encoder.leaThreadLocalSlot`).
-- The sequence is a call: in pic mode `CodeGen.clobbers` returns true for
-  `tls_ptr`, so the allocator keeps nothing in rsi, rdi, r8 or r9 across
-  it, as for calls; rax, rcx, rdx, r10 and r11 are scratch already, and no
-  value lives in an xmm register across instructions yet (when floats get
-  registers, `tls_ptr` counts as a call there too). The stack is 16-byte
+- The pic sequence is a call: `CodeGen.clobbers` returns true for
+  `tls_ptr` and `extern_tls` there, so the allocator keeps nothing in a
+  caller-saved register across them. The stack is 16-byte
   aligned at every instruction of a body (fixed frames), as calls need.
 - Rejected: TLS descriptors, which preserve every register but rax:
   upstream's new linker (`Elf2`) rejects `GOTPC32_TLSDESC`, while it
@@ -2973,33 +2966,33 @@ object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
   static executable for such links). A helper that
   saves the caller-saved registers around `__tls_get_addr`: 30 or more
   saves per access, for no gain over treating the access as a call.
-- `@extern` with `.relocation = .pcrel` (IR `extern_pcrel`, built
-  2026-11-03): `lea dst, [rip + sym]`, with no slot. std.pie reads
-  `_DYNAMIC` so (bs reports `zig_backend = .stage2_x86_64`, so std.pie
-  takes upstream's self-hosted path, not its inline assembly), in the
-  start code of a `-fPIE` object whose root has `main`: a static PIE
-  relocates itself, and the slot's own RELATIVE relocation is not yet
-  applied when it looks for `_DYNAMIC`, so reading through the slot
-  crashed. In an object the symbol, unless exported, is an import marked
-  STV_HIDDEN and reached with R_X86_64_PC32 (not PLT32), as GNU as
-  writes `.weak _DYNAMIC; .hidden _DYNAMIC; lea _DYNAMIC(%rip)`; a
-  shared object and a dynamic executable resolve `_DYNAMIC` themselves;
-  a static one resolves the name to an export or compiler_rt, and an
-  undefined weak one is null.
-  Inline assembly needs no symbol operands for this, so it has none yet.
-- Non-pic code is byte-identical to today's.
 
-**Atoms.** Two relocation kinds, appended so stored numbers stay put:
-`x86_64_tlsld` (the variable's module, R_X86_64_TLSLD: PC-relative to
+**`@extern` with `.relocation = .pcrel`** (IR `extern_pcrel`) is
+`lea dst, [rip + sym]`, with no slot. std.pie reads
+`_DYNAMIC` so (bs reports `zig_backend = .stage2_x86_64`, so std.pie
+takes upstream's self-hosted path, not its inline assembly), in the
+start code of a `-fPIE` object whose root has `main`. A static PIE
+relocates itself, and a slot's own RELATIVE relocation is not yet
+applied when it looks for `_DYNAMIC`, so it must not read through a slot.
+In an object the symbol, unless exported, is an import marked
+STV_HIDDEN and reached with R_X86_64_PC32 (not PLT32), as GNU as
+writes `.weak _DYNAMIC; .hidden _DYNAMIC; lea _DYNAMIC(%rip)`; a
+shared object and a dynamic executable resolve `_DYNAMIC` themselves;
+a static one resolves the name to an export or compiler_rt, and an
+undefined weak one is null.
+
+**Relocation kinds.** `x86_64_tlsld` (the variable's module,
+R_X86_64_TLSLD: PC-relative to
 the module's TLS GOT pair, A = -4) and `x86_64_dtpoff32` (S + A minus the
-start of the TLS segment, R_X86_64_DTPOFF32). The call names the import
+start of the TLS segment, R_X86_64_DTPOFF32) serve local-dynamic code. The
+call names the import
 `__tls_get_addr`. Thread-local externs add `x86_64_gottpoff` and
 `x86_64_tlsgd`, which only objects take (to imports); an image's link
 rejects them, and an object's image pass leaves every thread-local
 relocation to an import alone (`Elf.Options.object`), since the object's
-RELA records replace those fields. Nothing else changes: whether an atom needs dynamic
+RELA records replace those fields. Whether an atom needs dynamic
 relocations follows from its relocations, so neither `Atom.Section` nor
-the atom gains a field.
+the atom has a field for it.
 
 **Data with absolute addresses.** In a pic or pie image, a .rodata atom
 with an `x86_64_abs64` goes to
@@ -3019,37 +3012,34 @@ symbol relocation), `x86_64_tlsld` TLSLD against the variable's symbol,
 `x86_64_dtpoff32` DTPOFF32, `x86_64_gottpoff` GOTTPOFF, `x86_64_tlsgd`
 TLSGD. A pic object has no TPOFF32 and no absolute
 relocation outside .data, .data.rel.ro and the debug sections. Archives
-wrap the same object, as now. A pic object keeps each exported atom's
+wrap the same object. A pic object keeps each exported atom's
 local symbol next to the export's global one, and its relocations name
 the local symbol: a shared object's link refuses PC32 against a global
 symbol of default visibility, which could be preempted, and the object's
 code binds to its own definitions anyway.
 
-**Exports.** `Zcu.Export` gains linkage and visibility from `@export`'s
-options (an `export` declaration is strong and default). Today only the
-name is honored. Objects then bind weak exports STB_WEAK and mark hidden
+**Exports** carry the linkage and visibility of `@export`'s
+options (an `export` declaration is strong and default). Objects bind
+weak exports STB_WEAK and mark hidden
 and protected ones; a shared object leaves hidden exports out of
-`.dynsym` (0.17's `GlobalLinkage` has only strong and weak). This is a small change to
-Sema (written here, reviewed by the Sema thread).
+`.dynsym`.
 
-**Shared objects** (`build-lib -dynamic`, built 2026-11-03): `Elf.emit`
+**Shared objects** (`build-lib -dynamic`): `Elf.emit`
 with `Options.dynamic` (`ElfDynamic.Options`: exports, imports, soname).
-ET_DYN at base 0, written once like the executable;
+The output is ET_DYN at base 0, written once like the executable.
 `src/link/ElfDynamic.zig` builds the dynamic tables, which depend only on
 names, before layout, and Elf fills in the exports' values after it.
 - Layout. R: ELF header, program headers, .dynsym, .dynstr, .hash,
   .gnu.hash, .rela.dyn, .rodata, .eh_frame, .eh_frame_hdr. RX: .plt,
   .text. RW: .tdata, .tbss (no room), .data.rel.ro, .dynamic,
   .got, the end of PT_GNU_RELRO (page-aligned, so the loader protects all
-  of it), .data, .bss. Program headers: PT_PHDR, three PT_LOADs,
-  PT_DYNAMIC, PT_TLS, PT_GNU_RELRO, PT_GNU_EH_FRAME, PT_GNU_STACK. The
+  of it), .data, .bss. The
   dynamic sections' headers come after the other allocated sections',
   so `shndxOf` is unchanged.
 - `.dynsym`: the imports, undefined, GLOBAL or WEAK, in input order; then
   the exports with default or protected visibility (the atom's symbol
   type and size), ordered by GNU hash bucket. Both `.gnu.hash` and
-  `.hash`, as upstream writes them; glibc reads either (checked by hiding
-  DT_GNU_HASH: dlsym still finds every export through DT_HASH).
+  `.hash`, as upstream writes them; glibc reads either.
 - Imports: each has a GOT slot (R_X86_64_GLOB_DAT) and an 8-byte PLT stub
   (`jmp [rip + slot]`, nop) that relocations to it resolve to, so an
   `x86_64_pc32` to an import (the call to `__tls_get_addr`) calls the
@@ -3068,10 +3058,11 @@ names, before layout, and Elf fills in the exports' values after it.
   with `--version`, which also names the file
   `lib<name>.so.<major>.<minor>.<patch>`, as upstream's; `-fsoname=`,
   `-fno-soname`), HASH, GNU_HASH, SYMTAB, SYMENT, STRTAB, STRSZ, RELA,
-  RELASZ, RELAENT, FLAGS, FLAGS_1. There is no DT_NEEDED: imports resolve
+  RELASZ, RELAENT, FLAGS, FLAGS_1. A library that does not link libc has
+  no DT_NEEDED: its imports resolve
   against what the loader has already loaded (the host program, its
-  libc, and the dynamic linker's `__tls_get_addr`), as for upstream's
-  libraries that do not link libc. `_DYNAMIC`, which std.dynamic_library
+  libc, and the dynamic linker's `__tls_get_addr`), as for upstream's.
+  `_DYNAMIC`, which std.dynamic_library
   reads through a weak hidden extern, is linker-defined
   (`ElfDynamic.dynamic_key`).
 - Version scripts (`--version-script`, `link/VersionScript.zig`), as
@@ -3102,107 +3093,30 @@ names, before layout, and Elf fills in the exports' values after it.
 - Written once: layout counts each chunk's absolute relocations, a prefix
   sum gives each chunk its first .rela.dyn record, and each copy task
   writes its records while it resolves its chunk (`Link.copyDynamic`,
-  the copy loop instantiated with a comptime flag); the rest of the
+  the copy loop instantiated with a comptime flag, so the static loop
+  pays nothing for it); the rest of the
   dynamic sections are written serially.
-- `.symtab`, debug info and unwind tables are as in the executable.
-- Checked (2026-11-03): test/obj/lib.zig as bs's shared object, loaded
-  by test/obj/main.zig linked against it by upstream (`-lc -rdynamic`)
-  and by a C program with dlopen/dlsym (test/obj/dl.c), both in `zig
-  build test`; by hand, a library with thread-locals written from two
-  threads, data pointers, exported data, and an import from the host,
-  loaded by a C program linked against it, by dlopen, and by
-  `std.DynLib`. A panic in the library prints the same partial trace as
-  upstream's library (neither finds the library's unwind info).
+- `.symtab`, debug info and unwind tables are as in the executable. A
+  panic in a library prints the same partial trace as upstream's library
+  (neither finds the library's unwind info).
 
-**Objects, checked** (2026-11-03): a bs `-fPIC` object links into
-shared objects with `cc -shared`, `ld -shared` and upstream `zig
-build-lib -dynamic`, and into PIEs with `cc -pie` (which relaxes the
-local-dynamic sequences to `mov rax, fs:0`) and upstream `zig build-exe
--fPIE`, with and without `-fllvm -flld`; the same `-fPIC` archive with
-`cc -shared -Wl,--whole-archive`. Thread-locals, data pointers, exported
-data, imports and panic traces work in each. A `-fPIE` object links into
-PIEs and is refused by `cc -shared` (TPOFF32), as `gcc -fPIE` objects
-are. A `-fPIE` object whose root has `main` (std's start code and
-std.pie) links into a static PIE with upstream `zig build-exe -fPIE`,
-with its self-hosted linker and with `-fllvm -flld`, and runs. `zig
-build test` keeps the upstream PIE (with a panic trace), the upstream
-shared object and the static PIE of test/obj/args.zig. Thread-local
-externs: test/obj/tls.zig, whose thread-local test/obj/tls_main.zig
-defines, linked by upstream as a non-pic object into an executable, as
-a pie object into a PIE, and as a pic object into a shared object that
-the host loads, each checked from two threads (`zig build test`); by
-hand also with `cc -no-pie`, `cc -pie` (pie and pic objects) and `cc
--shared` with a C host's `__thread` variable. test/run/extern_tls.zig
-covers an executable's own export.
-
-**Executables do not slow down.** bs's own executable link never sees
-the new kinds, since `build-exe` is not pic. The `.data.rel.ro` decision
-and the dynamic records run only for pic and pie images. The relocation
-loop takes a comptime flag for them, so the static loop compiles as
-before. `zig build bench-link` and std's tests (compile time) must not
-move. Measured (2026-11-03, 4-core orb, ReleaseFast, against main
-b90d615): hello's and std's test binaries are byte-identical; std's test
-compile takes 7.22–7.59 s before and 7.08–7.15 s after; bench-link, best
-of six runs of 15 each, moves −8% to +8% by measurement (random targets
-+4–8%, mixed targets −8% to 0%), which is this orb's run-to-run noise:
-the static path gained one branch per chunk and one per atom.
-
-**Cache.** `-fPIC` and `-dynamic` exist only on `build-obj` and
-`build-lib`. Those commands use the cache ("Roots and output kinds"),
-but pic builds still skip it (main's `openCache`) because `Elf`'s
-numbered link has no position-independent layout yet, so no pic atom
-reaches the store. When they are cached, pic and non-pic atoms are kept
-apart by both keys: the compilation key holds the
-arguments, and the donor key gains the options that change code
-(`-fPIC`, `-dynamic`, the output kind; the cache thread adds them). The
-donor key matters because a first build replays another compilation's
+**Cache.** pic builds skip the on-disk cache (`Job.cacheable`), and with
+them objects and libraries that link libc. The manifest records no pic
+output kind, and no pic atom reaches the store. Whoever adds them must
+keep pic and non-pic atoms apart in both keys. The compilation key does,
+since it holds the arguments. The donor key must gain the options that
+change code (`-fPIC`, `-dynamic`, the output kind): a first build replays
+another compilation's
 manifest, and a differing builtin.zig turns most units red but not those
 that do not read it, whose function atoms would otherwise load from a
-non-pic donor. The manifest's output kind gains `shared`. The numbered
-link (`Elf.Symbols`, what a relink passes) takes pic and shared images
-(2026-11-04): what the key-based link finds by key comes as numbers, the
-imports' (parallel to `ElfDynamic.Options.imports`, set to their PLT
-stubs after layout), the exports' atoms' (parallel to `.exports`, found
-in one pass over the numbered atoms) and `_DYNAMIC`'s; names, flags and
-the soname still come as `ElfDynamic.Options`. The output is the same
-bytes as the key-based link's (a unit test checks a shared object with
-an import call, an import's address in data, `.data.rel.ro`,
-local-dynamic TLS and `_DYNAMIC`). The manifest and `linkFrom` side is
-the cache thread's, with `build-lib -dynamic` as its first user, then
-`-lc` executables. The new
-relocation kinds need no format bump: the store seed and the compilation
-key include the bs binary's identity, and `atoms.check` rejects unknown
-kinds.
+non-pic donor. The numbered link (`Elf.Symbols`, what a relink passes)
+already takes pic and shared images: what the key-based link finds by key
+comes as numbers, the imports' (parallel to `ElfDynamic.Options.imports`),
+the exports' atoms' (parallel to `.exports`) and `_DYNAMIC`'s. A unit
+test checks that its output has the same bytes as the key-based link's.
 
-**Checks.**
-- A bs `-fPIC` object: exported functions and data, a table of data
-  pointers, a thread-local written from two threads, an extern the host
-  defines, and a panic trace through its frames. It is linked into
-  shared objects with `cc -shared`, `ld -shared` and upstream `zig
-  build-lib -dynamic`, and into PIEs with `cc -pie` and upstream `zig
-  build-exe -fPIE`, then loaded and run. The same `-fPIC` archive is
-  linked with `cc -shared -Wl,--whole-archive`.
-- A bs shared object, loaded by a C program (`-l` at link time, and
-  `dlopen`/`dlsym`) and by an upstream-built Zig program. readelf finds
-  no TEXTREL, no relocation kinds other than the four above, and RELRO
-  covering `.data.rel.ro`, `.dynamic` and `.got`.
-- `zig build test` keeps them (test/pic, next to test/obj).
-
-**Steps.** 1: pic objects and archives (thread-locals, `.data.rel.ro`,
-PLT32, export linkage; built 2026-11-03). 2: shared objects (built
-2026-11-03). 3: `-fPIE` objects whose root has `main` (inline assembly
-symbols; not built yet: such an object fails to compile on std.pie's
-`lea _DYNAMIC(%rip)`). Ownership: this thread owns the
-encoder, the atom kinds, `Emit`'s output kinds and the linkers. The two
-CodeGen edits (`tls_ptr`'s lowering and `clobbers`) are written here and
-reviewed by the hello thread, which owns CodeGen; the Sema thread
-reviews export linkage; the cache thread is consulted on the relocation
-kinds.
-
-**aarch64-linux** (built 2026-11-05): `build-obj -fPIC`/`-fPIE`,
-`build-lib -fPIC`, `build-lib -dynamic`, and `-lc` objects and
-libraries (PIC, as on x86_64), with C sources, objects, archives and
-`-lc++`. Code already reaches every symbol PC-relative (`adrp` with an
+**aarch64-linux** has the same outputs. Code reaches every symbol
+PC-relative (`adrp` with an
 add or a load) and externs through slots, so as on x86_64 only
 thread-locals change in code (`CodeGen.linuxThreadLocal`):
 - Position-independent code calls the variable's TLS descriptor, as
@@ -3210,8 +3124,8 @@ thread-locals change in code (`CodeGen.linuxThreadLocal`):
   local-dynamic into general-dynamic): `adrp x0, desc; ldr x1, [x0,
   :lo12:desc]; add x0, x0, :lo12:desc; blr x1`, then `mrs` and an add.
   The descriptor's function preserves every register but x0 (and lr,
-  which every frame saves), so no value is disturbed: values live in
-  slots or x19-x28. In a shared object the descriptor is an atom of the
+  which every frame saves), so no value is disturbed. In a shared object
+  the descriptor is an atom of the
   image (`Emit.contentAtom` with `aarch64_tlsdesc`, R_AARCH64_TLSDESC
   with no symbol and the offset in the block as addend, in
   `.data.rel.ro`), reached with plain page relocations; a pic object
@@ -3219,7 +3133,7 @@ thread-locals change in code (`CodeGen.linuxThreadLocal`):
   objects only), which the final link relaxes or completes.
 - Other code keeps local-exec for its own thread-locals; an object
   reaches another module's initial-exec (`aarch64_gottprel_*`,
-  R_AARCH64_TLSIE_*), which non-PIC objects could not do before.
+  R_AARCH64_TLSIE_*).
 - The shared object's layout is x86_64's with the arch's relocation
   types (RELATIVE, ABS64, GLOB_DAT, TLSDESC) and 16-byte PLT stubs
   (`adrp x16; ldr x17; br x17; nop`, `ElfDynamic.pltEntry`); there is
@@ -3231,79 +3145,68 @@ thread-locals change in code (`CodeGen.linuxThreadLocal`):
   code is refused ("recompile with -fPIC"), as x86_64's; absolute addresses,
   calls and GOT loads of exports with default visibility go through the
   loader (`aarch64_abs64_sym`, as `preemptReloc`).
-- Checked under qemu (`addSharedLibrary` in build.zig): the
-  x86_64 tests' programs, linked by upstream for aarch64-linux-gnu,
-  load bs's shared objects (Zig; -lc; C sources, objects and an archive
-  with TLS descriptors, preempted by an executable; libc++, versioned)
-  and dlopen one; upstream links -fPIC and -lc objects into PIEs and a
-  -fPIC object into a shared object; and an extern thread-local works in
-  all three models. pic builds skip the cache, as on x86_64.
 
-### Object, archive and shared-library inputs (milestone 9, linker side; designed 2026-11-04, for review)
+**Tests** are in test/obj and `zig build test-link` (aarch64 under qemu,
+`addSharedLibrary` in build.zig): upstream links bs's objects into a PIE,
+a static PIE and a shared object, and C and Zig programs load bs's shared
+objects.
 
-Scope: x86_64-linux. ELF relocatable objects (`.o`) and archives (`.a`)
-become link inputs of bs's executables, objects and shared objects,
-alongside Zig's atoms. Shared libraries (`.so`) as inputs come last.
-Mach-O inputs get a design of their own later. The C thread's design
-("C interop") produces the objects (upstream `zig cc` per C source) and
+### Object, archive and shared-library inputs
+
+ELF relocatable objects (`.o`) and archives (`.a`) are link inputs of bs's
+executables and shared objects, alongside Zig's atoms; shared libraries
+(`.so`) are inputs that executables and shared objects import from. As
+upstream, an object or static library leaves archives and shared libraries
+out: an object merges its object inputs ("Relocatable links"), and a static
+library holds them as members after its own object. "Mach-O inputs" are
+their own section. "C interop" produces the objects (upstream `zig cc` per
+C source) and
 owns `-lc`, the start file and abilists. This section is what the
-linkers do with the objects. Today options.zig rejects `.o`, `.a` and `.so`
-arguments as `[unsupported]`.
+linkers do with them.
 
-**Where conversion happens.** A new `src/link/ElfInput.zig` reads an
+**Where conversion happens.** `src/link/ElfInput.zig` reads an
 object, or an archive member, mapped and zero-copy, and turns it into
 Atoms. The link stays one pass over atoms: nothing downstream knows an
-atom came from C. `Emit.finish` loads the inputs after analysis, resolves
+atom came from C. `Emit.finish` resolves
 names across Zig and the objects (below), converts, and appends the
 atoms before the link. The cache's relink does the same from the input
-paths (the cache thread owns that part; see Cache).
+paths (see Cache).
 
 **Atoms: one per allocated input section.** Code within a section
 calls its static functions with no relocation, so a section cannot be
 split, and it is the unit. Upstream's Debug C flags include
-`-fno-function-sections -fno-data-sections` (checked with
-`--verbose-cc`), so an object's `.text` is one atom holding all of the
+`-fno-function-sections -fno-data-sections`, so an object's `.text` is one
+atom holding all of the
 translation unit's functions. The atom is named after a global symbol
 at its start that covers the whole section, else after the section; an
 atom named after its section, or with no name, has no .symtab entry of
-its own (2026-11-04: `.text` and `.data` entries overlapped the
-functions and objects, and a `.data` named after its first object had
-the section's size). Every function and object
+its own, which would overlap the functions' and objects'. Every function
+and object
 symbol of the input still gets its own entry in the output's .symtab,
 which debuggers and profilers read: through a side list in
-`Elf.Options` (name, atom key, offset, size, type), not through `Atom`,
-whose format stays as it is. The key is `fromName("obj:"
+`Elf.Options` (name, atom key, offset, size, type), not through `Atom`.
+The key is `fromName("obj:"
 ++ the file's content hash ++ ":" ++ section index)`: stable across paths
-and worktrees, so the store and donors can dedup. A second object with the
+and worktrees. A second object with the
 same contents counts its hash up: it is an object of its own, whose
 constructors run too. Input sections map to
-`Atom.Section` by flags:
+`Atom.Section` by type and flags (`sectionOf`):
 - SHF_EXECINSTR → text;
 - SHF_TLS → tdata, or tbss if NOBITS;
 - NOBITS and COMMON symbols → bss (a COMMON symbol is one zero-fill atom
   of its size and alignment; the largest wins, as ld);
 - SHF_WRITE → data (`.data.rel.ro*` too: correct, if less hardened);
 - other SHF_ALLOC → rodata;
-- `.init_array*`, `.fini_array*`, `.preinit_array` → three new
-  `Atom.Section` values (appended; built, see below). They are RW
-  with `x86_64_abs64` entries, ordered by their priority suffix as ld orders them. The
-  linker defines `__init_array_start`/`__init_array_end` and the others
-  as section bounds, as for the sancov sections, and dynamic executables
-  get DT_INIT_ARRAY/DT_FINI_ARRAY and their sizes from
-  `ElfDynamic.writeDynamic`: from glibc 2.34 on, ld.so runs an
-  executable's init arrays from .dynamic, and the C thread's start file
-  passes null init and fini to `__libc_start_main`, as glibc's own crt1.o
-  does.
-- Non-allocated sections are dropped (`.comment`, `.note.*`, `.group`,
-  `.llvm_addrsig`), except `.eh_frame` and `.debug_*`, which are copied
-  (see "Unwind and debug info" below). An
+- `.init_array*`, `.fini_array*`, `.preinit_array` → sections of the same
+  name (see "Init and fini arrays" below);
+- `.eh_frame` and `.debug_*` are copied (see "Unwind and debug info"
+  below), and other non-allocated sections and notes are dropped. An
   object without `.note.GNU-stack` does not make bs's stack executable.
 
 **Symbols and resolution.** An object's global symbol is a name for
 (section atom, offset). One table maps names to definitions: Zig's
 exports, the loaded objects' globals, then archive members pulled on
-demand. It lives in Emit, next to `userExport`/`rtExport`, which already
-resolve externs by name. Rules, as ld's:
+demand. Rules, as ld's:
 - STB_GNU_UNIQUE, which GCC gives the statics of C++ templates and inline
   functions, is a global binding.
 - Two strong definitions of a name are an error that names both inputs.
@@ -3311,16 +3214,17 @@ resolve externs by name. Rules, as ld's:
   lld's.
 - A strong definition beats weak ones; among weak ones, the first in
   input order wins.
+- A name defined with default visibility but referenced as hidden is
+  hidden: the most constraining visibility wins, as lld merges it.
 - An undefined name pulls the archive member whose symbol index defines
   it, wherever the archive stands, and what that member needs in turn, so
   archive order and cycles do not matter for which members load. Where a
   member stands among the objects decides the order of constructors and
   which weak definition wins, and is upstream's (`ElfInput.pull`): at its
   archive's place in programs with Zig code and on Mach-O, after the object
-  that first needs it in C-only programs, as lld loads it (2026-12-26;
-  members came after all objects before).
-- `--force_undefined <name>` (the build API's `forceUndefinedSymbol`;
-  2026-11-05, for zig-graph-compiler) adds a name to what the link
+  that first needs it in C-only programs, as lld loads it.
+- `--force_undefined <name>` (the build API's `forceUndefinedSymbol`)
+  adds a name to what the link
   wants, in `Emit.pullInputs` and in Incremental's relink, so the member
   defining it loads, as lld's and ld64's `-u` load it. A forced name
   nothing defines is fine on ELF, as with lld, and an `undefined-symbol`
@@ -3333,7 +3237,7 @@ resolve externs by name. Rules, as ld's:
   pulls no member for it); bs follows lld, which upstream uses with
   `-fllvm -flld`.
 - Then compiler_rt, as upstream links libcompiler_rt after the inputs.
-- Then shared libraries (abilists for `-lc`, `.so` inputs in stage C),
+- Then shared libraries (`.so` inputs, then abilists for `-lc`),
   which give imports.
 - An undefined weak name is 0, but an aarch64 branch to one goes to the
   next instruction, as the ABI says and lld does: 0 may be out of its
@@ -3343,39 +3247,41 @@ resolve externs by name. Rules, as ld's:
   (`weakImport`, in `Emit.InputResolver` and Incremental's resolver), so
   a library loaded at run time such as an LD_PRELOAD one defines it;
   its absolute addresses in data stay 0, as lld resolves them
-  (test/link_input/weak_main.c; 2026-11-05). Upstream's own linker,
+  (test/link_input/weak_main.c). Upstream's own linker,
   which links programs with Zig code, imports none. A strong name still
-  undefined is the usual "undefined symbol" error, now saying which
-  input referenced it.
+  undefined is the usual "undefined symbol" error, naming the
+  input that references it.
 
 Zig externs keep their 8-byte slots. A slot's target becomes the object
-symbol's (atom key, offset), with the offset in the addend.
+symbol's (atom key, offset), with the offset in the addend. A C GOT slot is
+content-addressed by its target, not shared with the Zig extern slot of the
+same name.
 
 **Relocations.** These are the kinds that upstream's C objects carry,
 and system `cc`'s (GCC, `-fPIE` by default on Debian). Without `-lc`, upstream
 compiles C as non-PIC: extern data comes through R_X86_64_32S and
-thread-locals through TPOFF32 (checked). With `-lc` it compiles C as
+thread-locals through TPOFF32. With `-lc` it compiles C as
 `-fPIC`, because glibc requires PIC. Targets are atom keys plus addends; a reference to a section
 symbol or a local becomes (section atom, value + addend).
-- R_X86_64_64 → `x86_64_abs64`. PC32 → `x86_64_pc32`. New appended
-  kinds `x86_64_abs32` (32, checked to fit u32) and `x86_64_abs32s` (32S,
-  i32) are for non-PIE code in bs's non-PIE executables. PC64 → new
-  `x86_64_pc64`.
+- R_X86_64_64 → `x86_64_abs64`. PC32 → `x86_64_pc32`.
+  `x86_64_abs32` (32, checked to fit u32) and `x86_64_abs32s` (32S,
+  i32) are for non-PIE code in bs's non-PIE executables; pic links reject
+  them.
 - PLT32 → `x86_64_pc32` to the definition when there is one. To an
-  import, it goes to a *PLT stub atom*: an 8-byte `jmp [rip + slot]`
+  import, it goes to a *PLT stub atom*, named `<symbol>@plt` in .symtab
+  (the name tools give lld's PLT entries, so a disassembly or profile
+  shows `call <printf@plt>`): an 8-byte `jmp [rip + slot]`
   (text, content-addressed by the import's slot key) whose pc32 targets
-  the import's extern slot. PLT stubs are then ordinary atoms, and the
-  executable needs no linker-made PLT (the C thread's no-PLT rule holds
-  for Zig code; C calls to imports get stubs).
-- GOTPCREL, GOTPCRELX, REX_GOTPCRELX: the GOT entry is the target's
-  slot atom, the same kind of 8-byte rodata atom with an `x86_64_abs64`
-  that Zig externs use, content-addressed by (target, offset). So C and
-  Zig share one GOT entry per symbol, and an import's gets its GLOB_DAT
-  as Zig's do. When the target is defined in the image (always, except
-  imports) and the form is relaxable, ElfInput relaxes as ld does instead:
+  the import's slot. PLT stubs are then ordinary atoms, and the
+  executable needs no linker-made PLT.
+- GOTPCREL, GOTPCRELX, REX_GOTPCRELX: when the target is defined in the
+  image (always, except
+  imports) and the form is relaxable, ElfInput relaxes as ld does:
   `mov reg, [rip + x@GOTPCREL]` becomes `lea reg, [rip + x]`, and `call`
   or `jmp` through the GOT becomes `addr32 call x` or `jmp x; nop`. The
-  relocation is then `x86_64_pc32`.
+  relocation is then `x86_64_pc32`. Otherwise the GOT entry is an 8-byte
+  slot atom with an `x86_64_abs64`, content-addressed by (target, offset),
+  which the executable's link turns into R_X86_64_64 for an import.
 - TLS. In an executable every thread-local is the image's own, so
   ElfInput relaxes the canonical sequences to local-exec as ld does:
   GD's 16 bytes to `mov rax, fs:0; lea rax, [rax + x@tpoff]`; LD's
@@ -3383,7 +3289,7 @@ symbol or a local becomes (section atom, value + addend).
   `mov rax, fs:0`, with each DTPOFF32 becoming `x86_64_tpoff32` on the
   offset; IE's `mov reg, [rip + x@gottpoff]` to `mov reg, imm32`
   (`x86_64_tpoff32`); TPOFF32 as is. TLS descriptors
-  (`-mtls-dialect=gnu2`, GCC's default in nixpkgs; built 2026-11-04):
+  (`-mtls-dialect=gnu2`, GCC's default in nixpkgs):
   GOTPC32_TLSDESC's `lea rax, [rip + x@tlsdesc]` becomes `mov rax,
   imm32` (`x86_64_tpoff32`) and TLSDESC_CALL's `call [rax]` the nop
   `xchg ax, ax`, in static and dynamic executables alike;
@@ -3396,7 +3302,7 @@ symbol or a local becomes (section atom, value + addend).
   R_AARCH64_TLS_TPREL, against the symbol for an export an executable may
   preempt); the object then has DF_STATIC_TLS, as lld gives it.
 - GNU indirect functions (STT_GNU_IFUNC, from `__attribute__((ifunc))`
-  and `target_clones`; built 2026-11-04), as upstream's: each resolver
+  and `target_clones`), as upstream's: each resolver
   gets an 8-byte slot in .data whose `x86_64_irelative` relocation
   becomes R_X86_64_IRELATIVE (no symbol, addend the resolver's address),
   which the loader applies after the image's other relocations, and an
@@ -3409,9 +3315,8 @@ symbol or a local becomes (section atom, value + addend).
   or a shared library); a static executable has no startup code that
   would call the resolvers (glibc's static `apply_irel` is not linked),
   so there they are an error naming each one.
-- Thread-locals imported from shared libraries (built 2026-11-04;
-  ElfShared keeps STT_TLS symbols, and the import is STT_TLS in
-  .dynsym): initial-exec through a content-addressed 8-byte slot
+- Thread-locals an executable imports from shared libraries (the import is
+  STT_TLS in .dynsym): initial-exec through a content-addressed 8-byte slot
   (`slot`) whose `x86_64_tpoff64` relocation becomes R_X86_64_TPOFF64
   against the import, so the loader writes the offset (the slot moves
   to .data.rel.ro, as other loader-written slots). IE's `mov/add reg,
@@ -3421,15 +3326,18 @@ symbol or a local becomes (section atom, value + addend).
   executable. Upstream's own linker keeps GD (DTPMOD64/DTPOFF64) and
   TLSDESC (R_X86_64_TLSDESC) dynamic and turns IE into TPOFF64; its
   self-hosted backend miscompiles a Zig `extern threadlocal` such a
-  library defines (LLVM's IE code works). No corpus project needs this
-  yet; libstdc++'s `__once_callable` is one such variable.
-- GOTPC32/GOTOFF64 (large model), SIZE32/64 and the rest fail with an
+  library defines (LLVM's IE code works). A shared object that imports
+  one is an error.
+- Absolute symbols: a global one (`.set sym, 0x1234`) binds from every
+  object and from Zig externs, through `lookup`, so `convert` lists the
+  values of all of them.
+- PC64 in an allocated section, GOTPC32/GOTOFF64 (large model), SIZE32/64
+  and the rest fail with an
   error naming the object, section and kind.
 - Copy relocations: code that reads an import's data with PC32 or 32S
   needs them. Upstream's C flags under `-lc` (`-fPIC`) produce none, but
   GCC's `-fPIE`, Debian `cc`'s default, does: it reads `stdout` with
-  R_X86_64_PC32 and relies on a copy relocation (checked 2026-11-04; the
-  design first said it read through the GOT). bs makes them for glibc's
+  R_X86_64_PC32 and relies on a copy relocation. bs makes them for glibc's
   data objects (abilists gives their sizes): a zero-fill .bss atom of the
   object's size takes the import's key, so every reference to the import,
   Zig's extern slot included, uses the copy; the import leaves the
@@ -3491,12 +3399,60 @@ order, is kept; a section group without GRP_COMDAT is no such group. Later group
 and their symbols resolve to the kept group's by name. No "identical
 contents" check is made, as ld makes none.
 
-**Archives.** `Archive.zig` gains a reader: GNU and BSD `ar`, the `/` and
-`/SYM64/` symbol index, `//` long names. A member is parsed only when
-pulled. Thin archives are `[unsupported]`. `-l<name>` searches `-L`
-directories for `lib<name>.a` (and `.so` in stage C).
+**Archives.** `Archive.Reader` reads GNU and BSD `ar`, the `/` and
+`/SYM64/` symbol index, and `//` long names. A member is parsed only when
+pulled. Thin archives are refused. `-l<name>` finds `lib<name>.so` or
+`lib<name>.a` in the `-L` directories, and the native ones, by upstream's
+search strategies (`-search_*`, `-static`, `-dynamic`).
 
-**Unwind and debug info (stage B; built 2026-11-04).** The inputs'
+**Init and fini arrays.** `.preinit_array*`, `.init_array*` and
+`.fini_array*` sections (by type) are ordered by priority (`.init_array.<n>`
+by `n`, then the plain ones, stable, as ld's SORT_BY_INIT_PRIORITY) and laid
+out after .data.rel.ro inside RELRO. The linker defines their bounds
+(`Elf.bound_sections`); Emit resolves `__init_array_start` and the
+others to them only with inputs, so std.start's weak references stay
+null and other outputs stay byte-identical. Dynamic executables get
+DT_INIT_ARRAY, DT_FINI_ARRAY, DT_PREINIT_ARRAY and their sizes: from glibc
+2.34 on, ld.so runs an executable's init arrays from .dynamic, and bs's start
+code passes null init and fini to `__libc_start_main`, as glibc's own crt1.o
+does. As
+upstream, a static executable's std.start runs the init array and
+nothing runs the fini array; with `-lc`, ld.so runs both. `.ctors` and
+`.dtors` are an error.
+
+**The C runtimes.** With inputs, `<lib>/ubsan_rt.zig` (a module of its
+own, `Frontend.ubsan_rt`, sharing the main std and builtin) and
+compiler_rt's `ssp.zig` become roots for their exports
+(`Zcu.rootFiles`; compiler_rt's other export blocks stay unanalyzed),
+as upstream links ubsan_rt and compiler_rt for C. `zig cc`'s Debug
+objects call `__ubsan_handle_*` and `__stack_chk_fail`, which then
+resolve as Zig exports, before compiler_rt and glibc, as upstream's
+order has them. One difference: upstream builds compiler_rt with the
+trapping panic, so its `__stack_chk_fail` stops on an illegal
+instruction, where bs's, analyzed in the program, panics with
+"stack smashing detected".
+
+**Symbol tables.** In .symtab, each input function, object, thread-local
+and assembly label (STT_NOTYPE, without `.L` labels) gets an entry
+(`Elf.Options.local_symbols`: name, atom key, offset, size; type and
+section from the atom's place), except the one that names its atom.
+Entries are local, as upstream's own linker lists them in programs
+with Zig code; in a C-only program (`ElfInput.lld`), which upstream
+links with lld, the globals of default or protected visibility that
+the link keeps are STB_GLOBAL or STB_WEAK as lld lists them
+(`LocalSymbol.bind`), after every local entry (sh_info), and one at
+offset 0 replaces its atom's own symbol. An entry keeps
+its visibility in st_other (`LocalSymbol.visibility`: a global's
+merged one, a local's own), as both of upstream's linkers do, so a
+hidden global (libc_nonshared.a's `atexit`, `fstat`) is LOCAL HIDDEN;
+such a symbol never names its atom, whose own symbol has no
+visibility. In .dynsym, an import of a library's function (STT_FUNC or
+STT_GNU_IFUNC there, or not data in glibc's abilists) is STT_FUNC, as
+both of upstream's linkers write it; an import of data (glibc's
+`stderr`) is STT_OBJECT, as lld writes it; others are STT_NOTYPE, or
+STT_TLS.
+
+**Unwind and debug info.** The inputs'
 `.eh_frame` and `.debug_*` sections are not atoms: `ElfInput.convert`
 turns each into an `Elf.InputSection` (kind, bytes, relocations), and
 Elf copies them after bs's own part of each output section, in input
@@ -3507,7 +3463,8 @@ through them.
   (addresses), `offset32`/`offset64` against another input section of
   the same object (its offset in its output section: bs's part, the
   sections of that kind before it, plus the addend), `dtpoff32`/
-  `dtpoff64` for thread-locals' DWARF locations, `pc32` in .eh_frame,
+  `dtpoff64` for thread-locals' DWARF locations, `pc32` and `pc64` in
+  .eh_frame,
   and constants. A reference to what the link dropped (a later COMDAT
   copy) or to an undefined name becomes lld's tombstone: 1 in
   .debug_ranges and .debug_loc, where 0 would end a DWARF 4 list, else
@@ -3515,9 +3472,9 @@ through them.
 - `.eh_frame`: CIEs are copied as they are, not merged. An FDE whose
   section was dropped is dropped, and the CIE pointers of the FDEs after
   it shrink by the records dropped in between; without drops the section
-  is copied in place. Every FDE's initial location must be a PC32
-  relocation at offset 8 (pcrel sdata4, as GCC and Clang write on
-  x86_64), from which the linker takes the function's address for
+  is copied in place. Every FDE's initial location must be a PC-relative
+  relocation at offset 8, from which the linker takes the function's
+  address for
   .eh_frame_hdr. The input records go after bs's FDEs, before the
   terminator, and their search-table entries after bs's; with any,
   the linker gathers the whole table after the copy and sorts it, since
@@ -3534,35 +3491,23 @@ through them.
   (`-gz`, zlib or zstd) are decompressed first.
 - C++ exceptions: a CIE's personality pointer (indirect pcrel through
   the COMDAT `DW.ref.__gxx_personality_v0`) and an FDE's LSDA pointer
-  are ordinary `pc32` relocations; `.gcc_except_table` is a rodata atom
+  are ordinary PC-relative relocations; `.gcc_except_table` is a rodata atom
   like any allocated section. libunwind finds the FDEs through
-  PT_GNU_EH_FRAME as std's unwinder does. Checked by hand with a Zig
-  main, a `zig c++` object and upstream's libc++.a, libc++abi.a and
-  libunwind.a (`-lc`): a throw through three frames with a cleanup,
-  `throw 5`, a static constructor and `thread_local` with a dynamic
-  initializer give upstream's result. The C thread keeps the committed
-  test with its `-lc++`.
+  PT_GNU_EH_FRAME as std's unwinder does.
 - `__dso_handle`, which C++ passes to `__cxa_atexit`: crtbegin.o defines
   it, which bs does not link, so when nothing else does, the
   resolution (after compiler_rt, before shared libraries) defines it as
   an 8-byte rodata atom, as lld defines it; only its address in the
-  image matters. The `-lc` C object test registers an exit handler with
-  it.
-- Keyed links only, like `local_symbols`; builds with inputs do not
-  relink from the manifest.
-- Tests: the C object test (test/link_input/ub.c) checks the trace's
-  `ub.c:2:34` line and the Zig caller's frame below it; the COMDAT test's
-  assembly has FDEs, so the dropped copy's FDE is dropped; an Elf unit
-  test places a C function between two of bs's and checks the sorted
-  search table and the relocated debug sections.
+  image matters.
+- Only keyed links take input sections and `local_symbols`. A numbered
+  link rejects them.
 
-**Shared libraries as inputs (stage C; built 2026-11-04).** A `.so`
+**Shared libraries as inputs.** A `.so`
 contributes names, with their versions (`.dynsym`, `.gnu.version`,
 `.gnu.version_d`) and its DT_SONAME for DT_NEEDED, to the same
-resolution step as abilists. They become imports exactly like the C
-thread's abilists imports. No bytes come from it.
+resolution step as abilists. No bytes come from it.
 - `link/ElfShared.zig` reads an ET_DYN: each defined, global or weak,
-  default or protected, non-TLS `.dynsym` entry
+  default or protected `.dynsym` entry
   becomes a name with its version (null for the base version, so
   the import is unversioned, as ld writes zlib's), type, size and value;
   one whose version is hidden is named `name@version`, as assembly's
@@ -3573,8 +3518,8 @@ thread's abilists imports. No bytes come from it.
   the name options.zig gives (below). A linker script (`libc.so`-style text) is an error.
   compilation.zig and `loadShared` map the library unpopulated, never read it
   whole, so the parse faults in only the headers, `.dynsym`, `.dynstr`,
-  the version sections and `.dynamic`: 4.4 MB of LLVM 15's 117 MB
-  (2026-11-05; reading it whole cost 60–90 ms of a 0.3 s build).
+  the version sections and `.dynamic`: 4.4 MB of LLVM 15's 117 MB,
+  where reading it whole cost 60 to 90 ms of a 0.3 s build.
 - Resolution order: Zig exports, then objects, then compiler_rt, then
   the shared libraries in input order, then glibc (`Emit.libraryDefines`
   answers for the last two; `exportTarget`, `InputResolver.importSym`
@@ -3582,8 +3527,8 @@ thread's abilists imports. No bytes come from it.
   before that, except that the C++ runtime's archives (libc++,
   libc++abi, libunwind, libc_nonshared.a: `ElfInput.addArchive`'s
   `runtime`) supply no name a given `.so` defines, since upstream's lld
-  sees them after every input (2026-11-04: an executable took libc++'s
-  operator new and exported it over fmt's libfmt.so's). User archives
+  sees them after every input. Otherwise an executable would take libc++'s
+  operator new and export it over the one in fmt's libfmt.so. User archives
   still pull before any `.so`, whatever their order on the command
   line; lld's order would let an earlier `.so` win there too.
 - `Glibc.dynamicOptions` puts the given `.so` files that are alive in
@@ -3593,44 +3538,41 @@ thread's abilists imports. No bytes come from it.
   the loader finds glibc's definitions before the given libraries'
   (`zig build-exe -lc` lists them so even for hello world); in a program
   of C only (`Emit.lld`), which upstream links with lld, glibc's
-  libraries come after, as needed (2026-11-04: bs listed glibc's last
-  and only libc, so a library defining `getpid` won over glibc in a Zig
-  program). A library without DT_SONAME is needed by its file name if
-  `-l` found it, else by its path as given, as both linkers name it
-  (bs wrote the `-L` path, `./libx.so`, which only resolves from the
-  build's directory). Liveness is upstream's (`Object.markLive`, `SharedObject.markLive`; fixed
-  2026-11-04, when bs listed every one): a library is alive when a
+  libraries come after, as needed. A library without DT_SONAME is needed
+  by its file name if
+  `-l` found it, else by its path as given, as both linkers name it.
+- Liveness is upstream's (`Object.markLive`, `SharedObject.markLive`):
+  a library is alive when a
   strong reference resolves to it, from the compilation's imports and
   copies or from a live library's undefined symbols (`ElfShared.undefs`),
   transitively. Glibc's libraries are needed the same way: a live
-  library's strong `__tls_get_addr` needs ld-linux-x86-64.so.2 (fixed
-  2026-11-04, from fmt's shared build). Weak references from C keep no library alive, and a weak
+  library's strong `__tls_get_addr` needs ld-linux-x86-64.so.2. Weak
+  references from C keep no library alive, and a weak
   import of a library that is not alive is unversioned; a Zig `@extern`
   with weak linkage is imported strong in an executable, as upstream's
   linker binds it, and keeps its library. A library's reference to a
   name the compilation defines binds to the compilation's definition and
-  keeps no other library alive; the executable exports each of its
+  keeps no other library alive.
+- The executable exports each of its
   definitions, Zig's and its objects', that a needed library names
   (references or defines), unless hidden, as upstream's
   `SharedObject.markImportExports`, so the loader binds the library to
-  it (fixed with the liveness: bs exported none, and a library
-  calling back into the program failed at run time). glibc's libraries,
+  it and a library can call back into the program. glibc's libraries,
   which bs knows only from abilists, name nothing here. `-rdynamic`
   exports every definition, Zig's and its objects' (crt1.o's `_start`
   and `_IO_stdin_used` among them), unless hidden, as upstream's: the C
   modules a Lua interpreter loads bind to it (siv's `lua`). Upstream
   also exports ubsan_rt's weak handlers and crt1.o's `data_start`, which
   bs keeps local or leaves out.
-  `-needed-l`, which would keep a library regardless, is `[unsupported]`. Upstream's native link lists libm, libc
-  and ld-linux first; its `-target x86_64-linux-gnu` link lists them
-  last, as bs does.
+- `-needed-l` is `-l` to upstream's own ELF linker and so to bs. In a
+  program of C only it is refused, because lld would keep an unused
+  library.
 - Copy relocations: a non-PIC or PIE C object reading `.so` data gets a
   copy like glibc's `stdout`, sized from the `.so`'s symbol; the
   library's other names at that address (its aliases) are defined at
   the copy too, so the library's own references bind to it.
-- `.so` inputs need `-lc` (`[unsupported]` otherwise): only the glibc
-  path writes a dynamic executable. Thread-locals from a `.so` are not
-  imported yet; such a name stays undefined.
+- `.so` inputs need `-lc` on Linux: only the glibc
+  path writes a dynamic executable.
 - Search: positional `.so` and `.so.N` paths are inputs. For `-l` names
   on the native target without `--sysroot`, the directories of
   `std.zig.system.NativePaths` follow the `-L` ones, as upstream's
@@ -3639,13 +3581,12 @@ thread's abilists imports. No bytes come from it.
   upstream's. An object or static library still finds its `-l` names but
   links none of them (raylib's `build-lib -lGL -lX11 ... -static`). As
   in upstream's `Config.resolve` (`any_dyn_libs`), a library that links
-  a shared library without `-static` is a shared library, which is
-  `[unsupported]` with `-l` for now.
+  a shared library without `-static` is a shared library.
 - DT_RUNPATH: the `-rpath` arguments, then, on the native target, the
   `-L` directories, deduplicated and joined with `:` (upstream's rule).
   No RUNPATH without either, so other `-lc` outputs stay byte-identical.
   The cache writes the same RUNPATH (`Incremental.runpath`).
-- Cached (2026-11-04): `.so` files are link-only manifest inputs after
+- Cached: `.so` files are link-only manifest inputs after
   the objects (`Incremental.link_shared`, keyed `:link:<path>`, in the
   compilation key as `--bs-link-input=`). CodeGen depends on them only
   through `exportTarget`, whose `importKey(name)` is the same whichever
@@ -3658,208 +3599,102 @@ thread's abilists imports. No bytes come from it.
   binds the externs again; a loaded unit's import that the new library
   no longer defines is an error ("undefined symbol: X (no shared library
   or glibc defines it)"), and a relink that meets one builds instead.
-  "edits of a linked shared library" in `src/compile_tests/edits.zig`
-  checks a `-lc` program: cold, a deleted output, a Zig edit (lazy), a
-  rebuilt library with the same symbols (eager), a library that drops an
-  imported name, and one large enough to be recorded by its stat.
-- Test: `run bs link of a shared library` builds `libshared.so` with
-  upstream `zig cc -shared` and a version script, and links a Zig main
-  and a `-fPIE` C object against it with `-lc -lshared -L`; it checks
-  versioned calls, a copy relocation and its alias.
 
-**Cache** (agreed with the cache thread, 2026-11-04).
-- Object files never influence analysis or CodeGen. Their paths are in
-  the compilation key but their contents are not, so nothing before the
-  link may look at their symbols. For example, whether an extern binds
+**Cache.**
+- CodeGen never looks at an object's symbols. Whether an extern binds
   to an object or to compiler_rt is decided in the link (Emit.finish and
-  the relink), never in CodeGen. Otherwise an edited object would change
+  the relink). Object paths are in
+  the compilation key but their contents are not, so otherwise an edited
+  object would change
   atoms whose keys stay the same. Zig code reaches every extern through
   its slot, whose atom the link writes, so this holds by construction.
-- Objects and archives are link-only manifest inputs: hashed by
+- Objects influence analysis in one way: a compiler_rt function that only
+  they call must be generated. `Emit.sync` pulls archive members for the
+  objects' and the Zig externs' names as analysis goes, and requests
+  compiler_rt for what stays undefined.
+- Objects and archives are link-only manifest inputs
+  (`Incremental.link_objects`, keyed `:link:<path>`, with their resolved
+  paths in the compilation key as `--bs-link-input=`): hashed by
   content, with the same stat and racy-ctime rule as source files, and
   no node depends on them. A link-only input of 1 MiB or more
   (objects, archives and shared libraries alike) is recorded by a hash
   of its stat instead (inode, size, ctime: `Incremental.hashedByStat`),
   unless it is racy, so a build never reads a large library whole to
-  hash it (2026-11-05: LLVM 15's 117 MB cost 89 ms per full record).
+  hash it (LLVM 15's 117 MB cost 89 ms per full record).
   That is as sound as the stat check, which trusts a matching stat
   anyway; a stat-hashed input whose stat changed counts as changed even
   if only touched (`sameContents` tells the two kinds apart by the
   recorded size and racy ctime). A racy one is hashed by content,
-  mapped rather than copied (`contentHash`; siv's 76 MB libsiv.so, linked
-  just before the programs that use it, costs 26 ms instead of 60). Changing one invalidates nothing, but it
-  blocks the skip-the-link fast path and forces a relink (built: see
-  below).
+  mapped rather than copied (`contentHash`). Changing one invalidates no
+  node, but it blocks the skip-the-link fast path.
 - The conversion reruns on every build and relink: it is a scan plus
   slicing, with copies only for relaxed sequences. Its atoms are not
-  stored in the pack.
-- A relink with inputs links by key, not by the manifest's numbers (as
-  built, step 2 below): C objects' local symbols need a keyed link, and
+  stored in the pack. `Emit.Owner.input` owns them and the copies of
+  glibc's data, which `groupByOwner` puts after the link's own atoms and
+  the record leaves out.
+- The donor key does not hold object arguments, which do not change Zig
+  code.
+- A relink with inputs links by key, not by the manifest's numbers: C
+  objects' local symbols need a keyed link, and
   the manifest's extern slots already name the objects' atoms by key.
   That needs the extern keys to stay a pure function of the name.
-- The donor key is unchanged: object arguments do not change Zig code.
-- If profiles show the conversion, store the converted atoms keyed by
-  the inputs' hashes and the resolution.
 
-**Cost.** Nothing runs without object or library arguments: the reader,
-the name table and the conversion are all behind them. A link with
-inputs must stay dominated by copying bytes. Measure linking SQLite's
-amalgamation (one 9 MB object) and zlib's 15 objects, with a small Zig
-main, against upstream's link of the same objects.
+A build whose objects and archives did not change is lazy, and a deleted
+output relinks, both
+from the manifest (`Incremental.linkWithInputs`): the link's own node
+keeps the extern slots, compiler_rt requests (`rt` references) and
+imports the last full build gave the same objects, and exports are
+link symbols for such executables too, so the relink reads the
+objects again, pulls archive members for the live nodes' externs,
+converts them with the manifest's exports, compiler_rt keys and glibc,
+and appends their atoms and copies to the manifest's.
 
-**Built so far (stage A, 2026-11-04).** `src/link/ElfInput.zig` and
-`Archive.Reader`; `build-exe`, `run` and `test` take `.o` and `.a`
-arguments (objects and libraries do not yet). Sections, merged strings
-and constants, COMMON, weak undefined names (a link-time value 0),
-absolute symbols (a global one, `.set sym, 0x1234`, binds from every
-object and from Zig externs, through `lookup`, so `convert` lists the
-values of all of them), R_X86_64_64/PC32/PLT32/32/32S (`x86_64_abs32` and
-`x86_64_abs32s`, which pic links reject), GOTPCREL with ld's mov, call
-and jmp relaxations and a content-addressed slot otherwise, the TLS
-relaxations, COMDAT dropping, and lld-style archive pulling. Where it
-differs from the design above:
-- compiler_rt functions that only the objects call must be generated, so
-  `Emit.sync` pulls archive members for the objects' and the Zig
-  externs' names as analysis goes, and requests compiler_rt for what
-  stays undefined. Object contents therefore do influence analysis.
-  The cache's first step (2026-11-04): the objects and archives are
-  link-only manifest inputs (`Incremental.link_objects`, keyed
-  `:link:<path>`, with their resolved paths in the compilation key as
-  `--bs-link-input=`), which no node depends on and replay ignores.
-  Their atoms and glibc data copies are owned by `Emit.Owner.input`,
-  which `groupByOwner` puts after the link's own atoms and the record
-  leaves out. Step 2 (2026-11-04): an edit build whose objects and
-  archives did not change is lazy, and a deleted output relinks, both
-  from the manifest (`Incremental.linkWithInputs`): the link's own node
-  keeps the extern slots, compiler_rt requests (`rt` references) and
-  imports the last full build gave the same objects, and exports are
-  link symbols for such executables too, so the relink reads the
-  objects again, pulls archive members for the live nodes' externs,
-  converts them with the manifest's exports, compiler_rt keys and glibc,
-  and appends their atoms and copies to the manifest's, in a keyed link
-  (C objects' local symbols need one). An edited object or archive,
-  with every other input unchanged, relinks the same way
-  (`relinkIfUnchanged` with changed link objects, 2026-11-04): the
-  extern slots are bound again as `Emit.lowerExternSlots` binds them
-  (`reboundSlots`: the compilation's export, the objects' definition at
-  its section atom's key and offset, which an object's contents name,
-  then a section bound, compiler_rt, an import, or 0 for a weak extern).
-  It builds instead when a slot would move to or from anything but an
-  object's definition; when the objects ask for other compiler_rt
+An edited object or archive, with every other input unchanged, relinks
+the same way (`relinkIfUnchanged`): the
+extern slots are bound again as `Emit.lowerExternSlots` binds them
+(`reboundSlots`: the compilation's export, the objects' definition at
+its section atom's key and offset, which an object's contents name,
+then a section bound, compiler_rt, an import, or 0 for a weak extern).
+It builds instead in three cases:
+- a slot would move to or from anything but an object's definition;
+- the objects ask for other compiler_rt
   functions or imports than the last build's did (`sameObjectRequests`:
   the manifest's imports and live compiler_rt functions that no linked
   Zig atom references or unit requested), since a full build would
   generate more, or drop what the old objects needed and the manifest
-  would keep recording; or when a declaration's data names an object's
-  atom without a slot (its old key is then undefined). Such a relink
-  records the objects' new stats but not the slots it bound, so the
-  link's node still names the old objects' atoms: the compilation
-  directory's `rebound` file names the base, a relink from it binds the
-  slots again, and the next edit build replays eagerly (`beginReplay`),
-  which records a new base with the slots a full build gives. Until
-  2026-11-07 that build tried a lazy link first, which failed on the old
-  keys (`UndefinedSymbol (atom 'extern.c_atexit')`) and built again. Otherwise an edited
-  object, or a Zig edit together with it, makes the edit build eager
-  (`linkInputsChanged`), which binds the externs again and generates any
-  compiler_rt function the object now needs. A lazy build does not load the objects, so one that writes a
-  declaration's data with the address of a symbol they may define
-  (`Emit.externDataTarget`) builds again eagerly. A relink pulls members once with every extern, where a build
-  pulls as externs arrive; the two agree while every extern reaches the
-  first sync, which only a compiler_rt function that references an
-  extern could break. "edits of a linked object" in
-  `src/compile_tests/edits.zig` checks it: cold, unchanged, a deleted
-  output, an edited object (eager), and a Zig edit (lazy), each
-  byte-identical to a build without the cache, with `BS_CACHE_VERIFY` and
-  `BS_CACHE_CHECK`.
-- A C GOT slot is content-addressed by its target, not shared with the
-  Zig extern slot of the same name.
-- With `-lc`, names nothing else defines are glibc's imports
-  (`InputResolver.importSym`, after compiler_rt). A C call to one goes
-  through a content-addressed stub atom named `<symbol>@plt` in .symtab
-  (the name tools give lld's PLT entries, so a disassembly or profile
-  shows `call <printf@plt>`), `jmp [rip + slot]`, whose slot
-  is the content-addressed 8-byte atom GOT references use, with an
-  `x86_64_abs64` that the executable's link turns into R_X86_64_64.
-- The C runtimes: with inputs, `<lib>/ubsan_rt.zig` (a module of its
-  own, `Frontend.ubsan_rt`, sharing the main std and builtin) and
-  compiler_rt's `ssp.zig` become roots for their exports
-  (`Zcu.rootFiles`; compiler_rt's other export blocks stay unanalyzed),
-  as upstream links ubsan_rt and compiler_rt for C. `zig cc`'s Debug
-  objects call `__ubsan_handle_*` and `__stack_chk_fail`, which then
-  resolve as Zig exports, before compiler_rt and glibc, as upstream's
-  order has them. One difference: upstream builds compiler_rt with the
-  trapping panic, so its `__stack_chk_fail` stops on an illegal
-  instruction, where bs's, analyzed in the program, panics with
-  "stack smashing detected".
-- Init and fini arrays: `.preinit_array*`, `.init_array*` and
-  `.fini_array*` sections (by type) become atoms of three new
-  `Atom.Section` values, ordered by priority (`.init_array.<n>` by `n`,
-  then the plain ones, stable, as ld's SORT_BY_INIT_PRIORITY), laid out
-  after .data.rel.ro inside RELRO. The linker defines their bounds
-  (`Elf.bound_sections`); Emit resolves `__init_array_start` and the
-  others to them only with inputs, so std.start's weak references stay
-  null and other outputs stay byte-identical. Dynamic executables get
-  DT_INIT_ARRAY, DT_FINI_ARRAY, DT_PREINIT_ARRAY and their sizes. As
-  upstream, a static executable's std.start runs the init array and
-  nothing runs the fini array; with `-lc`, ld.so runs both. `.ctors` and
-  `.dtors` are an error.
-- .symtab: each input function, object, thread-local and assembly
-  label (STT_NOTYPE, without `.L` labels) gets an entry
-  (`Elf.Options.local_symbols`: name, atom key, offset, size; type and
-  section from the atom's place), except the one that names its atom.
-  Entries are local, as upstream's own linker lists them in programs
-  with Zig code; in a C-only program (`ElfInput.lld`), which upstream
-  links with lld, the globals of default or protected visibility that
-  the link keeps are STB_GLOBAL or STB_WEAK as lld lists them
-  (`LocalSymbol.bind`), after every local entry (sh_info), and one at
-  offset 0 replaces its atom's own symbol (2026-11-05). An entry keeps
-  its visibility in st_other (`LocalSymbol.visibility`: a global's
-  merged one, a local's own), as both of upstream's linkers do, so a
-  hidden global (libc_nonshared.a's `atexit`, `fstat`) is LOCAL HIDDEN;
-  such a symbol never names its atom, whose own symbol has no
-  visibility (2026-11-09). Keyed links only;
-  a numbered link rejects them until the cache relinks inputs.
-- .dynsym: an import of a library's function (STT_FUNC or
-  STT_GNU_IFUNC there, or not data in glibc's abilists) is STT_FUNC, as
-  both of upstream's linkers write it; an import of data (glibc's
-  `stderr`) is STT_OBJECT, as lld writes it; others are STT_NOTYPE, or
-  STT_TLS (2026-11-05).
-- `-l<name>`/`-L<dir>` find `lib<name>.so` or `lib<name>.a` in the `-L`
-  directories (and the native ones; see stage C above) by upstream's
-  search strategies (`-search_*`, `-static`, `-dynamic`).
-- Tests: a constructor test (priorities across two objects, a
-  destructor, with and without `-lc`), a COMDAT pair written in
-  assembly (in both orders), GCC `-fPIE` code reading `stdout` and
-  `environ`, and an archive passed with `-l`/`-L`.
-- Timing (2026-11-04, ReleaseFast bs, `BS_CACHE=off`, against
-  upstream with a fresh local cache; objects from upstream `zig cc -c`,
-  linked with `-lc` and a small Zig main that calls them): SQLite
-  3.50.4's amalgamation, one 18 MB object with 148k relocations in
-  .text, builds in 0.21 s against upstream's 0.62 to 0.74 s, of which
-  emit (loading and converting the object included) is 21 ms and the
-  link 11 to 12 ms for a 10 MB output. zlib 1.3.1's 15 objects build in
-  0.18 s against 0.44 to 0.47 s, with emit 5 to 6 ms and the link 5 ms.
-  Hashing each object with std's XxHash3 cost SQLite 40 ms until it
-  became Wyhash.
+  would keep recording;
+- a declaration's data names an object's
+  atom without a slot (its old key is then undefined).
 
-**Stages and checks.**
-1. A: objects and archives into bs's static and `-lc` executables (the
-   latter once the C thread's step 1 lands): sections, symbols,
-   relocations with GOT and PLT atoms and the relaxations, merged
-   strings, COMDAT, COMMON, init/fini arrays. Tests, each run and
-   compared with upstream's link of the same inputs: C objects from
-   upstream `zig cc -c` and from system `cc -c`, called from Zig and
-   calling Zig; a constructor; equal strings from two objects merged; an
-   archive whose members pull each other in a cycle; `-fPIC` C
-   thread-locals (GD, LD and IE relaxed); a COMDAT pair written in
-   assembly; a Zig panic in a callback the C code calls.
-2. B: `.eh_frame` and DWARF pass-through. Checks: gdb's `bt` and line
-   numbers through C frames, and std's stack trace through them. Built
-   2026-11-04.
-3. C: `.so` inputs (`-l<name>` against a library upstream built), and
-   copy relocations if an input needs them. Built 2026-11-04.
+Such a relink
+records the objects' new stats but not the slots it bound, so the
+link's node still names the old objects' atoms: the compilation
+directory's `rebound` file names the base, a relink from it binds the
+slots again, and the next edit build replays eagerly (`beginReplay`),
+which records a new base with the slots a full build gives.
 
-**aarch64-linux** (built 2026-11-05): objects, archives and C sources
+Otherwise an edited
+object, or a Zig edit together with it, makes the edit build eager
+(`linkInputsChanged`), which binds the externs again and generates any
+compiler_rt function the object now needs. A lazy build does not load the objects, so one that writes a
+declaration's data with the address of a symbol they may define
+(`Emit.externDataTarget`) builds again eagerly. A relink pulls members once with every extern, where a build
+pulls as externs arrive; the two agree while every extern reaches the
+first sync, which only a compiler_rt function that references an
+extern could break.
+
+"edits of a linked object" and "edits of a linked shared library" in
+`src/compile_tests/edits.zig` check these paths against builds without the
+cache, byte for byte.
+
+**Cost.** Nothing runs without object or library arguments: the reader,
+the name table and the conversion are all behind them. A link with
+inputs is dominated by copying bytes. With SQLite's amalgamation (one
+18 MB object with 148,000 relocations in .text), emit, loading and
+converting included, took 21 ms and the link 11 to 12 ms for a 10 MB
+output. Objects are hashed with Wyhash: std's XxHash3 cost SQLite 40 ms.
+
+**aarch64-linux** objects, archives and C sources
 link into static executables without libc (`ElfInput.arch`; C sources
 compile for `aarch64-linux-none` and the generic CPU, as translate-c
 translates for them). `relocA64` maps R_AARCH64_ABS64, ABS32, PREL32,
@@ -3873,12 +3708,11 @@ and `blr` `movz x0, #g1, lsl #16; movk x0, #g0_nc`
 (`aarch64_tprel_g1`/`g0_nc`), and the initial-exec `adrp` and `ldr` the
 same pair into their register. `.eh_frame`'s FDEs are PREL32, and the
 debug sections' ABS32/ABS64 map onto the input-section kinds. Objects
-with other relocations are reported by name. Checked by
-`zig build test-link` under qemu: programs with upstream `zig cc` objects
-print what the x86_64 ones print.
+with other relocations are reported by name.
 
-**aarch64-linux-gnu** (built 2026-11-05): `-lc` with `-target
-aarch64-linux-gnu[.version]` links executables and tests against glibc
+**aarch64-linux-gnu**: `-lc` with `-target
+aarch64-linux-gnu[.version]` links executables, tests and shared libraries
+against glibc
 as x86_64-linux-gnu's: abilists' aarch64-linux-gnu symbols (`Glibc.arch`;
 the oldest version is 2.17), the loader `/lib/ld-linux-aarch64.so.1` as
 interpreter and DT_NEEDED soname, bs's start code
@@ -3902,18 +3736,11 @@ a C-only executable imports weak names nothing defines for its GOT
 loads and calls, as x86_64's. `-lc++` builds libc++, libc++abi and
 libunwind for aarch64-linux-gnu as x86_64's; Clang's `.eh_frame` and
 `.gcc_except_table` there use R_AARCH64_PREL64 (`pc64`,
-`aarch64_prel64`). Not yet: objects and libraries with `-lc`, and bs's
-own shared libraries. Checked under
+`aarch64_prel64`). The tests run under
 qemu with the aarch64 glibc as sysroot (`qemu-aarch64 -L
-/usr/aarch64-linux-gnu`, libc6-arm64-cross from .agents/setup): libc.zig
-and libc_edit.zig in test/run, the -fPIC C object and source of
-link_input/libc.c, a C-only executable, a shared library that Zig calls
-and a non-PIC object copies data from, a shared library's thread-local
-from Zig, descriptor and initial-exec code, GNU indirect functions, weak
-references a preloaded library defines, a -lc++ build with exceptions,
-and std's tests with `--libc`.
+/usr/aarch64-linux-gnu`, libc6-arm64-cross from .agents/setup).
 
-### Comptime pointers to extern data (built 2026-11-04)
+### Comptime pointers to extern data
 
 translate-c turns `extern const char x[];` into a container-level
 `pub const x: [*c]const u8 = @extern([*c]const u8, .{ .name = "x" });`
@@ -3935,7 +3762,7 @@ value model:
   work; loads ("unable to resolve comptime value"), stores and
   `@intFromPtr` at comptime are errors; `@export` of one is "export
   target cannot be extern". `comptimeLoadStructural` and
-  `memRootValue` treat the base as run-time memory. `@extern` now
+  `memRootValue` treat the base as run-time memory. `@extern`
   checks its type as upstream does ("extern symbol cannot have type",
   for a type that is not extern-compatible or a non-const pointer to a
   function), and a thread-local or DLL import at comptime is upstream's
@@ -3950,18 +3777,18 @@ value model:
   relocates directly to where the slots bind the name
   (`Emit.externTarget`: an export, an input object's definition at its
   offset, a section bound, compiler_rt's, a library's import, or in an
-  object an import). A declaration's data is then no longer a function
+  object an import). A declaration's data is then not a function
   of its value alone: an edited object moves the definition, so a
-  `nav_val` node's store entry (`exact_hash`) mixes in its atoms'
-  relocations, and an eager build with inputs writes the new record.
-  Since 2026-11-05 it mixes in the whole records, as a function's does
-  (contents, section, alignment, zero-fill size, debug info): its type's
+  `nav_val` node's store entry (`exact_hash`) mixes in its atoms' whole
+  records, as a function's does
+  (contents, relocations, section, alignment, zero-fill size, debug info),
+  and an eager build with inputs writes the new record. The size matters
+  because a type's
   layout can differ under the same key, source and value in another
   compilation of the same store seed. std.testing's `io_instance`, an
   undefined `Io.Threaded`, is 880 bytes without libc and 1136 with it
-  (`posix.Sigaction`), and a `-lc` test reused a libc-less test's entry,
-  so its relink, and a donor build from its manifest, gave the variable
-  880 bytes ("builds whose builtin differs" in `src/compile_tests/edits.zig`). A
+  (`posix.Sigaction`; "builds whose builtin differs" in
+  `src/compile_tests/edits.zig`). A
   lazy build keeps the data it does not lower, as the last build bound
   it (its inputs are unchanged, else it is eager, and it falls back when
   the exports change). It loads no link inputs and knows only the
@@ -3971,13 +3798,10 @@ value model:
 - A variable whose value is wholly undefined, or lowers to zeros with
   no relocations, is a zero-filled atom, as LLVM places it: `.bss`
   (`__bss` on Mach-O), or for a thread-local `.tbss` (`__thread_bss`),
-  instead of `.data` or `.tdata` bytes. std's 256 KiB
-  `Thread.maybeAttachSignalStack` stack left every executable's file
-  (2026-11-05). Sizes (x86_64-linux, before → thread-locals only → all
-  variables): hello 2,672,792 → 2,406,552 → 2,399,376 bytes; the zig
-  compiler workload 110.74 → 110.40 → 110.38 MB; std's tests 58.78 →
-  58.52 → 51.93 MB, whose RW segment's file bytes drop from 6.5 MB to
-  19 KB. Constants keep their bytes in `.rodata`, as LLVM keeps them,
+  instead of `.data` or `.tdata` bytes. This keeps std's 256 KiB
+  `Thread.maybeAttachSignalStack` stack out of every executable's file,
+  and took std's tests from 58.8 to 51.9 MB. Constants keep their bytes in
+  `.rodata`, as LLVM keeps them,
   and other data its bytes, undefined as 0xaa.
 - A constant that a function reads is a content atom CodeGen writes
   while analysis runs, before the exports and inputs are complete. Its
@@ -3998,8 +3822,7 @@ value model:
   pointer `@extern` gives (an `extern_func` uav base), in run-time code
   too, as upstream: an inner function may read a local array of them
   (siv's `luaopen_*` table). In data it binds as extern data does, so an
-  input object's definition counts (it went to `exportTarget`, which
-  saw only exports, compiler_rt and libraries).
+  input object's definition counts.
 - `@extern` of a weak function gives the same value with `extern_func`'s
   `is_weak` set, so a container-level constant holds it (siv's
   `__cxa_thread_atexit_impl`). Comptime sees it non-null, as upstream.
@@ -4011,9 +3834,8 @@ value model:
   an undefined one is still "undefined symbol".
 - A data-only reference to a symbol that only an unpulled archive member
   defines is "undefined symbol": archive members are pulled from the
-  slots' names during analysis. Weak and thread-local extern data at
-  comptime keep their old error.
-- Linker aliases (built 2026-11-04, for the content-atom case above):
+  slots' names during analysis.
+- Linker aliases (for the content-atom case above):
   `Elf.Options.aliases` and `MachO.Options.aliases` name keys that
   resolve as another key does, plus an addend (`Elf.Alias`), so a
   content atom can relocate to a stable `extaddr.<name>` key whose
@@ -4026,14 +3848,7 @@ value model:
   resolve after addresses (`resolveAliases`), all targets first, so an
   alias of an alias is undefined. Numbered links number them in
   `Symbols.aliases`, parallel to `Options.aliases`. A link without
-  aliases does no extra work. Checks: each linker's "an alias links as a
-  reference to its target" test, keyed and numbered, byte for byte.
-- Checks: test/run/extern_data.zig (exports as the definitions, two
-  chained edits, upstream the same), test/link_input/main.zig (C
-  objects' definitions, in code, declarations' data and functions'
-  constants), and `src/compile_tests/edits.zig`'s edits: one that moves the definitions in
-  their section, a lazy edit of a function's constant, one that adds a
-  new symbol to it (eager), and -lc alone, relinked by number.
+  aliases does no extra work.
 
 ### Mach-O object and archive inputs (aarch64-macos; designed 2026-11-04, for review)
 

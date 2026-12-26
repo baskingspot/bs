@@ -50,8 +50,8 @@ link input by its stat (large-link-inputs), took that cost from about
    part depends only on the compilation key (target, options) and on
    which names the shared libraries define (`exportTarget`, see
    "Cached" under shared libraries in architecture.md). The C objects
-   do not affect it ("Object files never influence analysis or
-   CodeGen"). A donor of the same key, whose library-defined names are
+   do not affect it ("CodeGen never looks at an object's
+   symbols"). A donor of the same key, whose library-defined names are
    the same, therefore already holds this build's units. The cold build
    could link the way `relinkIfUnchanged` does from the donor's
    manifest (`linkFrom`, with the C objects as link-only inputs),
