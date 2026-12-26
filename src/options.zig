@@ -338,31 +338,36 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     // bs uses its own (`-fllvm` and `-fno-llvm` are parsed: the first
     // hands the compilation to zig, the second chooses
     // `builtin.zig_backend` on aarch64).
-    .{"-flld"},                          .{"-fno-lld"},
-    .{"-fnew-linker"},                   .{"-fno-new-linker"},
-    .{"-fallow-so-scripts"},             .{"-fno-allow-so-scripts"},
-    .{"-fentry"},                        .{"-fno-emit-asm"},
-    .{"-fstack-check"},                  .{"-fno-stack-check"},
-    .{"-fomit-frame-pointer"},           .{"-fno-omit-frame-pointer"},
-    .{"-fcompiler-rt"},                  .{"-fno-compiler-rt"},
-    .{"-gdwarf32"},                      .{"-gdwarf64"},
-    .{"--no-dynamic-linker"},            .{"--debug-compile-errors"},
-    .{"--debug-incremental"},            .{"--verbose-air"},
-    .{"--verbose-llvm-ir"},              .{"--verbose-link"},
-    .{"--verbose-llvm-cpu-features"},    .{"--time-report"},
-    .{"--eh-frame-hdr"},                 .{"--emit-relocs"},
-    .{"--gc-sections"},                  .{"--no-gc-sections"},
-    .{"--no-dynamicbase"},               .{"-dead_strip"},
-    .{"-dead_strip_dylibs"},             .{"-ObjC"},
-    .{"--discard-all"},                  .{"-fubsan-rt"},
-    .{"-fno-ubsan-rt"},                  .{"-fdll-export-fns"},
-    .{"-feach-lib-rpath"},               .{"-fno-each-lib-rpath"},
-    .{"-fno-lto"},                       .{"-fno-sanitize-coverage-trace-pc-guard"},
-    .{"-fincremental"},                  .{"-fno-incremental"},
-    .{"--debug-rt"},                     .{"-fno-dll-export-fns"},
-    .{"--compress-debug-sections=none"}, .{"-fno-sanitize-thread"},
-    .{"-fno-emit-implib"},               .{"-fno-emit-llvm-bc"},
-    .{"-fno-emit-llvm-ir"},              .{"-fno-emit-h"},
+    .{"-flld"},                       .{"-fno-lld"},
+    .{"-fnew-linker"},                .{"-fno-new-linker"},
+    .{"-fallow-so-scripts"},          .{"-fno-allow-so-scripts"},
+    .{"-fentry"},                     .{"-fno-emit-asm"},
+    .{"-fstack-check"},               .{"-fno-stack-check"},
+    .{"-fomit-frame-pointer"},        .{"-fno-omit-frame-pointer"},
+    .{"-fcompiler-rt"},               .{"-fno-compiler-rt"},
+    .{"-gdwarf32"},                   .{"-gdwarf64"},
+    .{"--no-dynamic-linker"},         .{"--debug-compile-errors"},
+    .{"--debug-incremental"},         .{"--verbose-air"},
+    .{"--verbose-llvm-ir"},           .{"--verbose-link"},
+    .{"--verbose-llvm-cpu-features"}, .{"--time-report"},
+    .{"--eh-frame-hdr"},              .{"--emit-relocs"},
+    .{"--gc-sections"},               .{"--no-gc-sections"},
+    // Windows' and WebAssembly's, which bs does not target.
+    .{"--dynamicbase"},               .{"-municode"},
+    .{"--import-memory"},             .{"--export-memory"},
+    .{"--import-symbols"},            .{"--import-table"},
+    .{"--export-table"},              .{"--growable-table"},
+    .{"--no-dynamicbase"},            .{"-dead_strip"},
+    .{"-dead_strip_dylibs"},          .{"-ObjC"},
+    .{"--discard-all"},               .{"-fubsan-rt"},
+    .{"-fno-ubsan-rt"},               .{"-fdll-export-fns"},
+    .{"-feach-lib-rpath"},            .{"-fno-each-lib-rpath"},
+    .{"-fno-lto"},                    .{"-fno-sanitize-coverage-trace-pc-guard"},
+    .{"-fincremental"},               .{"-fno-incremental"},
+    .{"--debug-rt"},                  .{"-fno-dll-export-fns"},
+    .{"-fno-sanitize-thread"},        .{"-fno-emit-implib"},
+    .{"-fno-emit-llvm-bc"},           .{"-fno-emit-llvm-ir"},
+    .{"-fno-emit-h"},
 });
 
 /// Ignored options that take a parameter.
@@ -378,7 +383,7 @@ const LinkSetting = struct {
     name: Name,
     value: []const u8,
 
-    const Name = enum { @"-iquote", @"--libc", @"--dynamic-linker", @"--image-base", @"-z", @"-mcmodel", @"-needed-l", @"-weak-l" };
+    const Name = enum { @"-iquote", @"--libc", @"--dynamic-linker", @"--image-base", @"-z", @"-mcmodel", @"-needed-l", @"-weak-l", @"--entitlements", @"-pagezero_size" };
 
     fn holds(s: LinkSetting, opts: *const Options) bool {
         const macos = opts.bs_target == .aarch64_macos;
@@ -404,6 +409,7 @@ const LinkSetting = struct {
             // C alone, lists the library even if nothing uses it.
             .@"-needed-l" => macos or !opts.c_root,
             .@"-weak-l" => !macos and !opts.c_root,
+            .@"--entitlements", .@"-pagezero_size" => !macos,
         };
     }
 };
@@ -443,8 +449,6 @@ const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "-fsanitize-coverage-trace-pc-guard", "bs does not instrument coverage ('-fsanitize-coverage-trace-pc-guard')" },
     .{ "-rcflags", "bs does not compile Windows resources ('-rcflags')" },
     .{ "--script", "bs does not support linker scripts ('--script'); build this step with upstream zig" },
-    .{ "--subsystem", "bs does not target Windows ('--subsystem')" },
-    .{ "-municode", "bs does not target Windows ('-municode')" },
 });
 
 pub fn setUnsupported(opts: *Options, comptime fmt: []const u8, arena: Allocator, args: anytype) void {
@@ -750,8 +754,18 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             try link_settings.append(arena, .{ .name = .@"-mcmodel", .value = value });
         } else if (ignored_flags.has(arg)) {
             // Changes nothing bs does.
+        } else if (std.mem.eql(u8, arg, "--subsystem")) {
+            // Windows', as those of `ignored_flags`.
+            const name = nextArg(args, &i, arg);
+            if (std.meta.stringToEnum(std.zig.Subsystem, name) == null) diag.fatal("invalid: --subsystem: '{s}'", .{name});
+        } else if (std.mem.startsWith(u8, arg, "--initial-memory=") or std.mem.startsWith(u8, arg, "--max-memory=") or
+            std.mem.startsWith(u8, arg, "--global-base=") or std.mem.startsWith(u8, arg, "-mexec-model="))
+        {
+            // WebAssembly's.
         } else if (ignored_flags_with_arg.has(arg)) {
             _ = nextArg(args, &i, arg);
+        } else if (std.mem.startsWith(u8, arg, "--compress-debug-sections")) {
+            // Upstream's own linker does not compress them either.
         } else if (std.mem.startsWith(u8, arg, "--build-id")) {
             // The build ID of a linked binary.
         } else if (arg.len > 2 and std.mem.startsWith(u8, arg, "-j") and std.ascii.isDigit(arg[2])) {
@@ -821,8 +835,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         } else if (std.mem.startsWith(u8, arg, "-fentry=")) {
             opts.entry = arg["-fentry=".len..];
         } else if (std.mem.startsWith(u8, arg, "-flto") or
-            std.mem.startsWith(u8, arg, "-fpatchable-function-entry=") or
-            std.mem.startsWith(u8, arg, "--compress-debug-sections="))
+            std.mem.startsWith(u8, arg, "-fpatchable-function-entry="))
         {
             setUnsupported(&opts, "bs does not support '{s}' yet", arena, .{arg});
         } else if (std.mem.startsWith(u8, arg, "-")) {
@@ -835,7 +848,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                 try link_inputs.append(arena, arg);
             } else if (foreign_extensions.has(ext)) {
                 setUnsupported(&opts, "bs does not take {s} files ('{s}'); build this step with upstream zig", arena, .{ ext, arg });
-            } else diag.fatal("unrecognized file extension of parameter '{s}'", .{arg});
+            } else if (opts.unsupported == null) diag.fatal("unrecognized file extension of parameter '{s}'", .{arg});
+            // Else it may be the parameter of an option bs does not know.
         } else if (root == null) {
             root = arg;
             positional_root = true;
@@ -1441,6 +1455,11 @@ test "an option bs has no code for is refused where it would change the output" 
         .{ .args = &.{ "-weak-l", "c" }, .target = &gnu, .refused = false },
         .{ .args = &.{ "-weak-l", "c" }, .target = &macos },
         .{ .args = &.{ "--color", "off", "-fno-emit-h", "--disable-new-dtags" }, .refused = false },
+        // Of another target than the one given, as build scripts set them
+        // without asking.
+        .{ .args = &.{ "--subsystem", "windows", "-municode", "--import-memory", "--initial-memory=65536", "-mexec-model=reactor", "--compress-debug-sections=zlib" }, .refused = false },
+        .{ .args = &.{ "--entitlements", "app.plist", "-pagezero_size", "1000" }, .refused = false },
+        .{ .args = &.{ "--entitlements", "app.plist" }, .target = &macos },
     }) |case| {
         const args = try std.mem.concat(a, []const u8, &.{ case.args, case.target, &.{"main.zig"} });
         const opts = try parseOptions(a, testing.io, &env, .modes, case.command, args);
@@ -1451,6 +1470,9 @@ test "an option bs has no code for is refused where it would change the output" 
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
     }
+    // Its parameter is not a file of an unknown kind.
+    const script = try parseOptions(a, testing.io, &env, .modes, .build_exe, &.{ "-target", "x86_64-linux", "main.zig", "--script", "app.ld" });
+    try testing.expectStringStartsWith(script.unsupported.?, "bs does not support linker scripts");
 }
 
 test "-x gives the language of the files after it" {

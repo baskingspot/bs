@@ -70,6 +70,7 @@ Changes a user of bs notices, newest first, in the
 - aarch64 inline assembly takes a shift written without a space, as in `add x0, x1, x2, lsl#2`, and refuses more that zig's assembler refuses: a missing operand (`add x1, x2, x3,`, or `ldr x1, [x2, , #8]`, which crashed bs), registers such as `x01`, and text after an address.
 - C sources whose `.language` a build script sets, and `-x c` and the like on the command line, compile. bs refused the step.
 - A stack trace shows every caller of a function that always panics, as in `fn fail() void { @panic("..."); }`. It lost the callers that bs inlined it into, `main` among them.
+- Options of other targets that a build script sets without asking, such as `exe.subsystem = .windows` or `entitlements`, no longer fail the step on Linux or macOS. `compress_debug_sections` is accepted too, and the sections stay uncompressed, as with zig. An option bs does not support is named in the error, not its parameter.
 
 ## [0.2.2] - 2026-12-25
 
