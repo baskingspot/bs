@@ -20,6 +20,7 @@ Changes a user of bs notices, newest first, in the
 - Under `bs build`, the errors `dependency on libc must be explicitly specified in the build command`, for too large comptime shift amounts and for `noalias` past the 32nd parameter have zig's text. They started with `[unsupported]`, as only what bs does not support should.
 - A build for a target that bs does not support says so also when it links a system library, as with `-target x86_64-windows-gnu -lole32`. bs said that it cannot find the library.
 - `-fstrip` (`.strip = true` in a build script) also turns off error return traces and Valgrind requests, as with zig: `builtin.have_error_return_tracing` and `builtin.valgrind_support` are false unless `-ferror-tracing` or `-fvalgrind` asks for them. bs left both on. `builtin.strip_debug_info` follows each module's own `-fstrip`, where bs reported the root module's.
+- `--show-builtin` prints the source of `@import("builtin")`, which language servers and other tools read. bs did not know the option.
 
 ## [0.2.3] - 2026-12-26
 
