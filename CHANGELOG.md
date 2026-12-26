@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- The address of an inline function compiles no body, as in `_ = &S.f;` or `std.testing.refAllDecls(S)`, which reported errors that only a call can have. A variable may hold the address of an inline or generic function. Linking stopped at `UndefinedSymbol`.
+
 ## [0.2.3] - 2026-12-26
 
 ### Changed

@@ -2991,16 +2991,6 @@ fn noteEffects(sema: *Sema, ty: Index, file_root: bool) Allocator.Error!void {
     try zcu.effect_uses.put(zcu.gpa, .{ .unit = sema.owner, .ty = ty }, {});
 }
 
-/// Whether referring to a function of type `fn_ty` compiles its body, as
-/// upstream's `fnHasRuntimeBits`: a generic function has no body of its own
-/// until a call instantiates it, and one with a comptime-only parameter or
-/// result (`fn (anytype) type`, `fn (T: type) type`) runs only at comptime.
-fn fnHasRuntimeBits(sema: *Sema, fn_ty: Index) bool {
-    const ip = sema.ip;
-    const f = ip.keyPayload(.func_type, fn_ty);
-    return !Type.fnIsGeneric(ip, f) and !Type.isComptimeOnly(ip, f.return_type);
-}
-
 /// Queues `func`, which this unit refers to other than by calling it (its
 /// address, an export).
 fn queueFuncRef(sema: *Sema, src: Src, func: Index) CompileError!void {
@@ -7336,7 +7326,7 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
         // its own type, as upstream.
         const declared = try sema.declaredFunc(block, src, nav.val);
         if (declared != nav.val) return sema.navRef(block, src, sema.ip.keyPayload(.func, declared).owner_nav);
-        if (sema.fnHasRuntimeBits(nav.ty)) try sema.queueFuncRef(src, nav.val);
+        if (Type.fnHasRuntimeBits(sema.ip, nav.ty)) try sema.queueFuncRef(src, nav.val);
     }
     // A referenced declaration is emitted with its type's layout (`var
     // global: @This()` inside the struct leaves it unresolved until now).
@@ -9421,8 +9411,8 @@ fn noteTypeDifference(sema: *Sema, block: *Block, src: Src, wanted_ty: Index, ac
                 if (w.is_var_args != a.is_var_args)
                     return zcu.addNote(file, span, "{s}variadic function cannot cast into a {s}variadic function", .{ if (a.is_var_args) "" else "non-", if (w.is_var_args) "" else "non-" });
                 if (w.cc != a.cc or w.stack_align != a.stack_align) return zcu.addNote(file, span, "calling convention '{s}' cannot cast into calling convention '{s}'", .{ ccName(ip.target, a.cc), ccName(ip.target, w.cc) });
-                const w_generic = !sema.fnHasRuntimeBits(wanted);
-                const a_generic = !sema.fnHasRuntimeBits(actual);
+                const w_generic = !Type.fnHasRuntimeBits(sema.ip, wanted);
+                const a_generic = !Type.fnHasRuntimeBits(sema.ip, actual);
                 if (w_generic != a_generic)
                     return zcu.addNote(file, span, "{s}generic function cannot cast into a {s}generic function", .{ if (a_generic) "" else "non-", if (w_generic) "" else "non-" });
                 const ret_ok = a.return_type == w.return_type or a.return_type == .noreturn_type or a.return_type == .generic_poison_type or
@@ -10332,7 +10322,7 @@ fn fnCoercibleInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, src
         for (f.param_types) |t| try sema.resolveLayout(block, src, t);
         try sema.resolveLayout(block, src, f.return_type);
     }
-    if (sema.fnHasRuntimeBits(dest_ty) != sema.fnHasRuntimeBits(src_ty)) return false;
+    if (Type.fnHasRuntimeBits(sema.ip, dest_ty) != Type.fnHasRuntimeBits(sema.ip, src_ty)) return false;
     if (s.return_type != .generic_poison_type and (s.return_type != .noreturn_type or mut) and
         !try sema.coercibleInMemory(block, src, d.return_type, s.return_type, mut)) return false;
     if (d.param_types.len != s.param_types.len or d.noalias_bits != s.noalias_bits) return false;
@@ -22142,7 +22132,7 @@ fn analyzeCall(
         for (fn_ty.param_types) |pt| try sema.resolveLayout(block, src, pt);
         try sema.resolveLayout(block, src, ret_ty);
         // As upstream, also a comptime-only result.
-        if (!sema.fnHasRuntimeBits(fn_ty_index)) return sema.failNeededComptime(block, src.callFunc(), "generic function being called must be comptime-known");
+        if (!Type.fnHasRuntimeBits(sema.ip, fn_ty_index)) return sema.failNeededComptime(block, src.callFunc(), "generic function being called must be comptime-known");
         if (extern_func != .none and (comptime_call or is_inline)) {
             const err = sema.fail(block, src, "{s} call of extern function", .{if (comptime_call) "comptime" else "inline"});
             if (block.comptime_reason) |r| try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "{s}", .{r});

@@ -285,6 +285,16 @@ pub fn fnIsGeneric(ip: *const InternPool, f: InternPool.FuncType) bool {
     return false;
 }
 
+/// Whether referring to a function of type `fn_ty` compiles its body, as
+/// upstream's `fnHasRuntimeBits`: a generic function has no body of its own
+/// until a call instantiates it, one with a comptime-only parameter or
+/// result (`fn (anytype) type`, `fn (T: type) type`) runs only at comptime,
+/// and an inline one is analyzed at each call, with that call's arguments.
+pub fn fnHasRuntimeBits(ip: *const InternPool, fn_ty: Index) bool {
+    const f = ip.keyPayload(.func_type, fn_ty);
+    return f.cc != .@"inline" and !fnIsGeneric(ip, f) and !isComptimeOnly(ip, f.return_type);
+}
+
 /// Set on CodeGen worker threads (see `Emit.Pool`), which read types while
 /// the Sema thread analyzes: `comptimeOnly` there neither writes the
 /// per-type cache nor trusts its in-progress mark.

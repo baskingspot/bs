@@ -223,7 +223,7 @@ pub fn keepSymbols(cg: anytype, inst: Inst.Index) Error!void {
 }
 
 /// Whether pointer value `ptr` points into a declaration or constant
-/// without runtime bits (not a function or extern), which has no symbol:
+/// without runtime bits (not an extern), which has no symbol:
 /// as upstream's lowerNavRef and lowerUavRef, such a pointer is undefined
 /// bytes.
 pub fn ptrToZeroBit(ip: *const InternPool, ptr: Index) bool {
@@ -239,10 +239,11 @@ pub fn ptrToZeroBit(ip: *const InternPool, ptr: Index) bool {
                 // By its type: a declaration whose address code took may
                 // have only its type resolved (`Zcu.ensureNavTy`) until
                 // `analyzeAll` resolves its value.
-                return Type.class(ip, nav.ty) != .@"fn" and !Type.hasRuntimeBits(ip, nav.ty);
+                return !(if (Type.class(ip, nav.ty) == .@"fn") Type.fnHasRuntimeBits(ip, nav.ty) else Type.hasRuntimeBits(ip, nav.ty));
             },
             .uav => |u| return switch (ip.keyTag(u.val)) {
-                .func, .extern_func, .extern_var => false,
+                .func => !Type.fnHasRuntimeBits(ip, ip.typeOf(u.val)),
+                .extern_func, .extern_var => false,
                 else => !Type.hasRuntimeBits(ip, ip.typeOf(u.val)),
             },
             else => return false,
