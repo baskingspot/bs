@@ -54,9 +54,15 @@ pub fn deinit(ir: *Ir, gpa: Allocator) void {
     ir.* = undefined;
 }
 
+// ast-grep-ignore: public-struct-field-default -- `ty` is a cache that whoever makes an instruction may leave empty
 pub const Inst = struct {
     tag: Tag,
     data: Data,
+    /// For an operation whose type is its first operand's (`typeOperand`):
+    /// that type, so that `typeOf` need not walk a chain of them, which a
+    /// hash or a checksum makes as long as the function. `.none` if the
+    /// pass that made the instruction left it out.
+    ty: InternPool.Index = .none,
 
     pub const Index = enum(u32) {
         _,
@@ -736,9 +742,22 @@ pub fn typeOf(ir: *const Ir, ref: Inst.Ref, ip: *const InternPool) InternPool.In
     return ir.typeOfIndex(ref.toIndex().?, ip);
 }
 
+/// The operand whose type is the result's, of the operations that name no
+/// type of their own.
+pub fn typeOperand(tag: Inst.Tag, data: Inst.Data) ?Inst.Ref {
+    return switch (tag) {
+        .add_wrap, .sub_wrap, .mul_wrap, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr => data.bin_op.lhs,
+        .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int => data.bin_op.lhs,
+        .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => data.un_op,
+        .mul_add => data.pl_op.operand,
+        else => null,
+    };
+}
+
 pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) InternPool.Index {
     const data = ir.instructions.items(.data)[@backingInt(inst)];
-    return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
+    const tag = ir.instructions.items(.tag)[@backingInt(inst)];
+    return switch (tag) {
         .arg => data.arg.ty,
         .alloc, .c_va_start, .err_return_trace => data.ty,
         .c_va_arg,
@@ -801,10 +820,10 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         => data.ty_pl.ty,
         .store, .atomic_store, .set_union_tag, .set_err_return_trace, .memcpy, .memmove, .memset, .dbg_stmt, .dbg_inline_begin, .dbg_inline_end, .vector_store_elem, .breakpoint, .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect => .void_type,
         .comptime_exit => .noreturn_type,
-        .add_wrap, .sub_wrap, .mul_wrap, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr => ir.typeOf(data.bin_op.lhs, ip),
-        .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int => ir.typeOf(data.bin_op.lhs, ip),
-        .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => ir.typeOf(data.un_op, ip),
-        .mul_add => ir.typeOf(data.pl_op.operand, ip),
+        .add_wrap, .sub_wrap, .mul_wrap, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr, .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float, .mul_add => {
+            const ty = ir.instructions.items(.ty)[@backingInt(inst)];
+            return if (ty != .none) ty else ir.typeOf(typeOperand(tag, data).?, ip);
+        },
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err, .cmp_lt_errors_len => .bool_type,
         .int_from_bool => .u1_type,
         .int_from_ptr, .ret_addr, .frame_addr, .save_err_return_trace_index => .usize_type,

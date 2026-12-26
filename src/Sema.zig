@@ -3407,7 +3407,9 @@ fn addInst(sema: *Sema, block: *Block, inst: Ir.Inst) !Ref {
             try sema.checkAddressSpace(block, .{ .base = block.src_base, .loc = .{ .node = .zero } }, sema.ip.keyPayload(.ptr_type, ty).flags.address_space);
     };
     const index: Ir.Inst.Index = @fromBackingInt(@intCast(sema.ir_insts.len));
-    try sema.ir_insts.append(sema.gpa, inst);
+    var typed = inst;
+    if (Ir.typeOperand(inst.tag, inst.data)) |operand| typed.ty = sema.typeOf(operand);
+    try sema.ir_insts.append(sema.gpa, typed);
     try block.instructions.append(sema.gpa, index);
     return index.toRef();
 }

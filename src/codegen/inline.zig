@@ -565,7 +565,7 @@ pub const Copier = struct {
                 try c.body(it.elseBody());
             },
         }
-        c.insts.set(@backingInt(c.index(i)), .{ .tag = tag, .data = data });
+        c.insts.set(@backingInt(c.index(i)), .{ .tag = tag, .data = data, .ty = from.instructions.items(.ty)[@backingInt(i)] });
     }
 };
 

@@ -3523,6 +3523,7 @@ const Walker = struct {
             .sub_with_overflow => .sub_wrap,
             else => .mul_wrap,
         };
+        ir.instructions.items(.ty)[next] = ir.instructions.items(.data)[next].ty_pl.ty;
         ir.instructions.items(.data)[next] = .{ .bin_op = .{ .lhs = bin.lhs, .rhs = bin.rhs } };
         if (always) w.s.exact.set(next);
     }
