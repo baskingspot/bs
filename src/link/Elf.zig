@@ -91,6 +91,9 @@ pub const Options = struct {
     /// std's start code raises the stack limit to (`--stack`; upstream's
     /// default is 16 MiB).
     stack_size: u64 = 16 * 1024 * 1024,
+    /// `-z max-page-size`: what segments start on. Null for the
+    /// architecture's default.
+    max_page_size: ?u64 = null,
     /// Threads to link with, the calling thread included; null means one
     /// per CPU. The output is the same for any number.
     threads: ?usize = null,
@@ -1150,7 +1153,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const r_end = if (has_cfi) hdr_off + hdr_room else pcs_end;
     // aarch64 Linux kernels may use pages of up to 64 KiB, which segments
     // must start on, as upstream's (lld's) aarch64 output does.
-    const seg_align: u64 = if (options.arch == .aarch64) 0x10000 else page_size;
+    const seg_align: u64 = options.max_page_size orelse if (options.arch == .aarch64) 0x10000 else page_size;
     const rx_start = if (has_rx) std.mem.alignForward(u64, r_end, seg_align) else r_end;
     const plt_off = if (has_dyn) std.mem.alignForward(u64, rx_start, 16) else rx_start;
     starts[text] = forward(aligns[text], base, plt_off + plt_size);
@@ -3502,6 +3505,30 @@ test "a swapped atom's code takes the old one's place" {
     try testing.expect(std.mem.isAligned(at, 64));
     const from = std.mem.find(u8, image, "caller").?;
     try testing.expectEqual(at, @as(usize, @intCast(@as(i64, @intCast(from)) + std.mem.readInt(i32, image[from - 4 ..][0..4], .little))));
+}
+
+test "segments start on -z max-page-size" {
+    const gpa = testing.allocator;
+    const start: SymbolKey = .fromName("_start");
+    const atoms = [_]Atom{
+        .{ .key = start, .name = "_start", .section = .text, .bytes = "\xcc", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("v"), .name = "v", .section = .data, .bytes = "v", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+    };
+    for ([_]u64{ 0x1000, 0x4000, 0x200000 }) |size| {
+        const image = try emit(gpa, testing.io, &atoms, .{ .entry = start, .max_page_size = size });
+        defer gpa.free(image);
+        const eh = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
+        const phdrs = std.mem.bytesAsSlice(elf.Elf64.Phdr, image[@intCast(eh.e_phoff)..][0 .. @as(usize, eh.e_phnum) * @sizeOf(elf.Elf64.Phdr)]);
+        var n: usize = 0;
+        for (phdrs) |ph| if (ph.type == .LOAD) {
+            try testing.expectEqual(size, ph.@"align");
+            // No two segments share a page.
+            try testing.expectEqual(n * size, ph.offset);
+            try testing.expectEqual(0, ph.vaddr % size);
+            n += 1;
+        };
+        try testing.expectEqual(3, n);
+    }
 }
 
 test "zeroed variables aligned past 4 MiB" {

@@ -39,6 +39,9 @@ build --summary all
 refuse "configured"
 expect "compile lib shared debug native cached"
 
+# What a build script gets from `b.graph.zig_exe`.
+"$bs" libc | grep -q '^include_dir=' || fail "bs libc names include_dir"
+
 # An edit, then the run and test steps: the test runner speaks the build
 # runner's protocol.
 sed -i 's/"hello"/"howdy"/' src/greet.zig src/main.zig

@@ -86,6 +86,8 @@ pub const Options = struct {
     /// `--stack`: the main thread's stack size in bytes, which std's start
     /// code sets from PT_GNU_STACK; upstream's default is 16 MiB.
     stack_size: u64 = 16 * 1024 * 1024,
+    /// `-z max-page-size`: a power of two that ELF segments start on.
+    max_page_size: ?u64 = null,
     /// `-headerpad <hex>` and `-headerpad_max_install_names`.
     header_pad: MachO.HeaderPad = .default,
     /// `-fsingle-threaded`.
@@ -397,12 +399,11 @@ const LinkSetting = struct {
             else
                 !opts.link_libc or opts.musl or std.mem.eql(u8, s.value, Glibc.interp(if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64)),
             .@"--image-base" => !executable and !opts.dynamic,
-            // ELF only, and how bs links: its pages have 4096 bytes, no image
-            // needs text relocations, and an executable leaves no name
-            // undefined.
-            .@"-z" => macos or (!executable and !opts.dynamic) or for ([_][]const u8{ "relro", "now", "notext", "undefs", "max-page-size=4096", "common-page-size=4096" }) |same| {
+            // ELF only, and how bs links: no image needs text relocations,
+            // and an executable leaves no name undefined.
+            .@"-z" => macos or (!executable and !opts.dynamic) or for ([_][]const u8{ "relro", "now", "notext", "undefs", "common-page-size=4096" }) |same| {
                 if (std.mem.eql(u8, s.value, same)) break true;
-            } else executable and std.mem.eql(u8, s.value, "defs"),
+            } else maxPageSize(s.value) != null or (executable and std.mem.eql(u8, s.value, "defs")),
             // What bs's code needs of its addresses.
             .@"-mcmodel" => std.mem.eql(u8, s.value, "default") or std.mem.eql(u8, s.value, "small"),
             // Upstream's own ELF linker takes them as `-l`; lld, which links
@@ -413,6 +414,15 @@ const LinkSetting = struct {
         };
     }
 };
+
+/// The size that `-z max-page-size=<size>` asks for, if bs can link with it:
+/// an executable's base address is a multiple of no more than 2 MiB.
+fn maxPageSize(z: []const u8) ?u64 {
+    const prefix = "max-page-size=";
+    if (!std.mem.startsWith(u8, z, prefix)) return null;
+    const size = std.fmt.parseUnsigned(u64, z[prefix.len..], 0) catch return null;
+    return if (size >= 0x1000 and size <= 0x200000 and std.math.isPowerOfTwo(size)) size else null;
+}
 
 /// Include directory options of C, with their group's bit (upstream's
 /// `ClangSearchSanitizer`, which drops a directory given twice in a group).
@@ -749,7 +759,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             // `builtin.zig_backend` names (`llvmBackend`).
             opts.use_llvm = arg[2] == 'l';
         } else if (std.meta.stringToEnum(LinkSetting.Name, arg)) |name| {
-            try link_settings.append(arena, .{ .name = name, .value = nextArg(args, &i, arg) });
+            const value = nextArg(args, &i, arg);
+            if (name == .@"-z") opts.max_page_size = maxPageSize(value) orelse opts.max_page_size;
+            try link_settings.append(arena, .{ .name = name, .value = value });
         } else if (std.mem.cutPrefix(u8, arg, "-mcmodel=")) |value| {
             try link_settings.append(arena, .{ .name = .@"-mcmodel", .value = value });
         } else if (ignored_flags.has(arg)) {
@@ -1447,7 +1459,10 @@ test "an option bs has no code for is refused where it would change the output" 
         .{ .args = &.{ "-z", "defs" }, .command = .build_obj, .refused = false },
         .{ .args = &.{ "-z", "lazy" }, .target = &macos, .refused = false },
         .{ .args = &.{ "-z", "notext", "-z", "defs", "-z", "max-page-size=4096" }, .refused = false },
-        .{ .args = &.{ "-z", "max-page-size=65536" } },
+        .{ .args = &.{ "-z", "max-page-size=0x10000" }, .refused = false },
+        .{ .args = &.{ "-z", "max-page-size=5000" } },
+        .{ .args = &.{ "-z", "max-page-size=2048" } },
+        .{ .args = &.{ "-z", "max-page-size=0x400000" } },
         .{ .args = &.{ "-z", "defs", "-dynamic" }, .command = .build_lib },
         .{ .args = &.{ "-mcmodel", "small" }, .refused = false },
         .{ .args = &.{ "-mcmodel", "large" } },
