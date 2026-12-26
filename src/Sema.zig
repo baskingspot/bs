@@ -6416,15 +6416,8 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
         try sema.declareDependency(.{ .embed_file = index });
         return .fromInterned(try sema.stringLiteral(sema.zcu.embed_files.values()[index].bytes));
     }
-    const module = fe.module(file.module);
-    const root: []const u8 = module.abs_root_dir orelse
-        Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
-        return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-    const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
-    const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, name });
-    if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
+    const sub_path = try fe.pathInModule(sema.arena, file, name) orelse
         return sema.fail(block, sema.callArgSrc(src, false, 0), "embed of file outside package path: '{s}'", .{name});
-    const sub_path = full[root.len + 1 ..];
     try sema.bcRefuse();
     const index = sema.zcu.embedFile(file.module, sub_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -7953,9 +7946,7 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         else
             sema.zcu.moduleRootFile(m).?
     else if (std.mem.endsWith(u8, path, ".zig")) blk: {
-        const dir = Io.Dir.path.dirname(this_file.sub_path) orelse "";
-        const sub = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ dir, path });
-        if (std.mem.eql(u8, sub, "..") or std.mem.startsWith(u8, sub, "../")) return sema.fail(block, src, "import of file outside module path", .{});
+        const sub = try fe.pathInModule(sema.arena, this_file, path) orelse return sema.fail(block, src, "import of file outside module path", .{});
         const key = try sema.arena.print("{d}:{s}", .{ @backingInt(this_file.module), sub });
         const file_index = fe.file_map.get(key) orelse return sema.fail(block, src, "unable to find '{s}'", .{path});
         break :blk @backingInt(file_index);
@@ -7987,17 +7978,8 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     };
     const file = sema.zcu.file(sema.file);
     const zon_module = dep orelse file.module;
-    const sub_path = if (dep) |m| sema.zcu.fe.module(m).root_file else blk: {
-        const module = sema.zcu.fe.module(file.module);
-        const root: []const u8 = module.abs_root_dir orelse
-            Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
-            return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-        const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
-        const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, path });
-        if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
-            return sema.fail(block, src, "import of file outside module path: '{s}'", .{path});
-        break :blk full[root.len + 1 ..];
-    };
+    const sub_path = if (dep) |m| sema.zcu.fe.module(m).root_file else try sema.zcu.fe.pathInModule(sema.arena, file, path) orelse
+        return sema.fail(block, src, "import of file outside module path: '{s}'", .{path});
     try sema.bcRefuse();
     const index = sema.zcu.embedFile(zon_module, sub_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

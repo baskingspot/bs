@@ -1976,17 +1976,39 @@ fn collectZonImports(fe: *const Frontend, f: *const File, names: []const u8) ![]
     return list.toOwnedSlice(gpa);
 }
 
-/// The path of the ZON file `@import(name)` in `f` reads, relative to its
-/// module's root directory, allocated with `gpa`; null if `name` is not a
-/// ZON file inside the module (a path outside it is Sema's error).
-fn resolveZonImport(fe: *const Frontend, f: *const File, name: []const u8) !?[]const u8 {
-    if (!std.mem.endsWith(u8, name, ".zon") or fe.depModule(f.module, name) != null) return null;
-    const sub_path = try Io.Dir.path.resolveAllocPosix(fe.gpa, &.{ Io.Dir.path.dirname(f.sub_path) orelse "", name });
-    if (std.mem.eql(u8, sub_path, "..") or std.mem.startsWith(u8, sub_path, "../")) {
-        fe.gpa.free(sub_path);
+/// The path of file `name` as `f` names it in an `@import` or `@embedFile`,
+/// relative to their module's root directory, allocated with `gpa`; null if
+/// it is outside.
+pub fn pathInModule(fe: *const Frontend, gpa: Allocator, f: *const File, name: []const u8) !?[]const u8 {
+    const dir = Io.Dir.path.dirname(f.sub_path) orelse "";
+    const lexical = try Io.Dir.path.resolveAllocPosix(gpa, &.{ dir, name });
+    if (!Io.Dir.path.isAbsolutePosix(lexical) and !std.mem.eql(u8, lexical, "..") and !std.mem.startsWith(u8, lexical, "../")) {
+        if (!std.mem.eql(u8, lexical, ".")) return lexical;
+        gpa.free(lexical);
         return null;
     }
-    return sub_path;
+    gpa.free(lexical);
+    // It may leave the directory and come back.
+    const m = fe.module(f.module);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = m.abs_root_dir orelse Io.Dir.cwd().realPathFileAlloc(fe.io, m.root_dir, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const full = try Io.Dir.path.resolveAllocPosix(arena, &.{ root, dir, name });
+    const rest = std.mem.cutPrefix(u8, full, std.mem.trimEnd(u8, root, "/")) orelse return null;
+    const sub_path = std.mem.cutPrefix(u8, rest, "/") orelse return null;
+    return if (sub_path.len == 0) null else try gpa.dupe(u8, sub_path);
+}
+
+/// The path of the ZON file `@import(name)` in `f` reads (`pathInModule`),
+/// or null if `name` is not a ZON file inside the module (a path outside it
+/// is Sema's error).
+fn resolveZonImport(fe: *const Frontend, f: *const File, name: []const u8) !?[]const u8 {
+    if (!std.mem.endsWith(u8, name, ".zon") or fe.depModule(f.module, name) != null) return null;
+    return fe.pathInModule(fe.gpa, f, name);
 }
 
 /// The file `@import(name)` in `f` loads, or null if the frontend leaves
@@ -1999,12 +2021,8 @@ fn resolveImport(fe: *const Frontend, f: *const File, name: []const u8) !?Import
         return .{ .module = m, .sub_path = try gpa.dupe(u8, fe.module(m).root_file) };
     }
     if (std.mem.endsWith(u8, name, ".zig")) {
-        const sub_path = try Io.Dir.path.resolveAllocPosix(gpa, &.{ Io.Dir.path.dirname(f.sub_path) orelse "", name });
         // A path outside the module is Sema's error, at the import.
-        if (std.mem.eql(u8, sub_path, "..") or std.mem.startsWith(u8, sub_path, "../")) {
-            gpa.free(sub_path);
-            return null;
-        }
+        const sub_path = try fe.pathInModule(gpa, f, name) orelse return null;
         return .{ .module = f.module, .sub_path = sub_path };
     }
     if (fe.familyModule(f.module, name)) |m| return .{ .module = m, .sub_path = try gpa.dupe(u8, fe.module(m).root_file) };

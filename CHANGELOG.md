@@ -8,6 +8,8 @@ Changes a user of bs notices, newest first, in the
 ### Fixed
 
 - A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.
+- `@import` and `@embedFile` take a path that leaves the module's directory and comes back, such as `../src/a.zig`, and an absolute one inside it. In `/`, bs also refused every ZON import and embedded file.
+- Errors name files without a leading `/` when bs runs in `/`, as in a container.
 
 ## [0.2.2] - 2026-12-25
 

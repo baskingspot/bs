@@ -229,8 +229,8 @@ pub const Paths = struct {
     }
 
     fn under(path: []const u8, dir: []const u8) ?[]const u8 {
-        if (path.len <= dir.len or !std.mem.startsWith(u8, path, dir) or path[dir.len] != '/') return null;
-        return path[dir.len + 1 ..];
+        const rest = std.mem.cutPrefix(u8, path, std.mem.trimEnd(u8, dir, "/")) orelse return null;
+        return std.mem.cutPrefix(u8, rest, "/");
     }
 
     /// The location of byte span `start..end` (main at `main`) in `source`.

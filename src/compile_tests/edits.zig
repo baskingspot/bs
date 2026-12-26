@@ -743,6 +743,29 @@ test "a project's modules named compiler_rt and builtin" {
     }.check);
 }
 
+test "imports and embeds by paths that leave the module's directory and return" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m/b.zig", "pub const b: u8 = 5;\n");
+            try p.write("m/c.zon", ".{ .c = 6 }\n");
+            try p.write("m/d", "d");
+            for ([_][]const u8{ "../m", try p.at("m") }) |dir| {
+                try p.write("m/app.zig", try p.arena.print(
+                    \\const c: struct {{ c: u8 }} = @import("{0s}/c.zon");
+                    \\pub fn main() u8 {{
+                    \\    return @import("{0s}/b.zig").b + c.c + @embedFile("{0s}/d")[0];
+                    \\}}
+                    \\
+                , .{dir}));
+                try p.expectExit("m/app.zig", .{}, 5 + 6 + 'd');
+                try p.full("m/app.zig", .{});
+            }
+            try p.write("m/app.zig", "pub fn main() void {\n    _ = @import(\"../b.zig\");\n}\n");
+            try testing.expect(std.mem.find(u8, (try p.build("m/app.zig", .{})).?, "import of file outside module path") != null);
+        }
+    }.check);
+}
+
 test "@src names the root module, also after a donor whose root has another name" {
     try with(struct {
         fn check(p: *Project) !void {
