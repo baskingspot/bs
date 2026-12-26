@@ -7323,3 +7323,46 @@ pub const case_6000 = .{ struct {
         return sum;
     }
 }.run, 0 };
+
+/// `inline else` enumerates an inferred error set, the integers no other
+/// prong lists, whatever their width, and a packed struct's values; at
+/// comptime an unnamed tag still takes the `_` prong beside it.
+pub const case_5801 = .{ struct {
+    fn fails(x: u8) !u8 {
+        return switch (x) {
+            0 => error.One,
+            1 => error.Three,
+            else => x,
+        };
+    }
+    noinline fn nameLen(x: u8) usize {
+        return fails(x) catch |err| switch (err) {
+            inline else => |e| @errorName(e).len,
+        };
+    }
+    noinline fn gaps(x: i40) i64 {
+        return switch (x) {
+            -1 << 39...-3, 0, 2...(1 << 39) - 1 => 0,
+            inline else => |v| comptime v * 100,
+        };
+    }
+    noinline fn bits(x: packed struct(u2) { a: bool, b: bool }) u8 {
+        return switch (x) {
+            .{ .a = true, .b = true } => 40,
+            inline else => |v| if (v.b) 7 else 0,
+        };
+    }
+    fn open(x: enum(u8) { a, b, _ }) u8 {
+        return switch (x) {
+            .a => 1,
+            inline else => 2,
+            _ => 3,
+        };
+    }
+    pub fn start() i64 {
+        if (nameLen(0) != 3 or nameLen(1) != 5 or nameLen(9) != 9) return 1;
+        if (gaps(-3) != 0 or gaps(-2) != -200 or gaps(-1) != -100 or gaps(0) != 0 or gaps(1) != 100) return 2;
+        if (bits(.{ .a = true, .b = true }) != 40 or bits(.{ .a = false, .b = true }) != 7) return 3;
+        return comptime open(@fromBackingInt(9)) + @as(u8, 10) * open(.b);
+    }
+}.start, 23 };

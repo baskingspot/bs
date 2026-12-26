@@ -18472,7 +18472,7 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
             },
             .bool => seen.values.count() == 2,
             .void => seen.values.count() == 1,
-            .int, .@"struct", .@"union" => try sema.switchCoversAllInts(&seen, operand_ty),
+            .int => try sema.switchCoversAllInts(&seen, operand_ty),
             else => false,
         };
         if (all_handled) return sema.fail(parent, else_src, "unreachable else prong; all cases already handled", .{});
@@ -18523,7 +18523,7 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
         } else if (!sema.isOwnIes(operand_ty))
             return sema.fail(parent, src, "else prong required when switching on type '{f}'", .{sema.fmtType(.anyerror_type)}),
         .void => if (cases.items.len == 0) return sema.fail(parent, src, "switch must handle all possibilities", .{}),
-        .int, .@"struct", .@"union" => if (!try sema.switchCoversAllInts(&seen, operand_ty))
+        .int => if (!try sema.switchCoversAllInts(&seen, operand_ty))
             return sema.fail(parent, src, "switch must handle all possibilities", .{}),
         else => return sema.fail(parent, src, "else prong required when switching on type '{f}'", .{sema.fmtType(operand_ty)}),
     };
@@ -18582,9 +18582,16 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
         // handles. With a comptime-known operand, only its value: as
         // upstream, only the matching prong is analyzed, so the type need
         // not be enumerable (a non-exhaustive enum, a wide integer). Not
-        // in a switch loop, whose `continue` dispatches other values.
-        const known: ?Index = if (sb.has_continue) null else if (sema.resolveValue(cond)) |v| if (sema.isUndef(v)) null else v else null;
-        const all = if (known) |*v| v[0..1] else try sema.switchAllValues(parent, else_src, operand_ty, under_prong != null or is_union);
+        // in a switch loop, whose `continue` dispatches other values, nor
+        // beside a `_` prong, which takes the unnamed ones.
+        const known: ?Index = if (sb.has_continue or under_prong != null) null else if (sema.resolveValue(cond)) |v| if (sema.isUndef(v)) null else v else null;
+        const by_ranges = known == null and Type.class(ip, operand_ty) == .int;
+        if (by_ranges) {
+            var c = e;
+            c.ranges = try sema.switchUnhandledInts(&seen, operand_ty);
+            try cases.append(sema.arena, c);
+        }
+        const all = if (known) |*v| v[0..1] else if (by_ranges) &.{} else try sema.switchAllValues(parent, else_src, operand_ty, under_prong != null or is_union);
         for (all) |v| {
             for (cases.items) |c| {
                 if (try sema.switchCaseMatches(c, v)) break;
@@ -18614,15 +18621,15 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
             var one = c;
             one.ranges = &.{};
             for (c.items, 0..) |item, k| {
-                if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .item) else src);
+                if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .item) else else_src);
                 first = false;
                 one.items = try sema.arena.dupe(Index, &.{item});
                 try expanded.append(sema.arena, one);
             }
             for (c.ranges, 0..) |r, k| {
                 var v = r[0];
-                while (true) : (v = try sema.nextInt(operand_ty, v)) {
-                    if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .range) else src);
+                while (true) : (v = try sema.offsetInt(operand_ty, v, 1)) {
+                    if (!first and sema.bc == null) try sema.emitBackwardBranch(parent, if (c.index) |i| src.switchItem(i, k, .range) else else_src);
                     if (expanded.items.len >= 1 << 12) try sema.bcRefuse();
                     first = false;
                     one.items = try sema.arena.dupe(Index, &.{v});
@@ -18650,7 +18657,7 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
     return sema.switchProngsRuntime(parent, src, inst, cond, operand, cases.items, under_case, capture_inst);
 }
 
-/// Every value of `ty`, for `inline else`; with `named_only`, every named
+/// Every value of `ty`, not an integer type, for `inline else`; with `named_only`, every named
 /// tag of a non-exhaustive enum whose switch has a `_` prong.
 fn switchAllValues(sema: *Sema, block: *Block, src: Src, ty: Index, named_only: bool) CompileError![]const Index {
     const ip = sema.ip;
@@ -18662,19 +18669,11 @@ fn switchAllValues(sema: *Sema, block: *Block, src: Src, ty: Index, named_only: 
             if (info.nonexhaustive and !named_only) return sema.fail(block, src, "cannot enumerate values of type '{f}' for 'inline else'", .{sema.fmtType(ty)});
             for (info.field_defaults) |fv| try vals.append(sema.arena, try sema.intern(.{ .enum_tag = .{ .ty = ty, .int = fv } }));
         },
-        .error_set => switch (ip.indexToKey(ty)) {
-            .error_set_type => |names| for (names) |name| {
-                try vals.append(sema.arena, try sema.intern(.{ .err = .{ .ty = ty, .name = name } }));
-            },
-            else => return sema.fail(block, src, "cannot enumerate values of type '{f}' for 'inline else'", .{sema.fmtType(ty)}),
+        .error_set => {
+            const names = try sema.errorSetNames(block, src, ty) orelse return sema.fail(block, src, "cannot enumerate values of type '{f}' for 'inline else'", .{sema.fmtType(ty)});
+            for (names) |name| try vals.append(sema.arena, try sema.intern(.{ .err = .{ .ty = ty, .name = name } }));
         },
-        .int => {
-            const info = Type.intInfo(ip, ty);
-            if (info.bits > 12) return sema.fail(block, src, "cannot enumerate values of type '{f}' for 'inline else'", .{sema.fmtType(ty)});
-            var x = ip.intValue(i64, try sema.minIntValue(ty)).?;
-            const max = ip.intValue(i64, try sema.maxIntValue(ty)).?;
-            while (x <= max) : (x += 1) try vals.append(sema.arena, try sema.intValue(ty, x));
-        },
+        .void => try vals.append(sema.arena, .void_value),
         else => return sema.fail(block, src, "cannot enumerate values of type '{f}' for 'inline else'", .{sema.fmtType(ty)}),
     }
     return vals.items;
@@ -18790,12 +18789,12 @@ fn matchingProng(sema: *Sema, cases: []const SwitchCase, v: Index) !?SwitchCase 
     return null;
 }
 
-/// The value after `v`, which is not the last one of int type `ty`.
-fn nextInt(sema: *Sema, ty: Index, v: Index) !Index {
+/// `v + offset`, a value of int type `ty`.
+fn offsetInt(sema: *Sema, ty: Index, v: Index, offset: i2) !Index {
     var space: [2]std.math.big.Limb = undefined;
     const x = sema.ip.intToBig(v, &space);
     var next: std.math.big.int.Mutable = .init(try sema.arena.alloc(std.math.big.Limb, x.limbs.len + 1), 0);
-    next.addScalar(x, 1);
+    next.addScalar(x, offset);
     return sema.bigToValue(ty, next.toConst());
 }
 
@@ -18811,16 +18810,24 @@ fn switchCaseMatches(sema: *Sema, c: SwitchCase, v: Index) !bool {
     return false;
 }
 
-/// Whether the items and ranges `seen` cover every value of int type `ty`,
-/// or of packed type `ty`'s backing integer: they are distinct values of
-/// the type, so they do if there are as many as it has values.
+/// The ranges of int type `ty` between those in `seen`.
+fn switchUnhandledInts(sema: *Sema, seen: *const SwitchSeen, ty: Index) ![][2]Index {
+    var gaps: std.ArrayList([2]Index) = .empty;
+    const max = try sema.maxIntValue(ty);
+    var first = try sema.minIntValue(ty);
+    for (seen.ranges.items) |r| {
+        if (r.first != first) try gaps.append(sema.arena, .{ first, try sema.offsetInt(ty, r.first, -1) });
+        if (r.last == max) return gaps.items;
+        first = try sema.offsetInt(ty, r.last, 1);
+    }
+    try gaps.append(sema.arena, .{ first, max });
+    return gaps.items;
+}
+
+/// Whether the items and ranges `seen` cover every value of int type `ty`.
 fn switchCoversAllInts(sema: *Sema, seen: *const SwitchSeen, ty: Index) !bool {
     const ip = sema.ip;
     if (ty == .comptime_int_type) return false;
-    if (Type.isPacked(ip, ty)) {
-        const bits = Type.intInfo(ip, ip.structInfo(ty).tag_type).bits;
-        return bits < 64 and seen.values.count() == @as(u64, 1) << @intCast(bits);
-    }
     // The prongs' ranges are disjoint, so they cover the type when their
     // lengths add up to its size.
     const info = Type.intInfo(ip, ty);

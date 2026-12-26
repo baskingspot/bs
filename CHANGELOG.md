@@ -22,6 +22,8 @@ Changes a user of bs notices, newest first, in the
 - A build after an edit reports the errors a first build does. An error in a function whose callers had not changed had no `ref:` line.
 - `bs build --watch` builds again when an embedded file or a ZON file changes also after an edit elsewhere. After an edit that left the code that reads such a file alone, it no longer watched the file.
 - With `--error-format=json`, an error has all its notes, where bs left out those past the 64th, and its texts are always strings. A message with a byte that is not UTF-8, or a source line cut inside a character, was an array of numbers.
+- A `switch` with `inline else` works on the inferred error set of a function (`f() catch |err| switch (err) { inline else => |e| ... }`) and on integers of more than 12 bits, within the branch quota. bs said it cannot enumerate their values.
+- At comptime, an unnamed value of a non-exhaustive enum takes the `_` prong of a `switch` that also has `inline else`. It took the `inline else` prong.
 - `if (c) .{ .a = x } else null`, `orelse` and other places that join a struct literal of run-time values without a type with `null`, an error or the same literal compile again. bs 0.2.1 and 0.2.2 refused them with `expected type '?struct { u32 }'`.
 - A project's module may be called `compiler_rt` or `builtin`. bs gave its importers a module of its own instead.
 - `@import` and `@embedFile` take a path that leaves the module's directory and comes back, such as `../src/a.zig`, and an absolute one inside it. In `/`, bs also refused every ZON import and embedded file.
