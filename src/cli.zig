@@ -121,7 +121,7 @@ pub fn run(init_std: std.process.Init) !void {
         if (listen) return protocol.serveFailure(init, d);
         diag.printDiagnostics(init.io, d, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
         std.process.exit(1);
-    } else diag.fatal("unknown command: {s}", .{cmd});
+    } else diag.fatal("unknown command: {s} (`bs help` lists bs's commands; for zig's others, such as init and fetch, run upstream zig)", .{cmd});
 
     for (args[2..]) |a| {
         if (std.mem.eql(u8, a, "--")) break;
