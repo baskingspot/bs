@@ -7603,7 +7603,9 @@ the choice instead of failing:
   host's features bs accepts; std takes its SSE paths, as upstream's on
   a CPU without AVX. Clamping keeps native builds off std's asm paths
   that need YMM registers or instructions the assembler lacks (vaes,
-  sha); nothing asked for that CPU, unlike an explicit one. A build
+  sha); nothing asked for that CPU, unlike an explicit one. Inline
+  assembly is not clamped (`cpu.Resolved.host`): a program that asks
+  CPUID and then runs SHA-NI assembles natively, as upstream. A build
   script that looks at the host's features sees the unclamped CPU;
   fastmem's agrees with its module because it passes its decision in
   an options module rather than recomputing it.

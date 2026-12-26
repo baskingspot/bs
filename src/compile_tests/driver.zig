@@ -258,6 +258,29 @@ test "the target decides the code, and a cache keeps each target's apart" {
     }.check);
 }
 
+// `builtin.cpu` is the host's CPU clamped to x86-64-v2, but a program may ask
+// CPUID before it runs an instruction past that.
+test "native inline assembly uses the host's instructions" {
+    const host = try std.zig.system.resolveTargetQuery(testing.io, .{});
+    if (host.cpu.arch != .x86_64 or host.os.tag != .linux or !host.cpu.has(.x86, .sha)) return error.SkipZigTest;
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("a.zig",
+                \\pub const panic = @import("std").debug.no_panic;
+                \\export fn rounds() void {
+                \\    asm volatile ("sha256msg1 %%xmm1, %%xmm2");
+                \\}
+                \\
+            );
+            var listener = try listen(p, .build_obj, &.{try p.at("a.zig")});
+            const reply = try listener.update(.none);
+            try expectNoErrors(reply);
+            const image = try Dir.cwd().readFileAlloc(p.threaded.io(), reply.output.?.bin.?, p.arena, .limited(1 << 24));
+            try testing.expect(std.mem.find(u8, image, "\x0f\x38\xcc\xd1") != null);
+        }
+    }.check);
+}
+
 // What upstream's fuzzer reads: a counter for each point, and its address.
 test "-ffuzz counts the arms that run, in the modules that fuzz" {
     try with(struct {

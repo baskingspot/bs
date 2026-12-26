@@ -59,7 +59,8 @@ const Zcu = @import("Zcu.zig");
 /// without memory forwarding (`BS_FORWARD=off`) as `+noforward`. A CPU
 /// other than the target's default (`-mcpu`), which changes builtin and the code
 /// generated for every function, follows the target as `@<model>` and its
-/// feature words (`cpu.cacheName`). A backend other than upstream's Debug
+/// feature words (`cpu.cacheName`), and the host's CPU, whose features inline
+/// assembly may use, as `~` and its feature words. A backend other than upstream's Debug
 /// default for the target (`Options.zigBackend`: `-fno-llvm` on aarch64),
 /// which changes what Sema accepts (tail calls) and how
 /// memory builtins are lowered, follows as `=<backend>`, and modules with
@@ -71,6 +72,10 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
     var s: std.ArrayList(u8) = .empty;
     try s.appendSlice(arena, opts.bs_target.name());
     try s.appendSlice(arena, cpu_name);
+    if (opts.host_cpu) |host| {
+        try s.append(arena, '~');
+        for (host.features.ints) |w| try s.print(arena, ":{x}", .{w});
+    }
     if (opts.fuzz) {
         try s.appendSlice(arena, "+fuzz");
         if (!opts.root_fuzz) try s.appendSlice(arena, "-root");
@@ -131,7 +136,7 @@ fn donorOptions(opts: *const options.Options, main_is_std: bool) u64 {
             // Another std for the whole compilation (`Frontend.init`).
             .modules => for (value) |m| if (std.mem.eql(u8, m.name, "std")) h.update(m.path),
             // The store seed has them (`cacheTarget`).
-            .bs_target, .cpu, .fuzz, .root_fuzz, .error_tracing, .no_builtin, .use_llvm => {},
+            .bs_target, .cpu, .host_cpu, .fuzz, .root_fuzz, .error_tracing, .no_builtin, .use_llvm => {},
             // `donorKey` has the directory they name.
             .zig_lib_dir => {},
             // Only builtin, or which files there are and what they are
@@ -1176,6 +1181,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     zcu.name_pins = pins.*;
     zcu.single_threaded = opts.single_threaded;
     zcu.cpu = opts.cpu;
+    zcu.host_cpu = opts.host_cpu;
     zcu.backend = opts.zigBackend();
     // libSystem, macOS's libc, is linked into every executable.
     zcu.link_libc = opts.link_libc or opts.bs_target == .aarch64_macos;
