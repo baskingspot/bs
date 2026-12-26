@@ -705,7 +705,25 @@ pub const Src = struct {
             .store_operand => |off| {
                 const node = off.toAbsolute(src.base);
                 const operand: ?Ast.Node.Index = switch (tree.nodeTag(node)) {
-                    .assign => tree.nodeData(node).node_and_node[1],
+                    .assign,
+                    .assign_mul,
+                    .assign_div,
+                    .assign_mod,
+                    .assign_add,
+                    .assign_sub,
+                    .assign_shl,
+                    .assign_shl_sat,
+                    .assign_shr,
+                    .assign_bit_and,
+                    .assign_bit_xor,
+                    .assign_bit_or,
+                    .assign_mul_wrap,
+                    .assign_add_wrap,
+                    .assign_sub_wrap,
+                    .assign_mul_sat,
+                    .assign_add_sat,
+                    .assign_sub_sat,
+                    => tree.nodeData(node).node_and_node[1],
                     else => if (tree.fullVarDecl(node)) |vd| vd.ast.init_node.unwrap() else null,
                 };
                 return tree.nodeToSpan(operand orelse node);
@@ -6099,7 +6117,16 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         .inplace_arith_result_ty => blk: {
             const lhs = sema.resolveInst(@fromBackingInt(ext.operand));
             const ty = sema.typeOf(lhs);
-            break :blk .fromInterned(if (Type.class(sema.ip, ty) == .pointer) .usize_type else ty);
+            if (Type.class(sema.ip, ty) != .pointer) break :blk .fromInterned(ty);
+            break :blk .fromInterned(switch (Type.ptrInfo(sema.ip, ty).flags.size) {
+                // An error, which this type makes the operand's.
+                .one, .slice => ty,
+                // `a -= b` may subtract a pointer.
+                .many, .c => switch (@as(Zir.Inst.InplaceOp, @fromBackingInt(@intCast(ext.small)))) {
+                    .add_eq => .usize_type,
+                    .sub_eq => .generic_poison_type,
+                },
+            });
         },
         .round_op => blk: {
             const extra = sema.code.extraData(Zir.Inst.BinNode, ext.operand).data;
@@ -11569,10 +11596,10 @@ fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr:
     const ptr_ty_in = sema.typeOf(ptr);
     const p = Type.ptrInfo(ip, ptr_ty_in);
     if (p.flags.size != .many and p.flags.size != .c) return sema.fail(block, src, "invalid pointer arithmetic operand: '{f}'", .{sema.fmtType(ptr_ty_in)});
-    const n = try sema.coerce(block, .usize_type, uncasted_n, src);
+    const n = try sema.coerce(block, .usize_type, uncasted_n, src.operandSrc(1));
     try sema.resolveLayout(block, src, p.child);
     const elem_size = Type.abiSize(ip, p.child);
-    if (sema.resolveValue(n)) |v| if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    if (sema.resolveValue(n)) |v| if (sema.isUndef(v)) return sema.failUndefAt(block, src.operandSrc(1));
     // An offset in elements of no size moves nothing.
     if (elem_size == 0 and try sema.onePossibleValue(p.child) != null) return ptr;
     // An explicit alignment drops to what the offset keeps, as upstream.
@@ -12763,8 +12790,8 @@ fn cmpFloat(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, 
     const lt0 = sema.typeOf(uncasted_lhs);
     const rt0 = sema.typeOf(uncasted_rhs);
     // `comptime_float` coerces to the other operand's fixed-width float.
-    const lhs = if (lt0 == .comptime_float_type and Type.class(ip, rt0) == .float) try sema.coerce(block, rt0, uncasted_lhs, src) else uncasted_lhs;
-    const rhs = if (rt0 == .comptime_float_type and Type.class(ip, lt0) == .float) try sema.coerce(block, lt0, uncasted_rhs, src) else uncasted_rhs;
+    const lhs = if (lt0 == .comptime_float_type and Type.class(ip, rt0) == .float) try sema.coerce(block, rt0, uncasted_lhs, src.operandSrc(0)) else uncasted_lhs;
+    const rhs = if (rt0 == .comptime_float_type and Type.class(ip, lt0) == .float) try sema.coerce(block, lt0, uncasted_rhs, src.operandSrc(1)) else uncasted_rhs;
     const lt = sema.typeOf(lhs);
     const rt = sema.typeOf(rhs);
     const lc = Type.class(ip, lt);
@@ -12797,7 +12824,7 @@ fn cmpFloat(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, 
 
     if (l_float and r_float) {
         const dest_ty = if (lc == .comptime_float) rt else if (rc == .comptime_float) lt else if (Type.floatBits(ip, lt) >= Type.floatBits(ip, rt)) lt else rt;
-        return sema.addBinOp(block, cmpTag(op), try sema.coerce(block, dest_ty, lhs, src), try sema.coerce(block, dest_ty, rhs, src));
+        return sema.addBinOp(block, cmpTag(op), try sema.coerce(block, dest_ty, lhs, src.operandSrc(0)), try sema.coerce(block, dest_ty, rhs, src.operandSrc(1)));
     }
 
     // A float and an integer: compare in the float type if the float is
@@ -12856,7 +12883,7 @@ fn cmpFloat(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, 
         const casted = std.math.cast(u16, max_bits) orelse return sema.fail(block, src, "{d} exceeds maximum integer bit count", .{max_bits});
         break :blk try sema.intType(if (dest_signed) .signed else .unsigned, casted);
     };
-    return sema.addBinOp(block, cmpTag(op), try sema.coerce(block, dest_ty, lhs, src), try sema.coerce(block, dest_ty, rhs, src));
+    return sema.addBinOp(block, cmpTag(op), try sema.coerce(block, dest_ty, lhs, src.operandSrc(0)), try sema.coerce(block, dest_ty, rhs, src.operandSrc(1)));
 }
 
 /// `==` and `!=` where an operand is optional: null equals only null, and
@@ -17800,6 +17827,7 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         const a = args[i];
         const b = args[i + 1];
         if (a == .none) continue;
+        const arg_src = src.operandSrc(@intCast(i / 2));
         const this_len = if (b == .none) blk: {
             const obj = sema.resolveInst(a);
             const ty = sema.typeOf(obj);
@@ -17820,7 +17848,6 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
             };
             if (!indexable) {
                 // As upstream: at the operand, with what a for loop takes.
-                const arg_src = src.operandSrc(@intCast(i / 2));
                 const err = sema.fail(block, arg_src, "type '{f}' is not indexable and not a range", .{sema.fmtType(ty)});
                 const span = arg_src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
                 try sema.zcu.addNote(sema.file, span, "for loop operand must be a range, array, slice, tuple, or vector", .{});
@@ -17836,13 +17863,13 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
                 }
                 return err;
             }
-            break :blk try sema.coerce(block, .usize_type, try sema.fieldVal(block, src, obj, "len"), src);
+            break :blk try sema.coerce(block, .usize_type, try sema.fieldVal(block, arg_src, obj, "len"), arg_src);
         } else blk: {
-            const start = try sema.coerce(block, .usize_type, sema.resolveInst(a), src);
-            const end = try sema.coerce(block, .usize_type, sema.resolveInst(b), src);
+            const start = try sema.coerce(block, .usize_type, sema.resolveInst(a), arg_src);
+            const end = try sema.coerce(block, .usize_type, sema.resolveInst(b), arg_src);
             if (sema.resolveValue(start) == .zero_usize) break :blk end;
             // As upstream, the length's overflow is the range's.
-            break :blk try sema.analyzeArithmetic(block, src.operandSrc(@intCast(i / 2)), .sub, end, start);
+            break :blk try sema.analyzeArithmetic(block, arg_src, .sub, end, start);
         };
         if (try sema.resolveDefinedValue(block, src, this_len)) |v| {
             if (len_known) {
@@ -21123,7 +21150,9 @@ fn zirAsm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
         var operand: Ref = .none;
         if (is_type) {
             if (result_ty != .void_type) return sema.failUnsupported(block, src, "inline assembly with more than one result output");
-            result_ty = try sema.resolveType(block, src, o.data.operand);
+            // `asmOperandSrc` parses the file: only for an error.
+            const known_type = sema.typeOf(sema.resolveInst(o.data.operand)) == .type_type;
+            result_ty = try sema.resolveType(block, if (known_type) src else sema.asmOperandSrc(src, true, k), o.data.operand);
             try sema.validateAsmOutputType(block, src, k, result_ty);
         } else {
             operand = sema.resolveInst(o.data.operand);
@@ -21147,7 +21176,7 @@ fn zirAsm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
             return sema.fail(block, sema.asmOperandSrc(src, false, k), "assembly input contains reference to comptime var", .{});
         const ty = sema.typeOf(operand);
         if (ty == .comptime_int_type) operand = try sema.coerce(block, .usize_type, operand, src);
-        if ((try sema.isComptimeOnlyResolved(block, src, sema.typeOf(operand)))) return sema.fail(block, src, "inline assembly input of comptime-only type '{f}'", .{sema.fmtType(sema.typeOf(operand))});
+        if ((try sema.isComptimeOnlyResolved(block, src, sema.typeOf(operand)))) return sema.fail(block, sema.asmOperandSrc(src, false, k), "inline assembly input of comptime-only type '{f}'", .{sema.fmtType(sema.typeOf(operand))});
         try operands.append(gpa, .{
             .name = try sema.getString(sema.zirString(in.data.name)),
             .constraint = try sema.getString(sema.zirString(in.data.constraint)),
