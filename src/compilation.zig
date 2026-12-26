@@ -1019,11 +1019,13 @@ fn startC(init: std.process.Init, job: *const Job) !*CSource.Batch {
     // goes through LLVM, so its C gets the stack protector, as upstream's
     // `Module.create`.
     const macos = opts.bs_target == .aarch64_macos;
+    // Clang has no need of the clamp on bs's own code: its CPU for the
+    // native target is the host's, as upstream's (pipewire's AVX2 files).
     return CSource.start(init.gpa, init.io, init.environ_map, opts.c_sources, .{
         .zig_lib_dir = job.zig_lib_dir,
         .local_cache = job.cache_dirs.local,
         .glibc_version = if (macos) null else opts.glibc_version,
-        .cpu = opts.cpu,
+        .cpu = opts.host_cpu orelse opts.cpu,
         .macos = macos,
         .macos_version = opts.macos_version,
         .link_libc = opts.link_libc or macos,

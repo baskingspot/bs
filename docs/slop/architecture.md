@@ -7607,7 +7607,11 @@ the choice instead of failing:
   that need YMM registers or instructions the assembler lacks (vaes,
   sha); nothing asked for that CPU, unlike an explicit one. Inline
   assembly is not clamped (`cpu.Resolved.host`): a program that asks
-  CPUID and then runs SHA-NI assembles natively, as upstream. A build
+  CPUID and then runs SHA-NI assembles natively, as upstream. Nor are C
+  sources, which Clang compiles (pipewire's AVX2 files, which it also
+  picks by CPUID): bs refuses what the clamp could change between the two,
+  vectors over 16 bytes in the C ABI. translate-c is clamped, since bs
+  compiles its output. A build
   script that looks at the host's features sees the unclamped CPU;
   fastmem's agrees with its module because it passes its decision in
   an options module rather than recomputing it.

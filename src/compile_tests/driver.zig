@@ -260,7 +260,7 @@ test "the target decides the code, and a cache keeps each target's apart" {
 
 // `builtin.cpu` is the host's CPU clamped to x86-64-v2, but a program may ask
 // CPUID before it runs an instruction past that.
-test "native inline assembly uses the host's instructions" {
+test "native inline assembly and C use the host's instructions" {
     const host = try std.zig.system.resolveTargetQuery(testing.io, .{});
     if (host.cpu.arch != .x86_64 or host.os.tag != .linux or !host.cpu.has(.x86, .sha)) return error.SkipZigTest;
     try with(struct {
@@ -272,7 +272,8 @@ test "native inline assembly uses the host's instructions" {
                 \\}
                 \\
             );
-            var listener = try listen(p, .build_obj, &.{try p.at("a.zig")});
+            try p.write("c.c", "#ifndef __SHA__\n#error not the host\n#endif\n");
+            var listener = try listen(p, .build_obj, &.{ try p.at("a.zig"), try p.at("c.c") });
             const reply = try listener.update(.none);
             try expectNoErrors(reply);
             const image = try Dir.cwd().readFileAlloc(p.threaded.io(), reply.output.?.bin.?, p.arena, .limited(1 << 24));
