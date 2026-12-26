@@ -1146,6 +1146,13 @@ test "edits of a linked shared library" {
             options.verify = false;
             try p.expectFull("m.zig", options, "inputs changed");
             try p.expectFull("m.zig", options, "inputs changed");
+            // An object's first strong reference makes the library needed.
+            const linked: Project.Options = .{ .target = options.target, .flags = options.flags, .library = cases.shared, .sources = &.{"c.c"}, .local = "weak", .donors = false };
+            try p.write("m.zig", "extern fn c_fn() c_int;\npub fn main() u8 {\n    return @intCast(c_fn());\n}\n");
+            for ([_]struct { []const u8, []const u8 }{ .{ "__attribute__((weak)) ", "no manifest" }, .{ "", "imports" } }) |step| {
+                try p.write("c.c", try p.arena.print("{s}int shared_get(void);\nint c_fn(void) {{ return shared_get ? shared_get() : 0; }}\n", .{step[0]}));
+                try p.expectFull("m.zig", linked, step[1]);
+            }
         }
     }.check);
 }

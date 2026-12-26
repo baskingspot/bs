@@ -781,7 +781,7 @@ fn Converter(comptime Ctx: type) type {
         fdes: std.AutoHashMapUnmanaged(struct { SymbolKey, u64 }, struct { SymbolKey, u32 }) = .empty,
         unwind: std.ArrayList(MachO.UnwindRecord) = .empty,
         /// How each external name the objects reference resolved.
-        resolved: std.StringHashMapUnmanaged(?Target) = .empty,
+        resolved: std.StringHashMapUnmanaged(Resolved) = .empty,
         /// The strong names nothing defines, each with the objects that
         /// reference it, in input order, for one error per name.
         undefs: std.array_hash_map.String(std.ArrayList([]const u8)) = .empty,
@@ -954,9 +954,7 @@ fn Converter(comptime Ctx: type) type {
             const sym = o.syms[s];
             if (sym.isExternal()) {
                 const name = o.linkName(sym);
-                const gop = try c.resolved.getOrPut(c.in.arena, name);
-                if (!gop.found_existing) gop.value_ptr.* = try c.resolve(name, sym.n_desc & n_weak_ref != 0);
-                if (gop.value_ptr.*) |t| return t;
+                if (try c.global(name, sym.n_desc & n_weak_ref != 0)) |t| return t;
                 if (sym.kind() == macho.N_ABS) return try c.absolute(sym.n_value);
                 if (sym.n_desc & n_weak_ref != 0) {
                     c.weak_used.* = true;
@@ -981,6 +979,18 @@ fn Converter(comptime Ctx: type) type {
                 try c.fail("{s}: relocation against '{s}', in no atom", .{ o.path, o.symName(sym) });
                 return null;
             };
+        }
+
+        const Resolved = struct { target: ?Target, weak: bool };
+
+        /// `resolve`, once per name, and again for the first strong
+        /// reference after weak ones: it makes the import strong.
+        fn global(c: *Self, name: []const u8, weak: bool) !?Target {
+            const gop = try c.resolved.getOrPut(c.in.arena, name);
+            const r = gop.value_ptr;
+            if (!gop.found_existing or (r.weak and !weak and r.target != null and r.target.?.import))
+                r.* = .{ .target = try c.resolve(name, weak), .weak = weak };
+            return r.target;
         }
 
         fn resolve(c: *Self, name: []const u8, weak: bool) !?Target {

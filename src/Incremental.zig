@@ -1258,7 +1258,8 @@ fn linkWithObjects(
         arena: Allocator,
         /// The imports the objects ask for, as a full build's link
         /// requests them (`Emit.InputResolver.importSym`).
-        requested_imports: *std.array_hash_map.Auto(Atom.SymbolKey, void),
+        /// Each import, and whether every reference to it is weak.
+        requested_imports: *std.array_hash_map.Auto(Atom.SymbolKey, bool),
         objects: *Objects,
         places: *const Sections.Places,
         /// `Incremental.lld`, for `weakImport`.
@@ -1279,14 +1280,12 @@ fn linkWithObjects(
         }
 
         pub fn importSym(r: Self, name: []const u8, weak: bool) !?Atom.SymbolKey {
-            _ = weak;
-            if (r.macho) {
-                try r.requested_imports.put(r.arena, Emit.importKey(name), {});
-                return Emit.importKey(name);
+            if (!r.macho) {
+                const g = r.glibc orelse return null;
+                if (Glibc.sharedSymbol(r.shared, name) == null and g.get(name) == null) return null;
             }
-            const g = r.glibc orelse return null;
-            if (Glibc.sharedSymbol(r.shared, name) == null and g.get(name) == null) return null;
-            try r.requested_imports.put(r.arena, Emit.importKey(name), {});
+            // `ElfInput.Converter.global` asks again for a strong reference.
+            try r.requested_imports.put(r.arena, Emit.importKey(name), weak);
             return Emit.importKey(name);
         }
 
@@ -1297,7 +1296,7 @@ fn linkWithObjects(
 
         pub fn weakImport(r: Self, name: []const u8) !?Atom.SymbolKey {
             if (!r.lld or r.glibc == null) return null;
-            try r.requested_imports.put(r.arena, Emit.importKey(name), {});
+            try r.requested_imports.put(r.arena, Emit.importKey(name), true);
             return Emit.importKey(name);
         }
 
@@ -1317,7 +1316,7 @@ fn linkWithObjects(
     var copies: std.array_hash_map.String(u64) = .empty;
     var live: std.bit_set.Dynamic = try .initEmpty(arena, m.symbolLen());
     for (numbered) |na| live.set(na.symbol);
-    var requested_imports: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
+    var requested_imports: std.array_hash_map.Auto(Atom.SymbolKey, bool) = .empty;
     const resolver: Resolver = .{
         .exports = &export_keys,
         .glibc = glibc,
@@ -1497,26 +1496,32 @@ fn sameObjectRequests(
     pack_atoms: *const Pack.LinkAtoms,
     live: *const std.bit_set.Dynamic,
     objects: anytype,
-    requested_imports: *const std.array_hash_map.Auto(Atom.SymbolKey, void),
+    requested_imports: *const std.array_hash_map.Auto(Atom.SymbolKey, bool),
 ) !bool {
-    // What the last build's objects asked for: the imports and the live
-    // compiler_rt functions, less those the Zig code needs (struck below).
-    var old: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
-    for (m.link_symbols) |ls| if (ls.kind == .import) try old.put(arena, @fromBackingInt(ls.key), {});
+    // What the last build's objects asked for: the imports (whether weak)
+    // and the live compiler_rt functions, less those the Zig code needs
+    // (struck below).
+    var old: std.array_hash_map.Auto(Atom.SymbolKey, bool) = .empty;
+    for (m.link_symbols) |ls| if (ls.kind == .import) {
+        const key: Atom.SymbolKey = @fromBackingInt(ls.key);
+        const weak = Emit.ImportFlags.fromBits(@truncate(ls.flags)).weak;
+        // Now strong, it needs its library, even if the Zig code has it weak.
+        if (weak and !(requested_imports.get(key) orelse true)) return false;
+        try old.put(arena, key, weak);
+    };
     for (compiler_rt_exports.exports) |e| {
         var buf: [128]u8 = undefined;
         const key: Atom.SymbolKey = .fromName(Zcu.compilerRtKey(&buf, e[1], e[2]));
         const n = m.symbol(@backingInt(key)) orelse continue;
-        if (live.isSet(n)) try old.put(arena, key, {});
+        if (live.isSet(n)) try old.put(arena, key, false);
     }
     // What the new objects ask for.
-    var new: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
-    for (requested_imports.keys()) |key| try new.put(arena, key, {});
+    var new = try requested_imports.clone(arena);
     var names: std.ArrayList([]const u8) = .empty;
     try objects.takeUndefined(&names, arena);
     for (names.items) |name| if (Zcu.compilerRtExport(name)) |e| {
         var buf: [128]u8 = undefined;
-        try new.put(arena, .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)), {});
+        try new.put(arena, .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)), false);
     };
     // Strike what the linked atoms reference, and the compiler_rt
     // functions and imports their units requested (an extern's compiler_rt
@@ -1547,7 +1552,7 @@ fn sameObjectRequests(
         }
     }
     if (old.count() != new.count()) return false;
-    for (old.keys()) |key| if (!new.contains(key)) return false;
+    for (old.keys(), old.values()) |key, weak| if (weak != new.get(key) orelse return false) return false;
     return true;
 }
 

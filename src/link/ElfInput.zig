@@ -25,6 +25,8 @@ const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
 const ElfObject = @import("ElfObject.zig");
 const ElfShared = @import("ElfShared.zig");
+const MachOInput = @import("MachOInput.zig");
+const MachOObject = @import("MachOObject.zig");
 const Sections = @import("Sections.zig");
 
 const ElfInput = @This();
@@ -982,6 +984,56 @@ test "the order of objects and archive members" {
     }
 }
 
+test "one strong reference makes an import strong" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Ctx = struct {
+        weak: *bool,
+
+        const Self = @This();
+        pub fn zigExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn rtExport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn sectionBound(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn importSym(self: Self, name: []const u8, weak: bool) !?SymbolKey {
+            self.weak.* = self.weak.* and weak;
+            return .fromName(name);
+        }
+        pub fn weakImport(_: Self, _: []const u8) !?SymbolKey {
+            return null;
+        }
+        pub fn copySym(_: Self, _: []const u8) !?u64 {
+            return null;
+        }
+    };
+    // Bit i of `strong`: object i's reference is.
+    inline for (.{ ElfInput, MachOInput }) |Linker| for (0..4) |strong| {
+        const elf_input = Linker == ElfInput;
+        var in: Linker = .init(arena);
+        for ([_][]const u8{ "a", "b" }, 0..) |name, i| {
+            const atom: Atom = .{ .key = .fromName(name), .name = name, .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{.fromName("x")}, .relocs = &.{.init(0, if (elf_input) .x86_64_abs64 else .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none };
+            const exports = [_]ElfObject.Export{.{ .key = atom.key, .name = name }};
+            const imports = [_]ElfObject.Import{.{ .key = .fromName("x"), .name = "x", .weak = strong >> @intCast(i) & 1 == 0 }};
+            try in.addObject(name, if (elf_input)
+                try ElfObject.emit(arena, testing.io, &.{atom}, .{ .entry = null }, .{ .exports = &exports, .imports = &imports })
+            else
+                try MachOObject.emit(arena, &.{atom}, .{ .exports = &exports, .imports = &imports }));
+        }
+        var weak = true;
+        const ctx: Ctx = .{ .weak = &weak };
+        try in.pull(&.{}, ctx);
+        _ = try in.convert(ctx);
+        try testing.expectEqual(0, in.errors.items.len);
+        try testing.expectEqual(strong == 0, weak);
+    };
+}
+
 // A damaged object is an error, or links as what it now says. Debug's safety
 // checks catch a read past a section, and the test's time an endless loop.
 test "damaged objects" {
@@ -1141,7 +1193,7 @@ fn Converter(comptime Ctx: type) type {
         /// Per section of `o`: its index in `sections`, or `no_input`.
         input_of: []u32 = &.{},
         /// How each global name the objects reference resolved.
-        resolved: std.StringHashMapUnmanaged(?Target) = .empty,
+        resolved: std.StringHashMapUnmanaged(Resolved) = .empty,
         /// `Converted.places` and `Converted.named`.
         places: std.ArrayList(PlacedAtom) = .empty,
         named: bool = false,
@@ -1320,9 +1372,7 @@ fn Converter(comptime Ctx: type) type {
             const bind = sym.st_bind();
             const plus: u64 = @bitCast(addend);
             if (s >= o.first_global and isGlobal(sym)) {
-                const gop = try c.resolved.getOrPut(c.in.arena, o.symName(sym));
-                if (!gop.found_existing) gop.value_ptr.* = try c.resolve(gop.key_ptr.*, bind == elf.STB_WEAK);
-                if (gop.value_ptr.*) |t| return if (t.import) .none else .{ .atom = t };
+                if (try c.global(o.symName(sym), bind == elf.STB_WEAK)) |t| return if (t.import) .none else .{ .atom = t };
                 if (sym.st_shndx == elf.SHN_ABS) return .{ .constant = sym.st_value +% plus };
                 return .none;
             }
@@ -1490,9 +1540,7 @@ fn Converter(comptime Ctx: type) type {
             const bind = sym.st_bind();
             if (s >= o.first_global and isGlobal(sym)) {
                 const name = o.symName(sym);
-                const gop = try c.resolved.getOrPut(c.in.arena, name);
-                if (!gop.found_existing) gop.value_ptr.* = try c.resolve(name, bind == elf.STB_WEAK);
-                if (gop.value_ptr.*) |t| return t;
+                if (try c.global(name, bind == elf.STB_WEAK)) |t| return t;
                 if (sym.st_shndx == elf.SHN_ABS) return try c.absolute(sym.st_value);
                 if (bind == elf.STB_WEAK) {
                     c.weak_used.* = true;
@@ -1514,6 +1562,19 @@ fn Converter(comptime Ctx: type) type {
                 try c.fail("{s}: relocation into the middle of nothing in merged section '{s}'", .{ o.path, o.sectionName(sym.st_shndx) });
                 return null;
             };
+        }
+
+        const Resolved = struct { target: ?Target, weak: bool };
+
+        /// `resolve`, once per name, and again for the first strong
+        /// reference after weak ones: it makes the import strong,
+        /// which keeps its library needed.
+        fn global(c: *Self, name: []const u8, weak: bool) !?Target {
+            const gop = try c.resolved.getOrPut(c.in.arena, name);
+            const r = gop.value_ptr;
+            if (!gop.found_existing or (r.weak and !weak and r.target != null and r.target.?.import))
+                r.* = .{ .target = try c.resolve(name, weak), .weak = weak };
+            return r.target;
         }
 
         /// The compilation's exports come first, then the objects', then

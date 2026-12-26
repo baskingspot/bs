@@ -42,6 +42,7 @@ Changes a user of bs notices, newest first, in the
 - After you take a function away and put it back, later builds no longer compile the functions that call it each time.
 - An initializer that leaves out a field of an unnamed struct or tuple, as in `var s = .{ .a = x, .b = x }; s = .{ .a = x };`, is a compile error. bs left the field uninitialized. So are a tuple literal and a vector where an unnamed struct is expected or given.
 - bs no longer crashes on a loop with a branch that inlining or a simplification such as `i != i` shows never runs, when that branch reads a field of a local struct.
+- A shared library stays needed when one C object refers to a name of it weakly and a later one strongly. bs left the library out, and the program crashed at the first call. An edit that made the reference strong did the same.
 
 ## [0.2.2] - 2026-12-25
 
