@@ -19035,12 +19035,12 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
         for (c.items[1..]) |item| {
             if (info.field_types[info.fieldIndex(ip, sema.enumTagName(item).?).?] == info.field_types[i]) continue;
             _ = try sema.unionCapturePeer(block, src, ty, c);
-            const samples = try sema.arena.alloc(Ref, c.items.len);
-            for (c.items, samples) |it, *r| {
+            const types = try sema.arena.alloc(Index, c.items.len);
+            for (c.items, types) |it, *t| {
                 const fi = info.fieldIndex(ip, sema.enumTagName(it).?).?;
-                r.* = .fromInterned(try sema.undefValue(try sema.ptrType(.{ .child = info.field_types[fi], .flags = Type.ptrInfo(ip, sema.typeOf(ptr)).flags })));
+                t.* = try sema.ptrType(.{ .child = info.field_types[fi], .flags = Type.ptrInfo(ip, sema.typeOf(ptr)).flags });
             }
-            const peer = try sema.capturePeer(block, src, c, samples, true);
+            const peer = try sema.capturePeer(block, src, c, types, true);
             if (Type.class(ip, peer) != .pointer or Type.ptrInfo(ip, peer).flags.size != .one)
                 return sema.failUnsupported(block, src.switchCapture(c.index, false), "capturing fields by reference as a pointer of another size");
             ptr = try sema.coercePtrTo(block, ptr, peer);
@@ -19151,25 +19151,21 @@ fn peerUnionCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand
 fn unionCapturePeer(sema: *Sema, block: *Block, src: Src, ty: Index, c: SwitchCase) CompileError!Index {
     const ip = sema.ip;
     const info = ip.structInfo(ty);
-    const samples = try sema.arena.alloc(Ref, c.items.len);
-    for (c.items, samples) |item, *r| r.* = .fromInterned(try sema.undefValue(info.field_types[info.fieldIndex(ip, sema.enumTagName(item).?).?]));
-    return sema.capturePeer(block, src, c, samples, false);
+    const types = try sema.arena.alloc(Index, c.items.len);
+    for (c.items, types) |item, *t| t.* = info.field_types[info.fieldIndex(ip, sema.enumTagName(item).?).?];
+    return sema.capturePeer(block, src, c, types, false);
 }
 
-/// The peer type of `samples`, values of the types prong `c` of the
-/// switch at `src` captures. As upstream, a failure is "capture group
+/// The peer type of `types`, which prong `c` of the switch at `src`
+/// captures. As upstream, a failure is "capture group
 /// with incompatible types" at the capture, with the items whose types
 /// conflict.
-fn capturePeer(sema: *Sema, block: *Block, src: Src, c: SwitchCase, samples: []const Ref, by_ref: bool) CompileError!Index {
+fn capturePeer(sema: *Sema, block: *Block, src: Src, c: SwitchCase, types: []const Index, by_ref: bool) CompileError!Index {
     const cap_src = src.switchCapture(c.index, false);
-    const conflict = switch (try sema.peerTypes(block, cap_src, samples)) {
-        .ok => |ty| return ty,
-        .conflict => |conflict| conflict,
-    };
-    const item_srcs = try sema.arena.alloc(Src, samples.len);
+    const item_srcs = try sema.arena.alloc(Src, types.len);
     for (item_srcs, 0..) |*s, k| s.* = if (c.index) |i| src.switchItem(i, @intCast(k), .item) else src;
     const n = sema.zcu.errors.items.len;
-    const err = sema.failPeers(block, cap_src, conflict, item_srcs);
+    const err = if (sema.resolvePeerTypesOf(block, cap_src, types, item_srcs)) |ty| return ty else |err| err;
     if (err != error.AnalysisFail or sema.zcu.errors.items.len != n + 1) return err;
     const peers_error = sema.zcu.errors.pop().?;
     const e = sema.fail(block, cap_src, "capture group with incompatible types", .{});
