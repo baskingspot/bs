@@ -16,6 +16,7 @@ Changes a user of bs notices, newest first, in the
 - `F(F(u8))` compiles when `F` returns a type that does not use its parameter, so that it is `F(u8)`. bs overflowed its stack on the type's name in half of such programs.
 - On x86_64, a constant array converted to a vector in an inlined call, as in `fn f(a: [4]f32) @Vector(4, f32) { return a; }`, no longer crashes the program with a general protection exception. bs took the array to be aligned to 16 bytes.
 - `&.{ a, b }` is an untyped tuple where a `*const anyopaque` is expected. bs took only `&.{}`. For a C pointer it is one value, so that `[*c]const [2]u8` takes it and `[*c]const u8` does not.
+- `bs build` hands a release build of a program of C only to upstream zig, as it does others. bs compiled it itself, or refused its target.
 
 ## [0.2.3] - 2026-12-26
 
