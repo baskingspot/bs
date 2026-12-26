@@ -18,7 +18,7 @@ pub fn main() !void {
 }
 
 // error
-// std/math.zig:1154:12: error[operand-type]: expected float or vector type, found '?f64'
+// std/math.zig:1154:19: error[operand-type]: expected float or vector type, found '?f64'
 //   | return @round(value);
 //   note inline_arg.zig:9:19: 'm' holds the optional returned by 'mean'; consider using '.?' or 'orelse' here: const m = mean(xs);
 //   fix? inline_arg.zig:9:23-9:23: ".?"

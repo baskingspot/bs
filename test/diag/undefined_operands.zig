@@ -128,7 +128,7 @@ export fn errorCode() void {
 // undefined_operands.zig:37:11: error[bad-operands]: invalid operands to binary expression: '@Vector(2, *u8)' and '@Vector(2, *u8)'
 //   | _ = v + v;
 //   ref: main undefined_operands.zig:83:27 (+3 std frames)
-// undefined_operands.zig:40:22: error[operand-type]: expected integer type, found 'comptime_float'
+// undefined_operands.zig:40:22: error[operand-type]: expected integer or vector, found 'comptime_float'
 //   | return @truncate(1.0);
 //   call: undefined_operands.zig:85:18 comptime
 // undefined_operands.zig:45:11: error[no-member]: no member named 'ptr' in '[2]u8'
@@ -139,11 +139,15 @@ export fn errorCode() void {
 //   note undefined_operands.zig:48:28: pointer type child 'u32' cannot cast into pointer type child 'u8'
 //   note undefined_operands.zig:48:28: unsigned 8-bit int cannot represent all possible unsigned 32-bit values
 //   ref: main undefined_operands.zig:83:54 (+3 std frames)
-// undefined_operands.zig:51:12: error[length-mismatch]: vector length mismatch: 4 and 2
+// undefined_operands.zig:51:19: error[length-mismatch]: vector length mismatch
 //   | return @round(v);
+//   note undefined_operands.zig:51:12: length 4 here
+//   note undefined_operands.zig:51:19: length 2 here
 //   ref: main undefined_operands.zig:83:68 (+3 std frames)
-// undefined_operands.zig:54:19: error[type-mismatch]: expected type '@Vector(2, u8)', found 'f32'
+// undefined_operands.zig:54:19: error[bad-operands]: mixed scalar and vector operands: '@Vector(2, u8)' and 'f32'
 //   | return @round(x);
+//   note undefined_operands.zig:54:12: vector here
+//   note undefined_operands.zig:54:19: scalar here
 //   ref: main undefined_operands.zig:83:82 (+3 std frames)
 // undefined_operands.zig:57:14: error[type-mismatch]: expected type 'usize', found 'bool'
 //   | _ = p[0..true];
