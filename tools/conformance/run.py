@@ -1660,6 +1660,8 @@ def collect_cases(cfg):
         if not m or m[0] not in ("run", "compile", "error"):
             continue
         target = case_target(m[1], m[0], cfg["zig_target"])
+        if target == "native" and exec_prefix:
+            target = cfg["zig_target"]
         if target:
             cases.append((str(rel_path), path, *m, target))
     return cases
