@@ -744,7 +744,7 @@ pub fn typeOf(ir: *const Ir, ref: Inst.Ref, ip: *const InternPool) InternPool.In
 
 /// The operand whose type is the result's, of the operations that name no
 /// type of their own.
-pub fn typeOperand(tag: Inst.Tag, data: Inst.Data) ?Inst.Ref {
+pub inline fn typeOperand(tag: Inst.Tag, data: Inst.Data) ?Inst.Ref {
     return switch (tag) {
         .add_wrap, .sub_wrap, .mul_wrap, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr => data.bin_op.lhs,
         .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int => data.bin_op.lhs,
@@ -754,10 +754,16 @@ pub fn typeOperand(tag: Inst.Tag, data: Inst.Data) ?Inst.Ref {
     };
 }
 
+/// The type of an operation made without its `ty`. Apart from `typeOfIndex`,
+/// which would save registers for this rare call each time it runs.
+noinline fn typeOfOperand(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) InternPool.Index {
+    const i = @backingInt(inst);
+    return ir.typeOf(typeOperand(ir.instructions.items(.tag)[i], ir.instructions.items(.data)[i]).?, ip);
+}
+
 pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) InternPool.Index {
     const data = ir.instructions.items(.data)[@backingInt(inst)];
-    const tag = ir.instructions.items(.tag)[@backingInt(inst)];
-    return switch (tag) {
+    return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
         .arg => data.arg.ty,
         .alloc, .c_va_start, .err_return_trace => data.ty,
         .c_va_arg,
@@ -822,7 +828,7 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         .comptime_exit => .noreturn_type,
         .add_wrap, .sub_wrap, .mul_wrap, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr, .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float, .mul_add => {
             const ty = ir.instructions.items(.ty)[@backingInt(inst)];
-            return if (ty != .none) ty else ir.typeOf(typeOperand(tag, data).?, ip);
+            return if (ty != .none) ty else ir.typeOfOperand(inst, ip);
         },
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err, .cmp_lt_errors_len => .bool_type,
         .int_from_bool => .u1_type,
