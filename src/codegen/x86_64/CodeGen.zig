@@ -7447,8 +7447,25 @@ fn parseReg(name: []const u8) ?ParsedReg {
     return null;
 }
 
+/// A control, debug or segment register: its number in ModRM's reg field.
+/// Only `mov` takes one (`asmMovSpecial`).
+const SpecialReg = struct {
+    class: enum { control, debug, segment },
+    num: u4,
+
+    fn parse(name: []const u8) ?SpecialReg {
+        for ([_][]const u8{ "es", "cs", "ss", "ds", "fs", "gs" }, 0..) |segment, i| {
+            if (std.mem.eql(u8, name, segment)) return .{ .class = .segment, .num = @intCast(i) };
+        }
+        if (name.len < 3 or name[1] != 'r' or (name[0] != 'c' and name[0] != 'd')) return null;
+        const num = std.fmt.parseInt(u4, name[2..], 10) catch return null;
+        return .{ .class = if (name[0] == 'c') .control else .debug, .num = num };
+    }
+};
+
 const AsmOperand = union(enum) {
     reg: ParsedReg,
+    special: SpecialReg,
     xmm: Encoder.Xmm,
     imm: i64,
     sym: struct { key: SymbolKey, off: i32 },
@@ -7631,6 +7648,7 @@ fn asmOperand(cg: *CodeGen, tok_in: []const u8, names: *const std.StringHashMapU
     if (std.mem.startsWith(u8, tok, "%%") or std.mem.startsWith(u8, tok, "%")) {
         const name = std.mem.trimStart(u8, tok, "%");
         if (std.mem.startsWith(u8, name, "xmm")) if (std.fmt.parseInt(u4, name[3..], 10)) |n| return .{ .xmm = @fromBackingInt(n) } else |_| {};
+        if (SpecialReg.parse(name)) |r| return .{ .special = r };
         const reg = parseReg(name) orelse return cg.fail("unknown register '{s}' in '{s}'", .{ name, line });
         return .{ .reg = reg };
     }
@@ -7778,10 +7796,54 @@ fn asmFail(cg: *CodeGen, why: asm_insn.Fail, prefix: asm_insn.Prefix, mnemonic: 
     }
 }
 
+/// `mov` between a control, debug or segment register and a general one,
+/// or a segment register and memory (`movw`, no 0x66 prefix). As upstream,
+/// the suffix's size is the special register's: q, or w for a segment
+/// register, which without a suffix takes a register of 2, 4 or 8 bytes.
+fn asmMovSpecial(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []const AsmOperand, line: []const u8) Error!void {
+    const suffix: ?Size = if (std.mem.eql(u8, mnemonic, "mov"))
+        null
+    else if (std.mem.eql(u8, mnemonic, "movw"))
+        .word
+    else if (std.mem.eql(u8, mnemonic, "movq"))
+        .qword
+    else
+        return cg.asmFail(.operands, prefix, mnemonic, line);
+    if (prefix != .none) return cg.asmFail(.prefix, prefix, mnemonic, line);
+    if (ops.len != 2) return cg.asmFail(.operands, prefix, mnemonic, line);
+    const store = ops[0] == .special;
+    const special = if (store) ops[0].special else ops[1].special;
+    const other = if (store) ops[1] else ops[0];
+    const own: Size = if (special.class == .segment) .word else .qword;
+    if (suffix) |s| if (s != own) return cg.asmFail(.{ .register_size = @intFromBool(!store) }, prefix, mnemonic, line);
+    const opcode: []const u8 = switch (special.class) {
+        .control => if (store) &.{ 0x0f, 0x20 } else &.{ 0x0f, 0x22 },
+        .debug => if (store) &.{ 0x0f, 0x21 } else &.{ 0x0f, 0x23 },
+        .segment => if (store) &.{0x8c} else &.{0x8e},
+    };
+    const reg: Encoder.RegField = .{ .reg = @fromBackingInt(special.num) };
+    switch (other) {
+        .reg => |r| {
+            const size = if (r.named) suffix orelse r.size else r.size;
+            if (suffix) |s| if (size != s) return cg.asmFail(.{ .register_size = @intFromBool(store) }, prefix, mnemonic, line);
+            if (size == .byte or (special.class != .segment and size != .qword)) return cg.asmFail(.operands, prefix, mnemonic, line);
+            try cg.e.asmModRm(if (special.class == .segment) size else null, 0, opcode, reg, .{ .reg = r.reg }, 0, 0);
+        },
+        .mem => |m| {
+            if (special.class != .segment) return cg.asmFail(.operands, prefix, mnemonic, line);
+            if (suffix == null) return cg.asmFail(.{ .unknown_size = @intFromBool(store) }, prefix, mnemonic, line);
+            if (m.fs) try cg.e.raw(&.{0x64});
+            try cg.e.asmModRm(null, 0, opcode, reg, .{ .mem = m.mem }, 0, 0);
+        },
+        .special, .xmm, .imm, .sym => return cg.asmFail(.operands, prefix, mnemonic, line),
+    }
+}
+
 /// One instruction: AES-NI, PCLMULQDQ and VEX ones (`asmSimd`), SSE ones
 /// (`asm_sse`), the general-purpose ones `asm_insn` takes, and `mov`,
 /// `lea`, `push`, `pop`, `call`, `jmp` and `crc32`.
 fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []const AsmOperand, line: []const u8) Error!void {
+    for (ops) |op| if (op == .special) return cg.asmMovSpecial(prefix, mnemonic, ops, line);
     if (prefix == .none and try cg.asmSimd(mnemonic, ops, line)) return;
     sse: {
         var sse_ops: [4]asm_sse.Operand = undefined;
@@ -7791,6 +7853,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             .reg => |r| .{ .reg = .{ .reg = r.reg, .size = r.size } },
             .imm => |v| .{ .imm = v },
             .mem, .sym => .other,
+            .special => unreachable, // asmMovSpecial
         };
         const why = try asm_sse.assemble(&cg.e, cg.asmCpu(), prefix, mnemonic, sse_ops[0..ops.len]) orelse return;
         if (why != .unknown) return cg.asmFail(why, prefix, mnemonic, line);
@@ -7802,6 +7865,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             .mem => |m| .{ .mem = .{ .mem = m.mem, .fs = m.fs } },
             .imm => |v| .{ .imm = v },
             .xmm, .sym => break :gpr,
+            .special => unreachable, // asmMovSpecial
         };
         const why = try asm_insn.assemble(&cg.e, cg.asmCpu(), prefix, mnemonic, gpr_ops[0..ops.len]) orelse return;
         if (why != .unknown) return cg.asmFail(why, prefix, mnemonic, line);
@@ -7844,12 +7908,12 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             .reg => |r| return if (mnemonic[0] == 'c') e.callIndirect(.{ .reg = r.reg }) else e.jmpIndirect(.{ .reg = r.reg }),
             // `jmpq *16(%rcx)`
             .mem => |m| if (!m.fs) return if (mnemonic[0] == 'c') e.callIndirect(.{ .mem = m.mem }) else e.jmpIndirect(.{ .mem = m.mem }),
-            .imm, .xmm => {},
+            .imm, .xmm, .special => {},
         };
         if (eql(u8, mnemonic, "push") or eql(u8, mnemonic, "pushq")) switch (ops[0]) {
             .reg => |r| return e.push(r.reg),
             .imm => |v| if (std.math.cast(i32, v)) |imm| return e.pushImm(imm),
-            .sym, .mem, .xmm => {},
+            .sym, .mem, .xmm, .special => {},
         };
         if ((eql(u8, mnemonic, "pop") or eql(u8, mnemonic, "popq")) and ops[0] == .reg) return e.pop(ops[0].reg.reg);
     } else if (ops.len == 2 and ops[1] == .reg and ops[0] == .mem and !ops[0].mem.fs and (eql(u8, mnemonic, "lea") or eql(u8, mnemonic, "leaq"))) {
@@ -7870,7 +7934,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             const src: Encoder.Rm = switch (ops[0]) {
                 .reg => |r| .{ .reg = r.reg },
                 .mem => |m| if (m.fs) return cg.fail(unsupported, .{line}) else .{ .mem = m.mem },
-                .imm, .sym, .xmm => return cg.fail(unsupported, .{line}),
+                .imm, .sym, .xmm, .special => return cg.fail(unsupported, .{line}),
             };
             return e.crc32(dst.size, src_size, dst.reg, src);
         }
@@ -7878,7 +7942,7 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
             const src: Encoder.Operand = switch (ops[0]) {
                 .reg => |r| .{ .reg = r.reg },
                 .imm => |v| .{ .imm = v },
-                .mem, .sym, .xmm => return cg.fail("symbol or memory operand in '{s}'", .{line}),
+                .mem, .sym, .xmm, .special => return cg.fail("symbol or memory operand in '{s}'", .{line}),
             };
             return e.mov(suffix_size orelse dst.size, .{ .reg = dst.reg }, src);
         }

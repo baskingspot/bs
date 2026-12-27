@@ -1212,7 +1212,9 @@ pin one (std's `sha256rnds2`); xmm8-xmm15 hold the function's values.
 `mov`, `lea`, `push`, `pop`,
 branches, `crc32`, AES-NI, PCLMULQDQ and the VEX forms std uses stay in
 CodeGen's `asmInst` (`asmSimd`), each on a CPU with its features.
-`test/run/asm_x86_insns.zig` compares 525 forms with upstream's bytes.
+A `mov` of a control, debug or segment register is `asmMovSpecial`'s; no
+other instruction takes one, as upstream.
+`test/run/asm_x86_insns.zig` compares 565 forms with upstream's bytes.
 Errors point at the failing line of the template, found from
 the last statement's position (`codegen/asm_src.zig`, which aarch64's
 errors use too).

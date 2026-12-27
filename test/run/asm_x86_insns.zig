@@ -1,7 +1,7 @@
 //! exit: 0
 //! flags: -mcpu=x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid+sha+smap+fsgsbase
 //! targets: x86_64-linux
-//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\n525 instructions as upstream assembles them\n"
+//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\ncs 0x33\n565 instructions as upstream assembles them\n"
 
 // Inline assembly's general-purpose instructions (wamr's `mfence` and
 // `incl`, corpus round 5) and SSE through SSE4.2 and SHA ones in their
@@ -551,6 +551,46 @@ const insns = .{
     .{ "wrfsbase %%r12", "\xf3\x49\x0f\xae\xd4" },
     .{ "wrfsbase %%eax", "\xf3\x0f\xae\xd0" },
     .{ "wrgsbase %%rdi", "\xf3\x48\x0f\xae\xdf" },
+    .{ "movq %%cr0, %%rax", "\x0f\x20\xc0" },
+    .{ "mov %%cr0, %%rax", "\x0f\x20\xc0" },
+    .{ "movq %%rax, %%cr0", "\x0f\x22\xc0" },
+    .{ "mov %%rcx, %%cr3", "\x0f\x22\xd9" },
+    .{ "movq %%cr2, %%r9", "\x41\x0f\x20\xd1" },
+    .{ "movq %%r12, %%cr4", "\x41\x0f\x22\xe4" },
+    .{ "movq %%cr8, %%rax", "\x44\x0f\x20\xc0" },
+    .{ "movq %%r15, %%cr8", "\x45\x0f\x22\xc7" },
+    .{ "movq %%cr3, %%r8", "\x41\x0f\x20\xd8" },
+    .{ "movq %%rax, %%cr1", "\x0f\x22\xc8" },
+    .{ "movq %%rax, %%cr15", "\x44\x0f\x22\xf8" },
+    .{ "movq %%dr0, %%rax", "\x0f\x21\xc0" },
+    .{ "movq %%rax, %%dr7", "\x0f\x23\xf8" },
+    .{ "movq %%r10, %%dr6", "\x41\x0f\x23\xf2" },
+    .{ "movq %%dr3, %%r11", "\x41\x0f\x21\xdb" },
+    .{ "mov %%dr1, %%rdx", "\x0f\x21\xca" },
+    .{ "movw %%ax, %%ds", "\x66\x8e\xd8" },
+    .{ "mov %%ax, %%ds", "\x66\x8e\xd8" },
+    .{ "movw %%ds, %%ax", "\x66\x8c\xd8" },
+    .{ "mov %%ds, %%ax", "\x66\x8c\xd8" },
+    .{ "mov %%ds, %%eax", "\x8c\xd8" },
+    .{ "mov %%ds, %%rax", "\x48\x8c\xd8" },
+    .{ "mov %%eax, %%ds", "\x8e\xd8" },
+    .{ "mov %%rax, %%ds", "\x48\x8e\xd8" },
+    .{ "movw %%ax, %%es", "\x66\x8e\xc0" },
+    .{ "movw %%ax, %%fs", "\x66\x8e\xe0" },
+    .{ "movw %%ax, %%gs", "\x66\x8e\xe8" },
+    .{ "movw %%ax, %%ss", "\x66\x8e\xd0" },
+    .{ "movw %%ax, %%cs", "\x66\x8e\xc8" },
+    .{ "movw %%cs, %%ax", "\x66\x8c\xc8" },
+    .{ "mov %%cs, %%r9w", "\x66\x41\x8c\xc9" },
+    .{ "mov %%r9w, %%ss", "\x66\x41\x8e\xd1" },
+    .{ "mov %%ss, %%r10", "\x49\x8c\xd2" },
+    .{ "movw %%ds, (%%rax)", "\x8c\x18" },
+    .{ "movw (%%rax), %%ds", "\x8e\x18" },
+    .{ "mov %%fs, %%ecx", "\x8c\xe1" },
+    .{ "mov %%rsi, %%gs", "\x48\x8e\xee" },
+    .{ "movw %%fs:8, %%es", "\x64\x8e\x04\x25\x08\x00\x00\x00" },
+    .{ "movw %%gs, 4(%%r12)", "\x41\x8c\x6c\x24\x04" },
+    .{ "movq %%rax, %%dr15", "\x44\x0f\x23\xf8" },
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -782,6 +822,12 @@ pub fn main(init: std.process.Init) !void {
         : [s] "x" (@as(Lanes, .{ 0xff, 1, 2, 3, 4, 5, 6, 0x80, 9, 9, 9, 9, 9, 9, 9, 9 })),
     );
     try out.print("pinsrd {any} pextrd {d} palignr {any} pmovzxbw {any}\n", .{ v4, lane3, aligned, widened });
+
+    // A segment register, whose suffix sizes the named register.
+    const cs = asm ("movw %%cs, %[cs]"
+        : [cs] "=r" (-> u64),
+    );
+    try out.print("cs 0x{x}\n", .{cs & 0xffff});
 
     @setEvalBranchQuota(10_000);
     var ok: u32 = 0;
