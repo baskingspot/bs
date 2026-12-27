@@ -376,7 +376,7 @@ fn regOf(op: Operand) ?Reg {
 
 /// Whether `v` fits an immediate of `size` bytes, signed or unsigned
 /// (qwords take a sign-extended dword).
-fn fitsImm(v: i64, size: Size) bool {
+pub fn fitsImm(v: i64, size: Size) bool {
     return switch (size) {
         .byte => v >= -0x80 and v <= 0xff,
         .word => v >= -0x8000 and v <= 0xffff,

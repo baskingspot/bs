@@ -65,7 +65,21 @@ fn wide() u128 {
     );
 }
 
+fn large() void {
+    asm volatile ("movl $0x8000000000000000, %%eax" ::: .{ .rax = true });
+}
+
+fn largeStore(p: *u64) void {
+    asm volatile ("movq $0x8000000000000000, (%%rdi)"
+        :
+        : [p] "{rdi}" (p),
+        : .{ .memory = true });
+}
+
 pub fn main() void {
+    large();
+    var y: u64 = 0;
+    largeStore(&y);
     _ = wide();
     _ = widen(3);
     var x: u8 = 0;
@@ -97,4 +111,8 @@ pub fn main() void {
 //   | return asm ("aesenc %[k], %[b]"
 // asm_insn.zig:63:17: error[unsupported]: bs codegen: asm register operand of 16 bytes: a general register holds 1, 2, 4 or 8
 //   | return asm (""
-// 8 errors
+// asm_insn.zig:69:19: error[unsupported]: bs codegen: wrong operands for 'movl': 'movl $0x8000000000000000, %%eax'
+//   | asm volatile ("movl $0x8000000000000000, %%eax" ::: .{ .rax = true });
+// asm_insn.zig:73:19: error[unsupported]: bs codegen: wrong operands for 'movq': 'movq $0x8000000000000000, (%%rdi)'
+//   | asm volatile ("movq $0x8000000000000000, (%%rdi)"
+// 10 errors

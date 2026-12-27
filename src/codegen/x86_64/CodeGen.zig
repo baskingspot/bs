@@ -7653,7 +7653,8 @@ fn asmOperand(cg: *CodeGen, tok_in: []const u8, names: *const std.StringHashMapU
         return .{ .reg = reg };
     }
     if (std.mem.startsWith(u8, tok, "$")) {
-        const v = std.fmt.parseInt(i64, tok[1..], 0) catch return cg.fail("bad asm immediate '{s}'", .{tok});
+        // Past an `i64`, as in `movq $0x8000000000000000, %rax`, the bits.
+        const v = std.fmt.parseInt(i64, tok[1..], 0) catch @as(i64, @bitCast(std.fmt.parseInt(u64, tok[1..], 0) catch return cg.fail("bad asm immediate '{s}'", .{tok})));
         return .{ .imm = v };
     }
     return cg.fail("bs does not support asm operand '{s}' yet", .{tok});
@@ -7884,6 +7885,12 @@ fn asmInst(cg: *CodeGen, prefix: asm_insn.Prefix, mnemonic: []const u8, ops: []c
         'l' => .dword,
         else => .qword,
     } else null;
+    if (is_mov and ops.len == 2 and ops[0] == .imm) {
+        const reg_size: ?Size = if (ops[1] == .reg) ops[1].reg.size else null;
+        // Only a register takes 64 bits.
+        if (suffix_size orelse reg_size) |size| if (!(size == .qword and ops[1] == .reg) and !asm_insn.fitsImm(ops[0].imm, size))
+            return cg.asmFail(.operands, prefix, mnemonic, line);
+    }
     if (is_mov and ops.len == 2 and (ops[0] == .mem or ops[1] == .mem)) {
         const m = if (ops[0] == .mem) ops[0].mem else ops[1].mem;
         const other = if (ops[0] == .mem) ops[1] else ops[0];

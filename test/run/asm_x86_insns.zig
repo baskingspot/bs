@@ -1,7 +1,7 @@
 //! exit: 0
 //! flags: -mcpu=x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid+sha+smap+fsgsbase
 //! targets: x86_64-linux
-//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\ncs 0x33\n565 instructions as upstream assembles them\n"
+//! stdout: "x=1 tsc_nonzero=true\nincl 0xffffffff\nbswapq 0x807060504030201\npopcntq 8\nbsf 4 bsr 6\nimulq -42\ncmovz 7 sete 1\nlock xaddq 10 15\nlock cmpxchgq 1 99\nrep stosb abababababab0000\nrep movsb hello\nbts 32 bt 1\nshldq 0x1f\nxchgq 2 1\nmovzx 255 movsx -1\nadc 0x1 0x0\nmem 0x7 0xfffffff8 0x40 1 0\ncqo -1\nflags 2\nmxcsr 0x1f80 fpucw 0x37f\npshufb 66656463626139380036353433323130\npcmpeqb 0xdf7f ptest 1\npinsrd { 1, 2, 99, 4 } pextrd 4 palignr { 2, 99, 4, 5 } pmovzxbw { 255, 1, 2, 3, 4, 5, 6, 128 }\ncs 0x33\n567 instructions as upstream assembles them\n"
 
 // Inline assembly's general-purpose instructions (wamr's `mfence` and
 // `incl`, corpus round 5) and SSE through SSE4.2 and SHA ones in their
@@ -149,6 +149,8 @@ const insns = .{
     .{ "lodsq", "\x48\xad" },
     .{ "lzcntq %%rcx, %%rax", "\xf3\x48\x0f\xbd\xc1" },
     .{ "mfence", "\x0f\xae\xf0" },
+    .{ "movq $0x8000000000000000, %%r9", "\x49\xb9\x00\x00\x00\x00\x00\x00\x00\x80" },
+    .{ "movq $0xfedcba9876543210, %%rax", "\x48\xb8\x10\x32\x54\x76\x98\xba\xdc\xfe" },
     .{ "movbel %%eax, (%%rdi)", "\x0f\x38\xf1\x07" },
     .{ "movbeq (%%rdi), %%rax", "\x48\x0f\x38\xf0\x07" },
     .{ "movsb", "\xa4" },
