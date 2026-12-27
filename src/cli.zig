@@ -7,6 +7,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 
+const ziglint = @import("ziglint");
+
 const ast_check = @import("ast_check.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const BuildWeb = @import("BuildWeb.zig");
@@ -41,6 +43,7 @@ const usage =
     \\  test             Perform unit testing
     \\  translate-c      Convert C code to Zig code
     \\  fmt              Reformat Zig source into canonical form
+    \\  lint             Check style and common mistakes with ziglint, as .ziglint.zon says
     \\  ast-check        Look for simple compile errors in any set of files
     \\  doc              Print the documentation of a declaration, such as std.ArrayList
     \\  env              Print lib path, std path, cache directory, and version
@@ -81,6 +84,7 @@ pub fn run(init_std: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "build")) return BuildRunner.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "translate-c")) return TranslateC.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "doc")) return Doc.run(init, raw_args[2..]);
+    if (std.mem.eql(u8, cmd, "lint")) return runLint(init, raw_args[2..]);
     if (forwarded_commands.has(cmd)) return CSource.forward(arena, init.io, init.environ_map, raw_args[1..]);
     const args = raw_args;
     const command: options.Command = if (std.mem.eql(u8, cmd, "build-exe"))
@@ -207,6 +211,20 @@ fn printEnv(init: std.process.Init) !void {
     try root.end();
     try out.interface.writeByte('\n');
     try out.interface.flush();
+}
+
+/// Runs ziglint with the std library that bs compiles. A later
+/// `--zig-lib-path` in `args` wins.
+fn runLint(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const dirs = Frontend.resolveCacheDirs(arena, init.io, init.environ_map, .{ .local_is_global = true });
+    const lib = try toolchain.libDir(arena, init.io, init.environ_map, dirs.global, null);
+    var argv: std.ArrayList([*:0]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ "ziglint", "--zig-lib-path", try arena.dupeSentinel(u8, lib, 0) });
+    for (args) |arg| try argv.append(arena, arg);
+    var ziglint_init = init;
+    ziglint_init.minimal.args = .{ .vector = argv.items };
+    std.process.exit(try ziglint.main(ziglint_init));
 }
 
 /// Replaces bs with the program at `path`, as upstream's `zig run` does,

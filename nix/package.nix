@@ -9,6 +9,7 @@
 {
   lib,
   stdenvNoCC,
+  callPackage,
   makeWrapper,
   # The pinned upstream release, from nix/toolchain.nix.
   zig,
@@ -25,6 +26,9 @@ let
   # it declares its steps, whether or not this build runs them, so trimming
   # the source makes the configure step panic.
   src = ../.;
+  # The Zig dependencies, from build.zig.zon.nix (`just zon2nix` regenerates it
+  # after a dependency bump), so that the build needs no network.
+  zigPackages = callPackage ../build.zig.zon.nix { zig_0_17 = zig; };
 in
 stdenvNoCC.mkDerivation {
   pname = "bs";
@@ -39,7 +43,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global
     zig build install --prefix $out -Doptimize=fast -Dstrip \
-      --cache-dir $TMPDIR/zig-local
+      --cache-dir $TMPDIR/zig-local --system ${zigPackages}
     runHook postInstall
   '';
   # bs compiles Zig 0.17.1's std with the zig beside it, and hands C and C++

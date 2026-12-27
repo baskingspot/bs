@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- `bs lint` checks a project with [ziglint](https://github.com/baskingspot/ziglint) 0.13.2, which is built into bs. It takes ziglint's options, such as `--fix` and `--explain Z024`, and reads the project's `.ziglint.zon`.
+
 ### Fixed
 
 - The address of an inline function compiles no body, as in `_ = &S.f;` or `std.testing.refAllDecls(S)`, which reported errors that only a call can have. A variable may hold the address of an inline or generic function. Linking stopped at `UndefinedSymbol`.

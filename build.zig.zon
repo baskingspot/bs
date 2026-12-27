@@ -1,6 +1,12 @@
 .{
     .name = .bs,
     .version = "0.2.3",
+    .dependencies = .{
+        .ziglint = .{
+            .url = "git+https://github.com/baskingspot/ziglint#cc69aa24815cbd6a19eee14dbc9032357dc78eee",
+            .hash = "ziglint-0.13.2-t0bwL50vDwCuKp7HB8h7PlZ69NV5CKvlyA0yflu63BMp",
+        },
+    },
     .fingerprint = 0xdf1e3b5c1cc8641c,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "src" },

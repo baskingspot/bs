@@ -15,6 +15,12 @@
       url = "github:baskingspot/nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Generates build.zig.zon.nix (`just zon2nix`): the Zig dependencies,
+    # transitive ones included, as fixed-output fetches for the package.
+    zon2nix = {
+      url = "github:jcollie/zon2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -58,6 +64,7 @@
               toolchain.zig
               (import ./nix/bs.nix { inherit pkgs system; })
               orgPkgs.zig-bin."0.17".ziglint
+              inputs.zon2nix.packages.${system}.zon2nix
               pkgs.python3
               pkgs.ruff
             ]

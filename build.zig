@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     const rt_code = rtCode(b, zig_lib_dir);
     exe_mod.addImport("rt_code", rt_code);
+    exe_mod.addImport("ziglint", ziglint(b, target, optimize));
 
     const exe = b.addExecutable(.{ .name = "bs", .root_module = exe_mod });
     // Comptime evaluation recurses on the native stack: a 1000-deep
@@ -77,6 +78,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     test_mod.addImport("rt_code", rt_code);
+    test_mod.addImport("ziglint", ziglint(b, target, optimize));
     addTestInputs(b, test_mod);
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const fast_step = b.step("test-fast", "The default suite: compile and run test/run, test/diag and test/programs in a few compilations");
@@ -86,6 +88,7 @@ pub fn build(b: *std.Build) void {
     core.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     core.addImport("rt_code", rt_code);
+    core.addImport("ziglint", ziglint(b, target, optimize));
     const stub_lib = stubLib(b, zig_lib_dir);
     // Whole programs compiled by the test itself: from memory, and through
     // the driver and its cache.
@@ -518,6 +521,7 @@ pub fn build(b: *std.Build) void {
     bench_bs_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     bench_bs_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     bench_bs_mod.addImport("rt_code", rt_code);
+    bench_bs_mod.addImport("ziglint", ziglint(b, target, .fast));
     const bench_bs = b.addExecutable(.{ .name = "bs", .root_module = bench_bs_mod });
     bench_bs.stack_size = exe.stack_size;
     const bench_codegen_run = b.addRunArtifact(bench_bs);
@@ -539,6 +543,13 @@ pub fn build(b: *std.Build) void {
             top.step.dependOn(&fail.step);
         }
     }
+}
+
+/// The ziglint command, whose `main` is `bs lint`.
+fn ziglint(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    // It asks git for its version otherwise, which would answer with bs's.
+    const dep = b.dependency("ziglint", .{ .target = target, .optimize = optimize, .version = @as([]const u8, "0.13.2") });
+    return dep.artifact("ziglint").root_module;
 }
 
 /// Runs a module's tests, on Linux several at once (test/runner.zig).

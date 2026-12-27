@@ -80,6 +80,11 @@ sched-check *ARGS:
     BS_CACHE_CHECK=1 tools/conformance/run.py --default-runner --edit-verify --sched-check {{ ARGS }}
     BS_CACHE_CHECK=1 tools/conformance/run.py --std --sched-check {{ ARGS }}
 
+[doc("Regenerate build.zig.zon.nix, the Nix package's Zig dependencies, after a dependency bump")]
+[group("build")]
+zon2nix:
+    zon2nix --17 --nix=build.zig.zon.nix build.zig.zon
+
 [doc("Lint Zig, Python, shell, Nix, Markdown, the workflows, and this justfile: ziglint fmt, ruff, shellcheck, nix fmt, oxfmt, actionlint, zizmor, baskingspot-lint, and just --fmt")]
 [group("lint")]
 lint:

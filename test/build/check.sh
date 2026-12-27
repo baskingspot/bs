@@ -89,6 +89,14 @@ expect 'error: unable to open output directory "nowhere": FileNotFound'
 if ZIG_LIB_DIR=/nowhere "$bs" build >"$work/log" 2>&1; then fail "bs build takes a lib directory that does not exist"; fi
 expect "error: no zig lib directory at '/nowhere', which ZIG_LIB_DIR names"
 
+# `bs lint` is ziglint, with the project's .ziglint.zon.
+mkdir "$work/lint"
+echo 'pub fn Bad() void {}' >"$work/lint/a.zig"
+if (cd "$work/lint" && "$bs" lint) >"$work/log" 2>&1; then fail "bs lint accepts a misnamed function"; fi
+expect "a.zig:1: function 'Bad' should be camelCase"
+echo '.{ .rules = .{ .Z001 = .{ .enabled = false } } }' >"$work/lint/.ziglint.zon"
+(cd "$work/lint" && "$bs" lint) >"$work/log" 2>&1 || fail "bs lint reads .ziglint.zon"
+
 # C's init entries run before Zig's, also in a build that compiles only the C
 # source again.
 cat >"$work/init.zig" <<'EOF'

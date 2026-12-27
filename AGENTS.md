@@ -100,7 +100,10 @@ until then).
   errors carry upstream's text, without the `[code]` prefix or bs's
   notes, so that build scripts matching upstream's errors
   (`expect_errors`) see the same text.
-- Lint is off for now (owner, 2026-12-23): only `zig build -Dlint` builds a
+- `bs lint` runs ziglint, a dependency in `build.zig.zon`, and reads
+  `.ziglint.zon`. After a ziglint bump, run `just zon2nix`. It is apart from
+  the lint below, which reports findings as compile errors.
+- That lint is off for now (owner, 2026-12-23): only `zig build -Dlint` builds a
   bs that enforces it. This is how it works when it is on, and it comes back
   later.
 - bs may reject more than upstream in two ways. Extra compile errors that
