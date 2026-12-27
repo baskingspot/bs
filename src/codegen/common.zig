@@ -273,6 +273,17 @@ pub fn asmAlternative(c: []const u8) []const u8 {
     return c[0..std.mem.findScalar(u8, c, ',').?];
 }
 
+/// Whether template `source` has the operand `%[name]`. An `m` input it
+/// does not name, as programs write to order memory, needs no code.
+pub fn asmTemplateNames(source: []const u8, name: []const u8) bool {
+    var rest = source;
+    while (std.mem.find(u8, rest, "%[")) |i| {
+        rest = rest[i + 2 ..];
+        if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and (rest[name.len] == ']' or rest[name.len] == ':')) return true;
+    }
+    return false;
+}
+
 pub fn regConstraint(c: []const u8) ?[]const u8 {
     if (c.len < 3 or c[0] != '{' or c[c.len - 1] != '}') return null;
     return c[1 .. c.len - 1];

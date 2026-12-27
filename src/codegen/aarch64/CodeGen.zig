@@ -62,6 +62,7 @@ const Type = @import("../../Type.zig");
 const asm_src = @import("../asm_src.zig");
 const common = @import("../common.zig");
 const asmAlternative = common.asmAlternative;
+const asmTemplateNames = common.asmTemplateNames;
 const beginInline = common.beginInline;
 const ColdStart = common.ColdStart;
 const emitBlocks = common.emitBlocks;
@@ -5120,7 +5121,9 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
 // (AES, PMULL, SHA-256). Every value lives in memory, so operands get
 // scratch registers: `{xN}` constraints that register, `r` a free one of
 // x0-x15, `w` a free SIMD register and `x` one of v0-v15; a digit ties an
-// input to that output's register. `X`, `i`, `n`, and `N` inputs are
+// input to that output's register. `m` operands are written `[xN]`, as
+// LLVM writes them: a free register with the address of an input's value
+// in the frame, or of an output. `X`, `i`, `n`, and `N` inputs are
 // substituted as symbols or immediates. The function saves callee-saved
 // registers the template or the clobbers name (`allocateRegs`).
 //
@@ -5129,10 +5132,11 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
 // `.balign` and `.align` pad with nops from the start of the function,
 // whose alignment they raise.
 
-const AsmArg = union(enum) { sym: struct { key: SymbolKey, off: i32 }, imm: i64, reg: Reg, vreg: VReg };
+const AsmArg = union(enum) { sym: struct { key: SymbolKey, off: i32 }, imm: i64, reg: Reg, vreg: VReg, mem: Reg };
 
-/// The register an output is in.
-const AsmOut = union(enum) { gpr: Reg, fpr: VReg };
+/// The register an output is in, or that has the address of an `m` one,
+/// which the template writes in place.
+const AsmOut = union(enum) { gpr: Reg, fpr: VReg, mem: Reg };
 
 fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     // Errors point at the statement, and `assemble` at the line in it.
@@ -5164,6 +5168,11 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             used |= @as(u64, 1) << @backingInt(r.reg);
         };
     }
+    // Memory inputs' values, before any operand has a register: copying one
+    // may use any scratch register.
+    const in_mems = try cg.gpa.alloc(?Mem, inputs.len);
+    defer cg.gpa.free(in_mems);
+    for (inputs, in_mems) |in, *m| m.* = if (cg.asmMemInput(in) and asmTemplateNames(source, ip.stringSlice(in.name))) try cg.asmInputMem(in.operand) else null;
     var vused = cg.asmNamedVRegs(extra.data, extra.end);
     const free_regs = [_]Reg{ .x9, .x10, .x11, .x12, .x13, .x14, .x15, .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7, .x8 };
     // The trace pointer in x15 (`trace_x15`) is saved around a statement
@@ -5196,8 +5205,9 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const out_regs = try cg.gpa.alloc(AsmOut, outputs.len);
     defer cg.gpa.free(out_regs);
     // The general registers to load, once every SIMD operand is: with an
-    // operand's value, or with what it points to, of type `pointee`.
-    const Load = struct { reg: Reg, operand: Ref, pointee: ?Index };
+    // operand's value, with what it points to, of type `pointee`, or with
+    // the address of an input's value.
+    const Load = struct { reg: Reg, operand: Ref, pointee: ?Index, address: ?Mem = null };
     var loads: std.ArrayList(Load) = try .initCapacity(cg.gpa, n_ops);
     defer loads.deinit(cg.gpa);
     for (outputs, out_regs) |out, *out_reg| {
@@ -5215,6 +5225,16 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             used |= @as(u64, 1) << @backingInt(reg);
             out_reg.* = .{ .gpr = reg };
             try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = reg });
+        } else if (std.mem.eql(u8, constraint, "m")) {
+            if (out.operand == .none) return cg.fail("asm output constraint '{s}': a result has no memory, so name a variable", .{full});
+            const reg = for (free_regs) |r| {
+                if (used & (@as(u64, 1) << @backingInt(r)) == 0) break r;
+            } else return cg.fail("asm with too many register operands", .{});
+            used |= @as(u64, 1) << @backingInt(reg);
+            out_reg.* = .{ .mem = reg };
+            loads.appendAssumeCapacity(.{ .reg = reg, .operand = out.operand, .pointee = null });
+            try names.put(cg.gpa, ip.stringSlice(out.name), .{ .mem = reg });
+            continue;
         } else if (try cg.asmVecOperand(constraint, &vused, &vsaved)) |v| {
             out_reg.* = .{ .fpr = v };
             try names.put(cg.gpa, ip.stringSlice(out.name), .{ .vreg = v });
@@ -5231,6 +5251,7 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
                 try cg.load(.x17, out.operand);
                 try cg.loadFp(v, .{ .ty = ty, .loc = .{ .mem = .at(.x17, 0) } });
             },
+            .mem => unreachable, // continued above
         }
     }
     // SIMD operands first: loading one uses x9, x16 and x17, which may be
@@ -5243,16 +5264,17 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         } else if (tiedOutput(constraint, outputs.len)) |k| switch (out_regs[k]) {
             .fpr => |v| try cg.loadFp(v, try cg.valOf(in.operand)),
             .gpr => {},
+            .mem => return cg.fail("asm input constraint '{s}' names a memory output", .{constraint}),
         };
     }
-    for (inputs) |in| {
+    for (inputs, in_mems) |in, in_mem| {
         const constraint = asmAlternative(ip.stringSlice(in.constraint));
         const is_r = std.mem.eql(u8, constraint, "r") or (std.mem.eql(u8, constraint, "rm") and cg.passInRegs(cg.typeOf(in.operand)));
         if (vecConstraint(constraint) != null or vecRegConstraint(constraint) != null) {
             // Loaded above.
         } else if (tiedOutput(constraint, outputs.len)) |k| switch (out_regs[k]) {
             .gpr => |r| loads.appendAssumeCapacity(.{ .reg = r, .operand = in.operand, .pointee = null }),
-            .fpr => {},
+            .fpr, .mem => {},
         } else if (is_r) {
             const reg = for (free_regs) |r| {
                 if (used & (@as(u64, 1) << @backingInt(r)) == 0) break r;
@@ -5271,14 +5293,20 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
                 else => return cg.fail("asm input '{s}' must be comptime-known", .{constraint}),
             };
             try names.put(cg.gpa, ip.stringSlice(in.name), arg);
-        } else if (std.mem.eql(u8, constraint, "m") or std.mem.eql(u8, constraint, "rm")) {
-            // Only for templates that do not name the operand.
+        } else if (cg.asmMemInput(in)) {
+            const m = in_mem orelse continue;
+            const reg = for (free_regs) |r| {
+                if (used & (@as(u64, 1) << @backingInt(r)) == 0) break r;
+            } else return cg.fail("asm with too many register operands", .{});
+            used |= @as(u64, 1) << @backingInt(reg);
+            loads.appendAssumeCapacity(.{ .reg = reg, .operand = in.operand, .pointee = null, .address = m });
+            try names.put(cg.gpa, ip.stringSlice(in.name), .{ .mem = reg });
         } else return cg.fail("asm input constraint '{s}'", .{constraint});
     }
     // x16 and x17 last, which reach a far slot for the others.
     for ([_]?Reg{ null, .x17, .x16 }) |last| for (loads.items) |l| {
         if (last != if (l.reg == .x16 or l.reg == .x17) l.reg else null) continue;
-        try cg.load(l.reg, l.operand);
+        if (l.address) |m| try cg.loadVal(l.reg, .{ .ty = .usize_type, .loc = .{ .addr = m } }) else try cg.load(l.reg, l.operand);
         if (l.pointee) |ty| try cg.loadMem(l.reg, .at(l.reg, 0), ty);
     };
     try cg.assemble(source, &names);
@@ -5295,6 +5323,7 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         out_regs[k] = .{ .gpr = to };
     };
     for (outputs, out_regs) |out, reg| {
+        if (reg == .mem) continue;
         const ty = if (out.operand == .none) data.ty_pl.ty else Type.ptrInfo(ip, cg.typeOf(out.operand)).child;
         // Into the result's register, unless the statement restores it.
         if (out.operand == .none and reg == .fpr and cg.homes[@backingInt(inst)] == .vreg) {
@@ -5311,11 +5340,31 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         switch (reg) {
             .gpr => |r| try cg.storeReg(dst, r, Type.abiSize(ip, ty)),
             .fpr => |v| try cg.storeFp(dst, v, Type.abiSize(ip, ty)),
+            .mem => unreachable, // continued above
         }
     }
     for (saved, 19..) |m, r| if (m) |slot| try cg.loadMem(@fromBackingInt(@intCast(r)), slot, .usize_type);
     for (vsaved, 8..) |m, r| if (m) |slot| try cg.e.ldrQ(@fromBackingInt(@intCast(r)), try cg.access(slot, 16, .x16));
     if (keeps_trace) try cg.restoreTrace();
+}
+
+/// Whether the template takes `in` as memory: an `m` input, or an `rm` one
+/// that no register holds.
+fn asmMemInput(cg: *CodeGen, in: Ir.Asm.Operand) bool {
+    const c = asmAlternative(cg.ip.stringSlice(in.constraint));
+    return std.mem.eql(u8, c, "m") or (std.mem.eql(u8, c, "rm") and !cg.passInRegs(cg.typeOf(in.operand)));
+}
+
+/// The memory with input `ref`'s value: in the frame, so that no register
+/// the statement's other operands take holds its address.
+fn asmInputMem(cg: *CodeGen, ref: Ref) Error!Mem {
+    if (cg.fn_ty.cc == .naked) return cg.fail("asm memory input in a naked function, which has no frame", .{});
+    const m = try cg.memOf(ref);
+    if (m.base == .reg and m.base.reg == .sp) return m;
+    const ty = cg.typeOf(ref);
+    const slot = try cg.allocSlot(Type.abiSize(cg.ip, ty), Type.abiAlignment(cg.ip, ty));
+    try cg.copyTo(slot, ref);
+    return slot;
 }
 
 /// The SIMD register `{v3}` names, by any of its names, in either case, as
@@ -5942,6 +5991,7 @@ fn asmNamedRegs(cg: *CodeGen, text: []const u8, names: *const std.StringHashMapU
         (switch (op) {
             .reg => |r| w.print("{t}{d}", .{ r.width, @backingInt(r.reg) }),
             .imm => |v| w.print("{d}", .{v}),
+            .mem => |m| w.print("[x{d}]", .{@backingInt(m.mem.base)}),
             else => w.writeAll(rest[at..end]),
         }) catch return cg.asmUnsupported(text);
         rest = rest[end..];
@@ -6038,6 +6088,7 @@ fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnma
         return switch (arg) {
             .reg => |r| if (general) .{ .reg = .{ .reg = r, .width = if (modifier.len == 1 and modifier[0] == 'w') .w else .x } } else cg.fail("asm operand modifier '{s}' on a general register", .{tok}),
             .imm => |v| .{ .imm = v },
+            .mem => |r| .{ .mem = .{ .mem = .{ .base = r } } },
             .sym => |x| .{ .sym = .{ .key = x.key, .off = x.off } },
             .vreg => unreachable,
         };

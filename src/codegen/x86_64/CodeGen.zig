@@ -47,6 +47,7 @@ const Type = @import("../../Type.zig");
 const asm_src = @import("../asm_src.zig");
 const common = @import("../common.zig");
 const asmAlternative = common.asmAlternative;
+const asmTemplateNames = common.asmTemplateNames;
 const beginInline = common.beginInline;
 const ColdStart = common.ColdStart;
 const emitBlocks = common.emitBlocks;
@@ -7411,20 +7412,10 @@ fn asmMemOutput(cg: *CodeGen, out: Ir.Asm.Operand) bool {
     return std.mem.eql(u8, asmAlternative(std.mem.trimStart(u8, cg.ip.stringSlice(out.constraint), "=+&")), "m");
 }
 
-/// Whether template `source` has the operand `%[name]`. An `m` input it
-/// does not name, as programs write to order memory, needs no code.
-fn asmTemplateNames(source: []const u8, name: []const u8) bool {
-    var rest = source;
-    while (std.mem.find(u8, rest, "%[")) |i| {
-        rest = rest[i + 2 ..];
-        if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and (rest[name.len] == ']' or rest[name.len] == ':')) return true;
-    }
-    return false;
-}
-
 /// The memory with input `ref`'s value: in the frame, so that no register
 /// the statement's other operands take holds its address.
 fn asmInputMem(cg: *CodeGen, ref: Ref) Error!Mem {
+    if (cg.fn_ty.cc == .naked) return cg.fail("asm memory input in a naked function, which has no frame", .{});
     const m = try cg.memOf(ref);
     if (m.base == .reg and m.base.reg == .rbp and m.index == null) return m;
     const ty = cg.typeOf(ref);

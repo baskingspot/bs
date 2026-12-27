@@ -57,6 +57,7 @@ Changes a user of bs notices, newest first, in the
 - Comptime code that copies a large constant as bytes, such as `@memcpy(&buffer, std.mem.asBytes(&table))`, takes time in proportion to its size. It took time in proportion to the square of the size.
 - `@embedFile` of a module's name embeds the file that this compilation gives the module. When a build script gave two programs a module of one name with different files, the second could get the first one's file from the cache.
 - On x86_64, an inline assembly template can name an operand with an `m` constraint, as in `asm volatile ("clflush %[p]" : : [p] "m" (x))`, and an output can be `=m` or `+m`. bs refused both.
+- On aarch64 too: `ldr %[r], %[x]` with `[x] "m" (x)` loads `x`, and an output can be `=m` or `+m`. zig's LLVM backend gives the template the address of `x` in that input's place, and stops at `+m`.
 
 ## [0.2.3] - 2026-12-26
 
