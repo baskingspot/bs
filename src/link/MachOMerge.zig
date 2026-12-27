@@ -9,6 +9,7 @@
 //! input's section whole at its alignment, zero-fill sections last;
 //! symbols and relocations are renumbered and moved with their sections.
 //!
+//! - An archive stands for its members that the inputs need, as in ElfMerge.
 //! - Debug sections (S_ATTR_DEBUG, `__DWARF`, but not `__compact_unwind`,
 //!   which has the attribute too) are dropped, as upstream
 //!   drops them: their offsets into each other have no relocations, so
@@ -43,9 +44,10 @@ const Allocator = std.mem.Allocator;
 
 const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
+const ElfMerge = @import("ElfMerge.zig");
 const MachOInput = @import("MachOInput.zig");
 
-pub const Input = @import("ElfMerge.zig").Input;
+pub const Input = ElfMerge.Input;
 
 pub const Error = error{ OutOfMemory, InvalidObject, DuplicateSymbol, UnsupportedObject };
 
@@ -91,7 +93,9 @@ const reloc_addend = 10;
 /// The merged object, allocated with `gpa`. `diag` gets a message for
 /// `DuplicateSymbol`, `InvalidObject` and `UnsupportedObject`, allocated
 /// with `arena`.
-pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]const u8) Error![]u8 {
+pub fn merge(gpa: Allocator, arena: Allocator, given: []const Input, diag: *[]const u8) Error![]u8 {
+    var link: MachOInput = .init(arena);
+    const inputs = try ElfMerge.resolveArchives(arena, given, &link, diag);
     const objects = try arena.alloc(Object, inputs.len);
     for (objects, inputs) |*o, in| o.* = MachOInput.parseObject(arena, in.path, in.bytes, null) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -635,6 +639,16 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     try testing.expect((try in.lookup("second")) != null);
     const abs = (try in.lookup("macho_abs")).?;
     for (c.values) |v| if (v.key == abs.key) try testing.expectEqual(0x1234, v.value);
+
+    // An archive given as such stands for the member that `main.o` needs.
+    const pulled = try merge(testing.allocator, arena, &.{ inputs.items[0], .{ .path = "lib.a", .bytes = @embedFile("macho_input_lib.a") } }, &diag);
+    defer testing.allocator.free(pulled);
+    var members_in: [2]bool = @splat(false);
+    const po = try MachOInput.parseObject(arena, "pulled.o", pulled, null);
+    for (po.syms) |sym| for (&members_in, [_][]const u8{ "_second", "_unpulled" }) |*found, name| {
+        if (sym.kind() == macho.N_SECT and std.mem.eql(u8, po.symName(sym), name)) found.* = true;
+    };
+    try testing.expectEqual([_]bool{ true, false }, members_in);
 
     // Two strong definitions of a name are an error.
     try testing.expectError(error.DuplicateSymbol, merge(testing.allocator, arena, &.{ inputs.items[0], inputs.items[0] }, &diag));

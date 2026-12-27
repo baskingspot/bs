@@ -59,6 +59,7 @@ Changes a user of bs notices, newest first, in the
 - On x86_64, an inline assembly template can name an operand with an `m` constraint, as in `asm volatile ("clflush %[p]" : : [p] "m" (x))`, and an output can be `=m` or `+m`. bs refused both.
 - On aarch64 too: `ldr %[r], %[x]` with `[x] "m" (x)` loads `x`, and an output can be `=m` or `+m`. zig's LLVM backend gives the template the address of `x` in that input's place, and stops at `+m`.
 - `@export` takes a pointer to the first field of an extern struct, a field of an extern union or the first element of an array, as in `@export(&counter.raw, .{ .name = "counter" })` of a `std.atomic.Value`. bs said `export pointer in middle of value`.
+- `bs build-obj` merges the members of an archive (`.a`) that the object needs, as zig does. bs left them out without a word, so linking the object stopped at undefined symbols.
 
 ## [0.2.3] - 2026-12-26
 

@@ -1507,14 +1507,17 @@ test "objects and archives built again after edits" {
     try with(struct {
         fn check(p: *Project) !void {
             const source = cases.obj_lib;
-            try p.write("c.c", "int c_two(void) { return 2; }\n");
+            try p.write("c.c", "const char *member_text(void);\nint c_two(void) { return member_text()[0]; }\n");
+            // An archive of one member, which only the C source needs.
+            try p.write("member.zig", "export fn member_text() [*:0]const u8 { return \"text of the member\"; }\n");
+            try p.full("member.zig", .{ .command = .build_lib, .output = "libmember.a" });
             const edited = try std.mem.replaceOwned(u8, p.arena, source, "return counter + calls;", "return counter + calls + 1;");
             const unlinked = try std.mem.replaceOwned(u8, p.arena, source, "return viaTable(x) + 1;", "return x + 1;");
             const weak = try std.mem.replaceOwned(u8, p.arena, source, "return viaTable(x) + 1;", "return @extern(?*const fn (u32) callconv(.c) u32, .{ .name = \"c_twice\", .linkage = .weak }).?(x) + 1;");
             for ([_]core.options.Command{ .build_obj, .build_lib }) |command| for ([_]bool{ false, true }) |merges| {
                 // With other objects, an object merges them, and an archive has them as members.
                 const name = try p.arena.print("{t}-{}", .{ command, merges });
-                const options: Project.Options = .{ .command = command, .local = name, .donors = false, .output = "lib.a", .object = if (merges) cases.edit else null, .sources = if (merges) &.{"c.c"} else &.{} };
+                const options: Project.Options = .{ .command = command, .local = name, .donors = false, .output = "lib.a", .object = if (merges) cases.edit else null, .sources = if (merges) &.{"c.c"} else &.{}, .flags = if (merges) &.{try p.at("libmember.a")} else &.{} };
                 const Step = struct { []const u8, []const u8 };
                 for ([_]Step{
                     .{ source, "no manifest" },
@@ -1530,7 +1533,10 @@ test "objects and archives built again after edits" {
                     try p.expectFull("lib.zig", options, step[1]);
                 }
                 if (!merges) continue;
-                for ([_][]const u8{ "bs_add", "c_two", "c_fn" }) |symbol| try expectContains(try p.read("lib.a"), symbol);
+                const built = try p.read("lib.a");
+                for ([_][]const u8{ "bs_add", "c_two", "c_fn" }) |symbol| try expectContains(built, symbol);
+                // As upstream, a library leaves the archive to the final link.
+                try testing.expectEqual(command == .build_obj, std.mem.find(u8, built, "text of the member") != null);
             };
         }
     }.check);

@@ -906,7 +906,7 @@ fn readInput(init: std.process.Init, path: []const u8) ![]u8 {
 }
 
 /// Writes the object merging the Zig object `zig_obj` (if any), the object
-/// inputs and the C objects, in that order, as upstream's `build-obj`
+/// and archive inputs and the C objects, in that order, as upstream's `build-obj`
 /// does (link/ElfMerge.zig, link/MachOMerge.zig; on aarch64-macos a
 /// single input is copied as it is, debug info included, as upstream
 /// copies it). Returns why it could not, or null.
@@ -1362,8 +1362,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         for (opts.link_inputs) |path| {
             const bytes = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited) catch |err|
                 diag.fatal("unable to read '{s}': {t}", .{ path, err });
-            const is_archive = std.mem.startsWith(u8, bytes, "!<arch>\n") or std.mem.startsWith(u8, bytes, "!<thin>\n");
-            (if (is_archive) target_inputs.addArchive(path, bytes, false) else target_inputs.addObject(path, bytes)) catch |err| switch (err) {
+            (if (Archive.isArchive(bytes)) target_inputs.addArchive(path, bytes, false) else target_inputs.addObject(path, bytes)) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 error.InvalidObject => diag.fatal("'{s}' is not a valid {t} {s} relocatable object", .{ path, opts.bs_target.arch(), if (target_inputs == .macho) "Mach-O" else "ELF" }),
                 error.InvalidArchive => diag.fatal("'{s}' is not a valid archive", .{path}),

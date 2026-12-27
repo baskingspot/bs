@@ -3177,9 +3177,10 @@ objects.
 ELF relocatable objects (`.o`) and archives (`.a`) are link inputs of bs's
 executables and shared objects, alongside Zig's atoms; shared libraries
 (`.so`) are inputs that executables and shared objects import from. As
-upstream, an object or static library leaves archives and shared libraries
-out: an object merges its object inputs ("Relocatable links"), and a static
-library holds them as members after its own object. "Mach-O inputs" are
+upstream, an object or static library leaves shared libraries out: an object
+merges its object inputs and the archive members they need ("Relocatable
+links"), and a static library leaves archives out too and holds the objects
+as members after its own object. "Mach-O inputs" are
 their own section. "C interop" produces the objects (upstream `zig cc` per
 C source) and
 owns `-lc`, the start file and abilists. This section is what the
@@ -6607,7 +6608,9 @@ equal upstream's for the same CPU.
 - **Relocatable links** (`build-obj` with object inputs or C sources;
   `link/ElfMerge.zig`), as upstream's `flushObject`:
   the Zig object (written by `ElfObject`), then the object
-  inputs, then the C objects, merged as `ld -r` merges them. Inputs stay
+  inputs, then the C objects, merged as `ld -r` merges them. An archive
+  input stands for its members that define a name the inputs need, pulled
+  as in a link (`ElfMerge.resolveArchives`). Inputs stay
   ELF, not Atoms: sections with the same name (and COMDAT group) are
   concatenated in input order at their alignment, symbols and RELA
   relocations are renumbered and moved by each piece's offset, and a

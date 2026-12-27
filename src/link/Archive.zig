@@ -24,6 +24,11 @@ const testing = std.testing;
 /// ET_REL.
 pub const Input = struct { name: []const u8, bytes: []const u8 };
 
+/// Whether `bytes` are an archive's, thin ones too, by their magic.
+pub fn isArchive(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, elf.ARMAG) or std.mem.startsWith(u8, bytes, "!<thin>\n");
+}
+
 /// Writes the archive of `members`, in order, to `ar_path`.
 pub fn write(gpa: Allocator, io: Io, dir: Io.Dir, ar_path: []const u8, members: []const Input) !void {
     const bytes = try build(gpa, members);

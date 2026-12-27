@@ -9,6 +9,8 @@
 //! and moved by the pieces' offsets, so the output links as the inputs
 //! would.
 //!
+//! - An archive stands for its members that define a name the inputs need
+//!   and lack, as in a link.
 //! - COMDAT: a group whose signature an earlier input has is dropped, with
 //!   its members; their global symbols resolve to the kept copy by name.
 //!   Kept groups get a `.group` section listing their members and the
@@ -33,6 +35,7 @@ const print = std.debug.print;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 
+const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
 const ElfInput = @import("ElfInput.zig");
 const ElfObject = @import("ElfObject.zig");
@@ -75,9 +78,59 @@ const Global = struct {
     path: []const u8,
 };
 
-/// The merged object, allocated with `gpa`. `diag` gets a message for
-/// `DuplicateSymbol` and `UnsupportedObject`, allocated with `arena`.
-pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom.Unwind.Arch, diag: *[]const u8) Error![]u8 {
+/// `given` with each archive replaced by its members that the inputs need.
+/// `link` is an empty link of the target's objects, an `ElfInput` or a
+/// `MachOInput`, which finds them. `diag` gets a message for an error other
+/// than `OutOfMemory`, allocated with `arena`.
+pub fn resolveArchives(arena: Allocator, given: []const Input, link: anytype, diag: *[]const u8) (Allocator.Error || error{InvalidObject})![]const Input {
+    for (given) |in| {
+        if (Archive.isArchive(in.bytes)) break;
+    } else return given;
+    for (given) |in| {
+        const added = if (!Archive.isArchive(in.bytes))
+            link.addObject(in.path, in.bytes)
+        else if (@TypeOf(link) == *ElfInput)
+            link.addArchive(in.path, in.bytes, false)
+        else
+            link.addArchive(in.path, in.bytes);
+        added catch |err| {
+            diag.* = switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.InvalidObject => try arena.print("{s}: not a valid relocatable object", .{in.path}),
+                error.InvalidArchive => try arena.print("{s}: not a valid archive", .{in.path}),
+                error.ThinArchive => try arena.print("bs does not link thin archives ('{s}') yet", .{in.path}),
+            };
+            return error.InvalidObject;
+        };
+    }
+    const Ctx = struct {
+        const Self = @This();
+        pub fn zigExport(_: Self, _: []const u8) Allocator.Error!?Atom.SymbolKey {
+            return null;
+        }
+    };
+    link.pull(&.{}, Ctx{}) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => {
+            diag.* = "an archive member is damaged";
+            return error.InvalidObject;
+        },
+    };
+    if (link.errors.items.len != 0) {
+        diag.* = link.errors.items[0];
+        return error.InvalidObject;
+    }
+    const inputs = try arena.alloc(Input, link.objects.items.len);
+    for (inputs, link.objects.items) |*in, o| in.* = .{ .path = o.path, .bytes = o.bytes };
+    return inputs;
+}
+
+/// The merged object, allocated with `gpa`. `diag` gets a message for an
+/// error other than `OutOfMemory`, allocated with `arena`.
+pub fn merge(gpa: Allocator, arena: Allocator, given: []const Input, arch: Atom.Unwind.Arch, diag: *[]const u8) Error![]u8 {
+    var link: ElfInput = .init(arena);
+    link.arch = arch;
+    const inputs = try resolveArchives(arena, given, &link, diag);
     const objects = try arena.alloc(Object, inputs.len);
     for (objects, inputs) |*o, in| o.* = ElfInput.parseObjectFor(arena, in.path, in.bytes, arch) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -695,6 +748,35 @@ test "which definition of a name an object keeps" {
             try testing.expectEqual(@as(u8, if (strong == 1) elf.STB_GLOBAL else elf.STB_WEAK), sym.st_bind());
         } else try testing.expectEqual(elf.SHN_UNDEF, sym.st_shndx);
     }
+}
+
+test "an archive stands for the members that the inputs need" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each object defines its own name and refers to another: `main` needs
+    // `first`, which needs `last`, and nothing needs `spare`.
+    const names = [_][2][]const u8{ .{ "main", "first" }, .{ "last", "main" }, .{ "spare", "nowhere" }, .{ "first", "last" } };
+    var objects: [names.len]Archive.Input = undefined;
+    for (names, &objects) |name, *o| {
+        const atom: Atom = .{ .key = .fromName(name[0]), .name = name[0], .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{.fromName(name[1])}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none };
+        o.* = .{ .name = name[0], .bytes = try ElfObject.emit(arena, testing.io, &.{atom}, .{ .entry = null }, .{
+            .exports = &.{.{ .key = atom.key, .name = name[0] }},
+            .imports = &.{.{ .key = .fromName(name[1]), .name = name[1] }},
+        }) };
+    }
+    const archive: Input = .{ .path = "lib.a", .bytes = try Archive.build(arena, objects[1..]) };
+    const object: Input = .{ .path = "main.o", .bytes = objects[0].bytes };
+    var diag: []const u8 = "";
+    for ([_][2]Input{ .{ archive, object }, .{ object, archive } }) |inputs| {
+        const merged = try merge(testing.allocator, arena, &inputs, .x86_64, &diag);
+        defer testing.allocator.free(merged);
+        for ([_][]const u8{ "main", "first", "last" }) |name| try testing.expect((try findSymbol(arena, merged, name)).st_shndx != elf.SHN_UNDEF);
+        try testing.expectError(error.NoSymbol, findSymbol(arena, merged, "spare"));
+    }
+    try testing.expectError(error.InvalidObject, merge(testing.allocator, arena, &.{ object, .{ .path = "thin.a", .bytes = "!<thin>\n" } }, .x86_64, &diag));
+    try testing.expectEqualStrings("bs does not link thin archives ('thin.a') yet", diag);
 }
 
 test "compressed sections of one name are joined uncompressed" {

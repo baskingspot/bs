@@ -999,11 +999,12 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             continue;
         };
     }
-    // As upstream, an object or a static library links nothing: it leaves
-    // archive and shared library inputs out (`-l` names are still found).
-    // A static library holds object inputs as members after its own
-    // object, an object merges them (`ElfMerge`, `MachOMerge`), and a shared library
-    // links both, as an executable does.
+    // As upstream, an object or a static library leaves shared library
+    // inputs out, and a static library archives too (`-l` names are still
+    // found). A static library holds object inputs as members after its own
+    // object, an object merges them and the archive members they need
+    // (`ElfMerge`, `MachOMerge`), and a shared library links both, as an
+    // executable does.
     if (command.isObj() or command == .build_lib) {
         // As upstream's `Config.resolve`, a library that links a shared
         // one without `-static` or `-dynamic` is shared.
@@ -1014,7 +1015,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         var kept: usize = 0;
         for (link_inputs.items) |path| {
             if (path.len == 0) continue; // a framework not found
-            if (!opts.dynamic and (std.mem.eql(u8, Io.Dir.path.extension(path), ".a") or isSharedLib(path))) {
+            if (!opts.dynamic and (!command.isObj() and std.mem.eql(u8, Io.Dir.path.extension(path), ".a") or isSharedLib(path))) {
                 Io.Dir.cwd().access(io, path, .{}) catch diag.fatal("{s}: file not found", .{path});
                 continue;
             }
