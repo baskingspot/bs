@@ -14516,7 +14516,8 @@ fn comptimePtrValuesEqual(sema: *Sema, block: *Block, src: Src, a: Index, b: Ind
     // memory equals one.
     if (a_int and b_int) return ka.ptr.byte_offset == kb.ptr.byte_offset;
     if (a_int or b_int) return false;
-    return try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr);
+    const same = try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr);
+    return same;
 }
 
 /// Whether two comptime-known pointers into memory (not from integers) are
@@ -14977,8 +14978,10 @@ fn storedValue(sema: *Sema, block: *Block, src: Src, val: Index, ty: Index) Comp
     // `coerceInner` recorded the errors of `val`.
     if (ip.keyTag(ty) == .error_union_type and ip.keyTag(val_ty) == .error_union_type) {
         const slot = ip.keyPayload(.error_union_type, ty);
-        if (slot.error_set_type == .adhoc_inferred_error_set_type and slot.payload_type == ip.keyPayload(.error_union_type, val_ty).payload_type)
-            return try sema.retypeInMemory(val, ty);
+        if (slot.error_set_type == .adhoc_inferred_error_set_type and slot.payload_type == ip.keyPayload(.error_union_type, val_ty).payload_type) {
+            const stored = try sema.retypeInMemory(val, ty);
+            return stored;
+        }
     }
     // As in `comptimeLoadKey`.
     const is_fn = Type.class(ip, ty) == .@"fn" and Type.class(ip, val_ty) == .@"fn";
