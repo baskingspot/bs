@@ -51,6 +51,7 @@ Changes a user of bs notices, newest first, in the
 - An untagged union declared, or made by `@Union`, after `@setRuntimeSafety(false)` in the same block has no safety tag, as with zig, so that storing one field and reading another works. bs panicked with `access of union field`, as in parsers that zitron generates.
 - An error converted to a larger error set in a function that is called many times at comptime, such as a lookup in a table of `anyerror`, no longer crashes bs. It crashed when the function was in a shorter file than its caller.
 - Inline assembly for x86_64 takes unsigned 64-bit constants, as in `movq $0x8000000000000000, %rax`. bs called them bad immediates. A constant that does not fit the operand of a `mov`, as in `movb $-0x100, %al`, is an error, as with zig; bs dropped its high bits.
+- `-mcpu` takes `rtm`, `sgx`, `raoint` and `cf`, which add instructions but are in no CPU model. A build script that spells out the features of a host with transactional memory passes `rtm`, and bs refused it as a feature that changes code generation.
 
 ## [0.2.3] - 2026-12-26
 

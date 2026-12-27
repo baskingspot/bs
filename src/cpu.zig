@@ -38,8 +38,8 @@ pub const Resolved = struct {
 /// the program's comptime choices are the ones upstream makes (a kernel
 /// object built for `x86_64_v3` sees AVX2), while bs's own code uses
 /// only the instructions `isa` lists, which every such CPU has.
-/// `native` is the host's CPU, clamped (`clamp`). Features no CPU model
-/// has are refused.
+/// `native` is the host's CPU, clamped (`clamp`). Features that change how
+/// code is generated are refused.
 pub fn resolve(arena: Allocator, io: std.Io, text: []const u8) Resolved {
     const query = std.Target.Query.parse(.{ .arch_os_abi = "x86_64-linux", .cpu_features = text }) catch |err|
         return .{ .cpu = baseline, .refused = arena.print("invalid CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
@@ -54,6 +54,9 @@ pub fn resolve(arena: Allocator, io: std.Io, text: []const u8) Resolved {
     for (Cpu.Arch.x86_64.allCpuModels()) |m| known.addFeatureSet(m.features);
     known.populateDependencies(Cpu.Arch.x86_64.allFeaturesList());
     known.removeFeature(@backingInt(x86.Feature.soft_float));
+    // Instruction sets that no model has: Intel turned RTM off, and SGX is
+    // the firmware's choice. A host's CPU spelled out can have them.
+    known.addFeatureSet(x86.featureSet(&.{ .cf, .raoint, .rtm, .sgx }));
     var names: std.ArrayList(u8) = .empty;
     for (Cpu.Arch.x86_64.allFeaturesList(), 0..) |f, i| {
         if (!target.cpu.features.isEnabled(@intCast(i)) or known.isEnabled(@intCast(i))) continue;
@@ -173,6 +176,10 @@ test resolve {
     const v3 = resolve(arena, io, "x86_64_v3").cpu;
     try testing.expect(v3.model == &x86.cpu.x86_64_v3 and v3.has(.x86, .avx2) and v3.has(.x86, .fma) and !v3.has(.x86, .avx512f));
     try testing.expect(resolve(arena, io, "znver4").cpu.has(.x86, .avx512bw));
+    // Instruction sets that no CPU model has (ztcl spells out its host's CPU).
+    const tsx = resolve(arena, io, "icelake_server+rtm+sgx");
+    try testing.expectEqual(null, tsx.refused);
+    try testing.expect(tsx.cpu.has(.x86, .rtm) and tsx.cpu.has(.x86, .sgx));
     // Features that change code generation, which no CPU model has.
     try testing.expectEqualStrings("bs does not generate code with x86_64 CPU features that change code generation rather than add instructions; '-mcpu x86_64_v3+soft_float' enables soft_float; build this step with upstream zig", resolve(arena, io, "x86_64_v3+soft_float").refused.?);
     try testing.expect(std.mem.find(u8, resolve(arena, io, "x86_64+seses").refused.?, "lvi_cfi, seses") != null);
