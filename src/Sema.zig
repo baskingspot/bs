@@ -7499,7 +7499,27 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     // exported function a convention other than Zig's.
     if (Type.class(ip, ptr_info.child) != .@"fn") try sema.resolveLayout(block, src, ptr_info.child);
     try sema.checkExtern(block, src, ptr_info.child, .other, "unable to export type '{f}'", .{FmtType{ .ip = ip, .ty = ptr_info.child, .decl_note = false }});
-    const k = ip.keyPayload(.ptr, ptr_val);
+    var k = ip.keyPayload(.ptr, ptr_val);
+    // As upstream, whose pointers into extern types and arrays are an offset
+    // from the declaration: the first field or element is at its address.
+    while (k.byte_offset == 0) switch (k.base) {
+        .field => |f| {
+            const parent = Type.ptrInfo(ip, ip.typeOf(f.base)).child;
+            switch (Type.class(ip, parent)) {
+                .@"struct", .@"union" => {},
+                else => break,
+            }
+            const parent_info = ip.structInfo(parent);
+            if (parent_info.layout != .@"extern") break;
+            if (Type.class(ip, parent) == .@"struct" and Type.fieldOffset(ip, parent, @intCast(f.index)) != 0) break;
+            k = ip.keyPayload(.ptr, f.base);
+        },
+        .elem => |e| {
+            if (e.index != 0) break;
+            k = ip.keyPayload(.ptr, e.base);
+        },
+        else => break,
+    };
     if (k.byte_offset != 0 and k.base != .int) return sema.fail(block, ptr_src, "TODO: export pointer in middle of value", .{});
     const nav_index = switch (k.base) {
         .nav => |n| n,
