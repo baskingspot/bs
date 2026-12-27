@@ -40,6 +40,7 @@ Changes a user of bs notices, newest first, in the
 - x86_64 inline assembly takes port I/O (`in`, `out`, `ins`, `outs`), `rdmsr`, `wrmsr`, `rdpmc`, `invd`, `invlpg`, `clts`, `swapgs`, `iretq`, `lretq`, `sysenter`, `clac`, `stac`, `int1` and the FS and GS base instructions.
 - Linux objects with 65,280 or more sections link, as GCC and Clang write for C++ files with very many templates. bs called them invalid.
 - `std.posix.tcgetattr` no longer crashes a program that links glibc, which writes 16 bytes more than std's variable holds.
+- What needs only the type of a `threadlocal` variable is comptime-known, as in `const n = buf.len;`. bs said `unable to resolve comptime value`.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

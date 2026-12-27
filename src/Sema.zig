@@ -7393,7 +7393,7 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
     // must not decide its dependencies.
     try sema.resolveLayoutIfIdle(block, src, nav.ty);
     // The address of a resolved declaration is the same value each time.
-    const cacheable = (nav.status == .resolved or nav.ty_status == .resolved) and nav.linkage != .@"extern" and !(nav.is_threadlocal and !block.is_comptime);
+    const cacheable = (nav.status == .resolved or nav.ty_status == .resolved) and nav.linkage != .@"extern" and !nav.is_threadlocal;
     if (cacheable) if (sema.zcu.nav_ptrs.get(nav_index)) |ptr| return .fromInterned(ptr);
     // An explicit alignment shows in the pointer type, as upstream, even
     // when it is the natural one (`&f` for `fn f() align(1)`).
@@ -7412,18 +7412,16 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
         return sema.addInst(block, .{ .tag = if (nav.is_threadlocal) .extern_tls else .extern_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(nav.name) } } });
     }
     // Each thread has its own copy of a threadlocal variable, at an offset
-    // from the thread pointer.
-    // As upstream, that offset is not comptime-known.
-    if (nav.is_threadlocal and block.is_comptime and !block.is_typeof) {
-        // In a container-level initializer, upstream fails where it needs
-        // the whole initializer's value.
-        const in_init = sema.owner_nav != .none and sema.owner == .nav_val and
-            block.src_base == sema.code.getDeclaration(sema.ip.getNav(sema.owner_nav).zir_inst).src_node;
-        const at: Src = if (in_init) .{ .base = block.src_base, .loc = .var_init } else src;
-        return sema.failNeededComptime(block, at, block.comptime_reason orelse "the address of a threadlocal variable is runtime-known");
-    }
-    if (nav.is_threadlocal and !block.is_comptime) {
-        return sema.addInst(block, .{ .tag = .tls_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(nav_index) } } });
+    // from the thread pointer. As upstream, that address is runtime-known
+    // in comptime code too, which may still use its type, as in
+    // `const n = buf.len;`: it is then an instruction of no block, and what
+    // needs its value fails.
+    if (nav.is_threadlocal and !block.is_typeof) {
+        const inst: Ir.Inst = .{ .tag = .tls_ptr, .data = .{ .ty_pl = .{ .ty = ptr_ty, .payload = @backingInt(nav_index) } } };
+        if (!block.is_comptime) return sema.addInst(block, inst);
+        const index = try sema.reserveInst();
+        sema.ir_insts.set(@backingInt(index), inst);
+        return index.toRef();
     }
     const ptr = try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .nav = nav_index } } });
     if (cacheable) try sema.zcu.nav_ptrs.put(sema.gpa, nav_index, ptr);
@@ -10452,7 +10450,7 @@ fn coerceInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Re
         return .fromInterned(try sema.retypeInMemory(v, dest_ty));
     }
     if (dc == .pointer) {
-        if (block.is_comptime and !block.discards_runtime) return sema.fail(block, .{ .base = block.src_base, .loc = .{ .node = .zero } }, "unable to evaluate comptime expression", .{});
+        try sema.requireRuntimeOrDrop(block, src);
         return sema.addTyOp(block, .bitcast, dest_ty, inst);
     }
     try sema.resolveLayout(block, src, dest_ty);
@@ -10534,6 +10532,7 @@ fn coercePtr(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Ref) Co
         // At run time, `coercePtrTo` checks this.
         if (!d.flags.is_allowzero and d.flags.size != .c) if (sema.resolveValue(inst)) |v| if (ip.keyTag(v) == .ptr and isNullPtr(ip, v))
             return sema.fail(block, src, "null pointer casted to type '{f}'", .{sema.fmtType(dest_ty)});
+        if (sema.resolveValue(inst) == null) try sema.requireRuntimeOrDrop(block, src);
         const result = try sema.coercePtrTo(block, inst, dest_ty);
         return result;
     }
@@ -10546,10 +10545,12 @@ fn coercePtr(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Ref) Co
             const many_ty = try sema.elemValueType(dest_ty);
             // Without the check for null that `coercePtrTo` makes of an
             // allowzero pointer, as upstream.
-            const ptr = if (s.flags.is_allowzero and sema.resolveValue(inst) == null) ptr: {
-                try sema.requireRuntimeOrDrop(block, src);
-                break :ptr try sema.addTyOp(block, .bitcast, many_ty, inst);
-            } else try sema.coercePtrTo(block, inst, many_ty);
+            const runtime = sema.resolveValue(inst) == null;
+            if (runtime) try sema.requireRuntimeOrDrop(block, src);
+            const ptr = if (s.flags.is_allowzero and runtime)
+                try sema.addTyOp(block, .bitcast, many_ty, inst)
+            else
+                try sema.coercePtrTo(block, inst, many_ty);
             return try sema.makeSlice(block, dest_ty, ptr, .fromInterned(try sema.intValue(.usize_type, a.len)));
         },
         // A pointer to a tuple to a const slice: the tuple coerced to an
