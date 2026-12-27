@@ -323,19 +323,21 @@ fn passTable() [40]u64 {
 }
 const pass_table = passTable();
 
-/// Comparing pointers aborts the evaluator's run after the callee stored to
-/// its caller's local, which the walker's run of the call must then find as
-/// it was.
+/// Taking the address of a union's field aborts the evaluator's run after the
+/// callee stored to its caller's local, which the walker's run of the call
+/// must then find as it was.
 const marks = [2]u32{ 5, 1 };
-fn addMark(total: *u32, k: u32) void {
+const Mark = extern union { four: u32, half: u16 };
+const last: Mark = .{ .four = 4 };
+fn addMark(total: *u32, k: u32, end: *const Mark) void {
     total.* += k;
     const mark = &marks[@intFromBool(k % 32 != 31)];
-    total.* += if (k % 32 != 31) mark.* else if (mark == &marks[0]) 4 else 9;
+    total.* += if (k % 32 != 31) mark.* else (&end.four).*;
 }
 fn addTwice(k: u32) u32 {
     var total: u32 = 0;
-    addMark(&total, k);
-    addMark(&total, 3);
+    addMark(&total, k, &last);
+    addMark(&total, 3, &last);
     return total;
 }
 const undone = blk: {

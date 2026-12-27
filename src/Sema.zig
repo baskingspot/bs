@@ -13262,23 +13262,8 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
         if (Type.isSlice(ip, ty)) return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{ compareOperatorName(op), sema.fmtType(ty) });
         if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
         if (sema.resolveValue(lhs)) |a| if (sema.resolveValue(rhs)) |b| {
-            const ka = ip.indexToKey(a);
-            const kb = ip.indexToKey(b);
-            if (ka == .ptr and kb == .ptr) {
-                const a_int = ka.ptr.base == .int;
-                const b_int = kb.ptr.base == .int;
-                // Addresses from integers compare by value. As upstream, no
-                // address of memory equals one.
-                const known = if (a == b)
-                    true
-                else if (a_int and b_int)
-                    ka.ptr.byte_offset == kb.ptr.byte_offset
-                else if (!a_int and !b_int)
-                    try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr)
-                else
-                    false;
+            if (try sema.comptimePtrValuesEqual(block, src, a, b)) |known|
                 return .fromInterned(boolValue(known == (op == .eq)));
-            }
         };
         try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (op == .eq) .cmp_eq else .cmp_neq, try sema.coerce(block, ty, lhs, src.operandSrc(0)), try sema.coerce(block, ty, rhs, src.operandSrc(1)));
@@ -14515,6 +14500,23 @@ fn comptimePtrRoot(sema: *Sema, ptr: Index) !PtrRoot {
             else => return .int,
         }
     }
+}
+
+/// Whether two comptime-known pointer values are equal; null if one is not
+/// a pointer.
+fn comptimePtrValuesEqual(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!?bool {
+    const ip = sema.ip;
+    const ka = ip.indexToKey(a);
+    const kb = ip.indexToKey(b);
+    if (ka != .ptr or kb != .ptr) return null;
+    if (a == b) return true;
+    const a_int = ka.ptr.base == .int;
+    const b_int = kb.ptr.base == .int;
+    // Addresses from integers compare by value. As upstream, no address of
+    // memory equals one.
+    if (a_int and b_int) return ka.ptr.byte_offset == kb.ptr.byte_offset;
+    if (a_int or b_int) return false;
+    return try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr);
 }
 
 /// Whether two comptime-known pointers into memory (not from integers) are
@@ -24610,8 +24612,9 @@ fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
             // when their indices are.
             const scalar = (lv == .bool_true or lv == .bool_false) and (rv == .bool_true or rv == .bool_false) or
                 (lk == .enum_tag and rk == .enum_tag);
-            if (!scalar or (tag != .cmp_eq and tag != .cmp_neq)) return abort;
-            return boolValue((lv == rv) == (tag == .cmp_eq));
+            if (tag != .cmp_eq and tag != .cmp_neq) return abort;
+            const equal = if (scalar) lv == rv else if (lk == .err and rk == .err) lk.err.name == rk.err.name else try sema.comptimePtrValuesEqual(f.block, f.src, lv, rv) orelse return abort;
+            return boolValue(equal == (tag == .cmp_eq));
         },
         .struct_field_val => {
             const sf = ir.extraData(Ir.StructField, data.ty_pl.payload).data;
@@ -26388,4 +26391,67 @@ test "anonymous types are keyed by unit and ordinal, not ZIR index" {
     , &b);
     // Code above shifts every ZIR index; the keys stay put.
     try testing.expectEqualSlices(InternPool.Hash, &a, &b);
+}
+
+// A run that ends early turns the evaluator off for the function, and every
+// later call of it walks ZIR. `std.mem.eql` compares pointers.
+test "comptime calls that compare pointers and errors stay in the evaluator" {
+    const gpa = testing.allocator;
+    var fe = try testRoot(&.{
+        \\fn eql(a: []const u8, b: []const u8) bool {
+        \\    if (a.len != b.len) return false;
+        \\    if (a.ptr == b.ptr) return true;
+        \\    for (a, b) |x, y| if (x != y) return false;
+        \\    return true;
+        \\}
+        \\const letters = "abcab";
+        \\fn text(from: []const u8) u32 {
+        \\    return @as(u32, @intFromBool(eql(from, from))) + 2 * @as(u32, @intFromBool(eql(letters[0..2], from)));
+        \\}
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const pairs = [2]Pair{ .{ .a = 1, .b = 1 }, .{ .a = 1, .b = 1 } };
+        \\const Pointer = *align(1) const u8;
+        \\fn place(field: Pointer, number: Pointer) u32 {
+        \\    const nine: Pointer = @ptrFromInt(9);
+        \\    return @as(u32, @intFromBool(field != &pairs[1].b)) + 2 * @as(u32, @intFromBool(number == nine)) + 4 * @as(u32, @intFromBool(number == field));
+        \\}
+        \\const Set = error{ A, B, C };
+        \\fn find(e: Set) u32 {
+        \\    return if (e == error.B) 1 else if (e != error.C) 2 else 4;
+        \\}
+        \\comptime {
+        \\    @setEvalBranchQuota(100_000);
+        \\    var n = [3]u32{ 0, 0, 0 };
+        \\    for (0..48) |k| {
+        \\        n[0] = n[0] * 2 % 65521 + text(letters[k % 4 ..][0..2]);
+        \\        n[1] = n[1] * 2 % 65521 + place(&pairs[k % 2].b, @ptrFromInt(8 + k % 2));
+        \\        n[2] += find(([3]Set{ error.A, error.B, error.C })[k % 3]);
+        \\    }
+        \\    var w = [3]u32{ 0, 0, 0 };
+        \\    for (0..48) |k| {
+        \\        w[0] = w[0] * 2 % 65521 + ([4]u32{ 3, 1, 1, 3 })[k % 4];
+        \\        w[1] = w[1] * 2 % 65521 + ([2]u32{ 1, 2 })[k % 2];
+        \\        w[2] += ([3]u32{ 2, 1, 4 })[k % 3];
+        \\    }
+        \\    for (n, w) |x, y| if (x != y) @compileError("wrong");
+        \\}
+    });
+    defer fe.deinit();
+    var zcu: Zcu = try .init(gpa, testing.io, &fe, 1);
+    defer zcu.deinit();
+    zcu.comptime_eval_threshold = 1;
+    const NoSink = struct {
+        const Self = @This();
+        pub fn function(_: *Self, _: *Zcu, _: *const Ir) !void {}
+    };
+    var sink: NoSink = .{};
+    try zcu.analyzeAll(&sink);
+    try testing.expectEqual(0, zcu.errors.items.len);
+    var lowered: usize = 0;
+    var bodies = zcu.comptime_bodies.valueIterator();
+    while (bodies.next()) |body| {
+        try testing.expect(body.* != .off);
+        lowered += @intFromBool(body.* == .ready);
+    }
+    try testing.expectEqual(4, lowered);
 }
