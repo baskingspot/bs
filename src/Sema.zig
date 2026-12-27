@@ -432,6 +432,9 @@ pub const Block = struct {
         func: Index,
         ret_ty: Index,
         result: Ref = .none,
+        /// Of a `return` in a comptime block of a runtime inline call, for
+        /// the runtime block that makes it (`analyzeBodyInner`).
+        result_src: ?RetSrc = null,
         /// Comptime arguments (`none` for runtime ones), for naming types
         /// the call returns.
         args: []const Index,
@@ -445,6 +448,9 @@ pub const Block = struct {
         /// (see `analyzeRet`). `none` until something is stored.
         ret_ptr_errors: Index = .none,
     };
+
+    /// Where a `return` and its operand are.
+    const RetSrc = struct { ret: Src, operand: Src };
 
     pub const Param = struct {
         ty: Index,
@@ -4245,7 +4251,19 @@ fn emitBackwardBranch(sema: *Sema, block: *Block, src: Src) CompileError!void {
     }
 }
 
-fn analyzeBodyInner(sema: *Sema, block: *Block, start_body: []const Zir.Inst.Index) CompileError!void {
+fn analyzeBodyInner(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) CompileError!void {
+    return sema.walkBody(block, body) catch |err| {
+        // A `return` in a comptime block of a runtime inline call, as in
+        // `comptime x orelse return y`, returns when the runtime code around
+        // it gets there. Upstream takes it for the call's only one, and
+        // drops the runtime code before it.
+        if (err == error.ComptimeReturn and !block.is_comptime) if (block.inlining) |inlining| if (inlining.merges) |merges|
+            return sema.addInlineRet(block, merges, inlining.result, inlining.result_src.?);
+        return err;
+    };
+}
+
+fn walkBody(sema: *Sema, block: *Block, start_body: []const Zir.Inst.Index) CompileError!void {
     const saved_bc_block = sema.bc_block;
     if (sema.bc != null) {
         sema.bc_block = block;
@@ -4978,18 +4996,10 @@ fn analyzeRet(sema: *Sema, b: *Block, operand_in: Ref, src: Src, operand_src: Sr
             ty = try sema.intern(.{ .error_union_type = .{ .error_set_type = set, .payload_type = sema.ip.keyPayload(.error_union_type, ty).payload_type } });
         }
         const coerced = try sema.coerceCtx(b, ty, operand, operand_src, .{ .ret = inlining.func });
-        if (inlining.merges) |merges| if (!b.is_comptime) {
-            if (!b.is_typeof and sema.isErrorType(ty)) try sema.maybePushErrorTrace(b, src, coerced);
-            const br = try sema.addInst(b, .{ .tag = .br, .data = .{ .br = .{ .block_inst = merges.block_inst, .operand = coerced } } });
-            try merges.results.append(sema.gpa, coerced);
-            try merges.brs.append(sema.gpa, br.toIndex().?);
-            try merges.srcs.append(sema.gpa, operand_src);
-            return;
-        };
-        // A return from a comptime block of a runtime inline call ends
-        // the call with a comptime-known result (see `inlineCall`).
+        if (inlining.merges) |merges| if (!b.is_comptime) return sema.addInlineRet(b, merges, coerced, .{ .ret = src, .operand = operand_src });
         if (b.is_comptime) _ = try sema.resolveConstValue(b, operand_src, coerced, "value returned at comptime must be comptime-known");
         inlining.result = coerced;
+        inlining.result_src = .{ .ret = src, .operand = operand_src };
         return error.ComptimeReturn;
     }
     // A loop lowered for `bcOsr` outside of a call: the walker reports it.
@@ -5014,6 +5024,16 @@ fn analyzeRet(sema: *Sema, b: *Block, operand_in: Ref, src: Src, operand_src: Sr
     try sema.validateRuntimeValue(b, operand_src, coerced);
     if (sema.isErrorType(sema.fn_ret_ty)) try sema.maybePushErrorTrace(b, src, coerced);
     _ = try sema.addUnOp(b, .ret, coerced);
+}
+
+/// Returns `result`, of the call's return type, from the runtime inline call
+/// that `merges` is of.
+fn addInlineRet(sema: *Sema, b: *Block, merges: *Block.Merges, result: Ref, src: Block.RetSrc) CompileError!void {
+    if (!b.is_typeof and sema.isErrorType(sema.typeOf(result))) try sema.maybePushErrorTrace(b, src.ret, result);
+    const br = try sema.addInst(b, .{ .tag = .br, .data = .{ .br = .{ .block_inst = merges.block_inst, .operand = result } } });
+    try merges.results.append(sema.gpa, result);
+    try merges.brs.append(sema.gpa, br.toIndex().?);
+    try merges.srcs.append(sema.gpa, src.operand);
 }
 
 // ---------------------------------------------------------------------------
@@ -22735,17 +22755,7 @@ fn inlineCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []Ref, h
     const caller_err_ret_index_on_entry = sema.err_ret_index_on_entry;
     sema.err_ret_index_on_entry = child.error_return_trace_index;
     defer sema.err_ret_index_on_entry = caller_err_ret_index_on_entry;
-    sema.analyzeBodyInner(&child, fn_info.body) catch |err| switch (err) {
-        error.ComptimeReturn => {
-            // Reached unconditionally (no earlier return), so the body's
-            // runtime instructions run straight into the result.
-            if (merges.results.items.len != 0) return sema.failUnsupported(caller, src, "a comptime return after a runtime return in an inline call");
-            try sema.endDbgInline(&child);
-            try caller.instructions.appendSlice(gpa, child.instructions.items);
-            return inlining.result;
-        },
-        else => return err,
-    };
+    try sema.analyzeBodyInner(&child, fn_info.body);
     try sema.endDbgInline(&child);
     return sema.resolveBlock(caller, src, &child, &merges);
 }
