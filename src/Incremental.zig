@@ -5210,12 +5210,13 @@ pub fn inputKey(gpa: Allocator, buf: *std.ArrayList(u8), fe: *const Frontend, mo
 
 /// `Manifest.Input.key` of an embedded file: its `Zcu.EmbedFile.key` with
 /// the module's `--dep`s after its name, as a file's (`inputKey`), so
-/// that `inputKeyHolds` finds it this build's too.
+/// that `inputKeyHolds` finds it this build's too. A module with a ZON
+/// file as its root has no other file.
 fn embedKey(gpa: Allocator, buf: *std.ArrayList(u8), fe: *const Frontend, module: Frontend.Module.Index, sub_path: []const u8) !void {
     const mod = fe.module(module);
     buf.clearRetainingCapacity();
     const tag = depsTag(fe, mod);
-    try buf.print(gpa, "{s}{s}:{s}", .{ mod.name, std.mem.sliceTo(&tag, 0), sub_path });
+    try buf.print(gpa, "{s}{s}:{s}", .{ mod.name, std.mem.sliceTo(&tag, 0), if (std.mem.endsWith(u8, mod.root_file, ".zon")) "" else sub_path });
 }
 
 /// Whether the ZON file `z` imports is embedded (Sema analyzed the import),

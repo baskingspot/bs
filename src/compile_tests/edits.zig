@@ -865,6 +865,25 @@ test "a donor whose --deps give an import name another module" {
     }.check);
 }
 
+// A build script gives two tests one module `value`, each with its own ZON
+// file as the root. The donor's file is still there, unchanged.
+test "a donor whose module has another ZON file as its root" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "const value: u8 = @import(\"value\");\npub fn main() u8 {\n    return value;\n}\n");
+            try p.write("a.zon", "3\n");
+            try p.write("b.zon", "4\n");
+            for ([_][]const u8{ "a.zon", "b.zon" }, [_][]const u8{ "la", "lb" }, [_]u8{ 3, 4 }) |path, local, code| {
+                try p.expectExit("m.zig", .{ .local = local, .deps = &.{"value"}, .modules = &.{.{ .name = "value", .path = path, .deps = &.{} }} }, code);
+            }
+            try p.expectLog("replaying donor");
+            // Edited in place, the file is an input like any other.
+            try p.write("b.zon", "5\n");
+            try p.expectExit("m.zig", .{ .local = "lb", .deps = &.{"value"}, .modules = &.{.{ .name = "value", .path = "b.zon", .deps = &.{} }} }, 5);
+        }
+    }.check);
+}
+
 // `Sema.checkExternLibName` reads the libraries of the command line, and
 // nothing records that it did.
 test "a donor linked with a library that this build does not name" {

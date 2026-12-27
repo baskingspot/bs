@@ -508,7 +508,8 @@ pub const Dependee = union(enum) {
 /// A file read by `@embedFile`.
 pub const EmbedFile = struct {
     /// Stable key: the module's name and the file's path in it,
-    /// `module:sub/path`.
+    /// `module:sub/path`, or `module:` for a ZON file that is the
+    /// module's root.
     key: []const u8,
     module: Frontend.Module.Index,
     sub_path: []const u8,
@@ -746,15 +747,18 @@ pub const StringCacheEntry = struct { ptr: usize, string: InternPool.String };
 pub const PhaseDeps = struct { deps: []const Dependee, conditional: []const bool };
 
 /// Reads file `sub_path` of module `module` for `@embedFile`, once per
-/// compilation; returns its `embed_files` index.
+/// compilation; returns its `embed_files` index. An empty `sub_path` is
+/// the module's root, a ZON file: its key does not name the file, so that
+/// a module that has another root now does not match a donor's.
 pub fn embedFile(zcu: *Zcu, module: Frontend.Module.Index, sub_path: []const u8) !u32 {
     const arena = zcu.arena.allocator();
     const mod = zcu.fe.module(module);
     const key = try arena.print("{s}:{s}", .{ mod.name, sub_path });
     if (zcu.embed_files.getIndex(key)) |i| return @intCast(i);
-    const path = try Io.Dir.path.join(arena, &.{ mod.root_dir, sub_path });
+    const file_path = if (sub_path.len == 0) mod.root_file else key[mod.name.len + 1 ..];
+    const path = try Io.Dir.path.join(arena, &.{ mod.root_dir, file_path });
     const bytes = try Io.Dir.cwd().readFileAlloc(zcu.fe.io, path, arena, .unlimited);
-    try zcu.embed_files.put(zcu.gpa, key, .{ .key = key, .module = module, .sub_path = key[mod.name.len + 1 ..], .hash = cache.hash(0, bytes), .bytes = bytes });
+    try zcu.embed_files.put(zcu.gpa, key, .{ .key = key, .module = module, .sub_path = file_path, .hash = cache.hash(0, bytes), .bytes = bytes });
     return @intCast(zcu.embed_files.count() - 1);
 }
 

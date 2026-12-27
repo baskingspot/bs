@@ -46,6 +46,7 @@ Changes a user of bs notices, newest first, in the
 - A static library's object links when only data refers to it, as in `var f: F = @extern(F, .{ .name = "tree_sitter_zig" });`. bs called the symbol undefined.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
+- A module whose root is a ZON file gives the values of that file when an earlier build had another file for the module, as when a build script tests one program with several `.zon` files. The program could be built with the earlier file's values.
 
 ## [0.2.3] - 2026-12-26
 
