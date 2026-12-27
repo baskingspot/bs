@@ -56,6 +56,7 @@ Changes a user of bs notices, newest first, in the
 - Comptime code that compares many strings of equal length with `std.mem.eql`, such as a build of lookup tables, compiles in seconds. After the first such comparison bs ran every other one in its slow path, and some programs took more than ten minutes.
 - Comptime code that copies a large constant as bytes, such as `@memcpy(&buffer, std.mem.asBytes(&table))`, takes time in proportion to its size. It took time in proportion to the square of the size.
 - `@embedFile` of a module's name embeds the file that this compilation gives the module. When a build script gave two programs a module of one name with different files, the second could get the first one's file from the cache.
+- On x86_64, an inline assembly template can name an operand with an `m` constraint, as in `asm volatile ("clflush %[p]" : : [p] "m" (x))`, and an output can be `=m` or `+m`. bs refused both.
 
 ## [0.2.3] - 2026-12-26
 

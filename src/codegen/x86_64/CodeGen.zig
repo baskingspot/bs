@@ -2795,7 +2795,7 @@ fn planRegisters(cg: *CodeGen) Error!void {
                 const op = ir.extraData(Ir.Asm.Operand, i).data;
                 i += 3;
                 const c = asmAlternative(std.mem.trimStart(u8, cg.ip.stringSlice(op.constraint), "=+"));
-                if (std.mem.eql(u8, c, "r") or (k >= extra.data.outputs_len and std.mem.eql(u8, c, "rm") and cg.passInRegs(cg.typeOf(op.operand)))) n_r += 1;
+                if (std.mem.eql(u8, c, "r") or (k < extra.data.outputs_len and std.mem.eql(u8, c, "m")) or (k >= extra.data.outputs_len and std.mem.eql(u8, c, "rm") and cg.passInRegs(cg.typeOf(op.operand)))) n_r += 1;
                 const r = parseReg(regConstraint(c) orelse continue) orelse continue;
                 used |= @as(u16, 1) << @backingInt(r.reg);
             }
@@ -7198,9 +7198,10 @@ fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
 // assembles the instructions that system-call stubs and entry points use.
 // Operands with `{reg}` constraints are loaded into (or stored from) that
 // register; `X`, `i`, and `n` inputs are substituted into the template as
-// symbols or immediates.
+// symbols or immediates, and `m` operands as memory: an input's value in the
+// frame, an output where its pointer points.
 
-const AsmArg = union(enum) { sym: struct { key: SymbolKey, off: i32 }, imm: i64, reg: ParsedReg, xmm: Encoder.Xmm };
+const AsmArg = union(enum) { sym: struct { key: SymbolKey, off: i32 }, imm: i64, reg: ParsedReg, xmm: Encoder.Xmm, mem: Mem };
 
 /// The registers `assembly` gives `r` operands: rax-r11, which no value
 /// lives in across an assembly statement, then, once those are taken,
@@ -7231,6 +7232,13 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
 
     var names: std.StringHashMapUnmanaged(AsmArg) = .empty;
     defer names.deinit(cg.gpa);
+    const source = ip.stringSlice(extra.data.source);
+    // Memory inputs first: copying one may use any scratch register.
+    for (inputs) |in| {
+        const name = ip.stringSlice(in.name);
+        if (!cg.asmMemInput(in) or !asmTemplateNames(source, name)) continue;
+        try names.put(cg.gpa, name, .{ .mem = try cg.asmInputMem(in.operand) });
+    }
     // `r` operands get registers that no `{reg}` constraint and no
     // clobber names.
     var used: u16 = @truncate(extra.data.gpr_clobbers);
@@ -7297,11 +7305,19 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         const read = full[0] == '+';
         const constraint = asmAlternative(std.mem.trimStart(u8, full[1..], "&"));
         const ty = if (out.operand == .none) data.ty_pl.ty else Type.ptrInfo(ip, cg.typeOf(out.operand)).child;
-        if (std.mem.eql(u8, constraint, "r")) {
+        const is_mem = cg.asmMemOutput(out);
+        if (is_mem or std.mem.eql(u8, constraint, "r")) {
+            if (is_mem and out.operand == .none) return cg.fail("asm output constraint '{s}': a result has no memory, so name a variable", .{full});
             const reg = for (asm_pool ++ asm_fallback) |r| {
                 if (used & (@as(u16, 1) << @backingInt(r)) == 0) break r;
             } else return cg.fail("asm with too many register operands", .{});
             used |= @as(u16, 1) << @backingInt(reg);
+            if (is_mem) {
+                // The template writes, and for `+m` reads, it in place.
+                try cg.load(reg, out.operand);
+                try names.put(cg.gpa, ip.stringSlice(out.name), .{ .mem = Mem.at(reg, 0) });
+                continue;
+            }
             out_reg.* = reg;
             const out_size = try cg.asmRegSize(ty);
             if (out_size != 0) try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = .{ .reg = reg, .size = sizeOf(out_size) } });
@@ -7323,14 +7339,15 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         if (std.mem.eql(u8, constraint, "x")) continue;
         if (tiedOutput(constraint, outputs.len)) |k| {
             if (out_xmms[k] != null) continue;
+            if (cg.asmMemOutput(outputs[k])) return cg.fail("asm input constraint '{s}' names a memory output", .{constraint});
             try cg.load(out_regs[k], in.operand);
             const in_size = Type.abiSize(ip, cg.typeOf(in.operand));
             if (in_size == 1 or in_size == 2 or in_size == 4 or in_size == 8)
                 try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = .{ .reg = out_regs[k], .size = sizeOf(in_size) } });
             continue;
         }
-        const is_r = std.mem.eql(u8, constraint, "r") or (std.mem.eql(u8, constraint, "rm") and cg.passInRegs(cg.typeOf(in.operand)));
-        if (is_r) {
+        if (cg.asmMemInput(in)) continue;
+        if (std.mem.eql(u8, constraint, "r") or std.mem.eql(u8, constraint, "rm")) {
             const in_size = try cg.asmRegSize(cg.typeOf(in.operand));
             const reg = for ([_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi, .rcx, .rdx, .rax } ++ asm_fallback) |r| {
                 if (used & (@as(u16, 1) << @backingInt(r)) == 0) break r;
@@ -7338,8 +7355,6 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             used |= @as(u16, 1) << @backingInt(reg);
             try cg.load(reg, in.operand);
             if (in_size != 0) try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = .{ .reg = reg, .size = sizeOf(in_size) } });
-        } else if (std.mem.eql(u8, constraint, "m") or std.mem.eql(u8, constraint, "rm")) {
-            // Only for templates that do not name the operand.
         } else if (regConstraint(constraint)) |reg_name| {
             if (try cg.asmPinnedXmm(reg_name) != null) continue;
             const reg = parseReg(reg_name) orelse return cg.fail("unknown register '{s}' in asm constraint", .{reg_name});
@@ -7358,10 +7373,10 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             try names.put(cg.gpa, ip.stringSlice(in.name), arg);
         } else return cg.fail("asm input constraint '{s}'", .{constraint});
     }
-    try cg.assemble(ip.stringSlice(extra.data.source), &names);
+    try cg.assemble(source, &names);
 
     for (outputs, out_regs, out_xmms) |out, reg, out_xmm| {
-        if (out_xmm != null) continue;
+        if (out_xmm != null or cg.asmMemOutput(out)) continue;
         if (out.operand == .none) {
             const ty = data.ty_pl.ty;
             const dst = try cg.resultMem(inst, ty) orelse continue;
@@ -7383,6 +7398,39 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             try cg.storeXmm(Mem.at(.r10, 0), x, Type.abiSize(ip, Type.ptrInfo(ip, cg.typeOf(out.operand)).child));
         }
     }
+}
+
+/// Whether the template takes `in` as memory: an `m` input, or an `rm` one
+/// that no register holds.
+fn asmMemInput(cg: *CodeGen, in: Ir.Asm.Operand) bool {
+    const c = asmAlternative(cg.ip.stringSlice(in.constraint));
+    return std.mem.eql(u8, c, "m") or (std.mem.eql(u8, c, "rm") and !cg.passInRegs(cg.typeOf(in.operand)));
+}
+
+fn asmMemOutput(cg: *CodeGen, out: Ir.Asm.Operand) bool {
+    return std.mem.eql(u8, asmAlternative(std.mem.trimStart(u8, cg.ip.stringSlice(out.constraint), "=+&")), "m");
+}
+
+/// Whether template `source` has the operand `%[name]`. An `m` input it
+/// does not name, as programs write to order memory, needs no code.
+fn asmTemplateNames(source: []const u8, name: []const u8) bool {
+    var rest = source;
+    while (std.mem.find(u8, rest, "%[")) |i| {
+        rest = rest[i + 2 ..];
+        if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and (rest[name.len] == ']' or rest[name.len] == ':')) return true;
+    }
+    return false;
+}
+
+/// The memory with input `ref`'s value: in the frame, so that no register
+/// the statement's other operands take holds its address.
+fn asmInputMem(cg: *CodeGen, ref: Ref) Error!Mem {
+    const m = try cg.memOf(ref);
+    if (m.base == .reg and m.base.reg == .rbp and m.index == null) return m;
+    const ty = cg.typeOf(ref);
+    const slot: Mem = .at(.rbp, try cg.allocSlot(Type.abiSize(cg.ip, ty), Type.abiAlignment(cg.ip, ty)));
+    try cg.copyTo(slot, ref);
+    return slot;
 }
 
 /// The xmm register a `{xmmN}` constraint names, if it names one; fails
@@ -7636,12 +7684,13 @@ fn asmOperand(cg: *CodeGen, tok_in: []const u8, names: *const std.StringHashMapU
         const close = std.mem.findScalar(u8, tok, ']') orelse return cg.fail("bad asm operand '{s}'", .{tok});
         var name = tok[2..close];
         if (std.mem.findScalar(u8, name, ':')) |colon| name = name[0..colon];
-        const arg = names.get(name) orelse return cg.fail("asm operand '{s}' is not an 'X' input", .{name});
+        const arg = names.get(name) orelse return cg.fail("asm template names '{s}', which bs has no operand for", .{name});
         return switch (arg) {
             .imm => |v| .{ .imm = v },
             .sym => |s| .{ .sym = .{ .key = s.key, .off = s.off } },
             .reg => |r| .{ .reg = .{ .reg = r.reg, .size = r.size, .named = true } },
             .xmm => |x| .{ .xmm = x },
+            .mem => |m| .{ .mem = .{ .mem = m } },
         };
     }
     if (std.mem.findScalar(u8, tok, '(') != null or std.mem.findScalar(u8, tok, ':') != null) return cg.asmMemOperand(tok, names, line);
