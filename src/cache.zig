@@ -298,9 +298,11 @@ pub fn makeTool(io: Io, dir_path: []const u8) !?Io.File {
     }
 }
 
-/// Entries in `bs/o` and translation records used this recently are not
-/// deleted over the size limit: they hold no lock, and a build that just
-/// found one may not have read it yet.
+/// Entries in `bs/o`, translation records and compilations with output
+/// directories used this recently are not deleted over the size limit:
+/// they hold no lock, and a build that just found one may not have read it
+/// yet. `zig build` runs, installs or links a compile step's output after
+/// the compilation has released its lock.
 const in_use_grace_ns = 60 * std.time.ns_per_min;
 
 /// Over the size limit, a tool goes after the compilations and programs
@@ -373,10 +375,10 @@ fn outputDirs(name: []const u8) ?[2][34]u8 {
 /// build holds them. `bs translate-c`'s records (`bs/tc/<key>`) count
 /// with their outputs (`o/<key>/`) and go the same way, by the record's
 /// mtime, which every hit renews; the record goes first, so a half-deleted
-/// translation is a miss. Programs and records, which have no lock, are
-/// kept over the limit while used within `in_use_grace_ns`. A
-/// compilation's output directories (`o/<digest>`, both of
-/// `Incremental.outputDigests`) count with it and go before it. What a
+/// translation is a miss. A compilation's output directories
+/// (`o/<digest>`, both of `Incremental.outputDigests`) count with it and go
+/// before it. Programs, records and compilations with such an output are
+/// kept over the limit while used within `in_use_grace_ns`. What a
 /// killed build left in `bs/tmp` goes after a day. Runs at most once a
 /// minute, so that it costs a build a few stats, and with `force`, which
 /// `Incremental` passes for a build that started a directory. `Incremental`
@@ -417,6 +419,8 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
         used: ?Io.Timestamp = null,
         files: std.ArrayList(File) = .empty,
         bytes: u64 = 0,
+        /// Whether a compilation has a file in an output directory.
+        has_output: bool = false,
 
         const Self = @This();
         fn name(e: *const Self) []const u8 {
@@ -493,6 +497,7 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
                     var outs = od.iterate();
                     while (outs.next(io_) catch null) |e| {
                         if (e.kind != .file) continue;
+                        entry.has_output = true;
                         const stat = od.statFile(io_, e.name, .{}) catch continue;
                         entry.files.append(gpa_, .{ .inode = @intCast(stat.inode), .size = stat.size }) catch return;
                     }
@@ -542,7 +547,12 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
         const age = e.used.?.durationTo(now).toNanoseconds();
         const old = age > max_unused_compilation_ns;
         if (!old and (!over or total <= target)) break;
-        if (!old and age < in_use_grace_ns and (e.kind == .run or e.kind == .translation)) continue;
+        const unread = switch (e.kind) {
+            .run, .translation => true,
+            .tool => false,
+            .compilation => e.has_output,
+        };
+        if (!old and age < in_use_grace_ns and unread) continue;
         var buf: [64]u8 = undefined;
         switch (e.kind) {
             .run => o.?.deleteTree(io, e.name()) catch continue,
@@ -691,7 +701,7 @@ test "maintainCompilations evicts the least recently used unlocked directories p
     }
 }
 
-test "maintainCompilations counts a compilation's two output directories and evicts them with it" {
+test "maintainCompilations counts a compilation's two output directories, and evicts them with it once no build can need them" {
     const gpa = testing.allocator;
     const io = testing.io;
     const t = testing;
@@ -725,6 +735,20 @@ test "maintainCompilations counts a compilation's two output directories and evi
     try t.expectEqual(900, r.bytes);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, &out_paths[0], .{}));
     _ = try tmp.dir.statFile(io, &out_paths[1], .{});
+
+    // Used just now, b stays past any limit: the build that made its output
+    // may still have to run it. c, without an output, goes.
+    var b = try compilationDir(io, tmp.dir, keys[1]);
+    defer b.close(io);
+    try b.setTimestamps(io, "lock", .{ .modify_timestamp = .{ .new = now } });
+    var c = try compilationDir(io, tmp.dir, 0xc);
+    defer c.close(io);
+    (try lock(io, c)).close(io);
+    try t.expectEqual(1, (try maintainCompilations(gpa, io, tmp.dir, 0, true)).?.deleted);
+    _ = try b.statFile(io, "manifest", .{});
+    var od = try tmp.dir.openDir(io, &out_paths[1], .{});
+    defer od.close(io);
+    _ = try od.statFile(io, "bin", .{});
 }
 
 test "maintainCompilations counts translate-c records with their outputs and evicts them by the record's mtime" {

@@ -4674,7 +4674,9 @@ Rejected, with that benchmark:
   ranks tools a day later than their last use (`tool_bias_ns`), since
   rebuilding one takes tens of seconds. Programs and translation records,
   which have no lock, are kept over the limit while used within the last
-  hour (`in_use_grace_ns`). `bs
+  hour (`in_use_grace_ns`). So are compilations with an output directory,
+  whose lock goes when the compile step ends: a later step of the same
+  `zig build` runs, installs or links the output. `bs
   test` deletes its binary (`bs/tmp`) once it ran; ones a killed build
   left go after a day. A store pack that a compilation directory
   links keeps its space until the directory goes, which is why the local
@@ -4686,7 +4688,7 @@ Rejected, with that benchmark:
   4-core orb, overlapping the manifest's 8 ms). Directories unused for 5
   days go regardless. The cache can pass the limit only by the packs of
   builds still in flight (and by directories in use, which are never
-  deleted). A
+  deleted) and by an hour's outputs of `zig build`. A
   limit below the working set cannot hold. The global cache's ZIR is
   trimmed and evicted with the store's packs (the Frontend section); a
   local cache's ZIR (written only when the global cache cannot be opened)

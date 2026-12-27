@@ -177,11 +177,18 @@ fn createFile(u: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.Cre
     var unlocked = options;
     unlocked.lock = .none;
     const f = try real.dirCreateFile(u, dir, path, unlocked);
-    const io: Io = .{ .userdata = u, .vtable = real };
+    // Hours later, when the output is no longer kept for the build that made it.
+    var later = real.*;
+    later.now = hoursLater;
+    const io: Io = .{ .userdata = u, .vtable = &later };
     const r = core.cache.maintainCompilations(testing.allocator, io, current.local.?, 0, true) catch return error.Unexpected;
     if (r.?.deleted == 0) return error.Unexpected;
     f.lock(io, options.lock) catch return error.Unexpected;
     return f;
+}
+
+fn hoursLater(u: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+    return real.now(u, clock).addDuration(.fromNanoseconds(2 * std.time.ns_per_hour));
 }
 
 /// An allocator of which allocation `at`, counted from zero, fails.
