@@ -15181,6 +15181,29 @@ fn memChildType(sema: *Sema, ty: Index, i: usize) Index {
     };
 }
 
+/// The first field or element of `ty` that holds all of the `size` bytes at
+/// `offset`.
+fn memChildAt(sema: *Sema, ty: Index, offset: u64, size: u64) ?usize {
+    const n = sema.memChildCount(ty) orelse return null;
+    // One element of an array can hold them, and a copy of the array byte by
+    // byte asks for each.
+    const first: usize, const end: usize = switch (sema.ip.keyTag(ty)) {
+        .array_type, .vector_type => one: {
+            const elem_size = sema.memChildOffset(ty, 1);
+            if (size == 0) break :one .{ 0, n };
+            if (elem_size == 0 or offset / elem_size >= n) return null;
+            const i: usize = @intCast(offset / elem_size);
+            break :one .{ i, i + 1 };
+        },
+        else => .{ 0, n },
+    };
+    for (first..end) |i| {
+        const from = sema.memChildOffset(ty, i);
+        if (offset >= from and offset + size <= from + Type.abiSize(sema.ip, sema.memChildType(ty, i))) return i;
+    }
+    return null;
+}
+
 /// Loads a value of `ptr`'s child type from the memory `ptr` points into.
 /// Null if that memory is only known at runtime.
 fn reinterpretLoad(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileError!?Index {
@@ -15350,12 +15373,8 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
     if (offset > Type.abiSize(ip, val_ty) or size > Type.abiSize(ip, val_ty) - offset)
         return sema.fail(block, src, "dereference of '{f}' exceeds bounds of containing decl of type '{f}'", .{ sema.fmtType(try sema.ptrType(.{ .child = ty })), sema.fmtType(val_ty) });
     // Descend into the field or element holding all of the bytes.
-    if (!sema.isUndef(val)) if (sema.memChildCount(val_ty)) |n| for (0..n) |i| {
-        const co = sema.memChildOffset(val_ty, i);
-        const cs = Type.abiSize(ip, sema.memChildType(val_ty, i));
-        if (offset >= co and offset + size <= co + cs and (cs != 0 or size == 0))
-            return sema.readMem(block, src, try sema.elemValue(val, i), offset - co, ty);
-    };
+    if (!sema.isUndef(val)) if (sema.memChildAt(val_ty, offset, size)) |i|
+        return sema.readMem(block, src, try sema.elemValue(val, i), offset - sema.memChildOffset(val_ty, i), ty);
     if (ip.keyTag(val) == .un and ip.structInfo(val_ty).layout == .@"extern") {
         const active = ip.keyPayload(.un, val).val;
         if (offset + size <= Type.abiSize(ip, ip.typeOf(active))) return sema.readMem(block, src, active, offset, ty);
@@ -15425,12 +15444,10 @@ fn spliceValue(sema: *Sema, dest: Index, offset: u64, val: Index) CompileError!?
     @memset(undef, true);
     if (try sema.writeMemBytes(val, buf, undef)) return sema.spliceMem(dest, @intCast(offset), buf, undef);
     // A pointer to memory has no bytes, but may be written whole.
-    if (sema.memChildCount(dest_ty)) |n| for (0..n) |i| {
-        const co = sema.memChildOffset(dest_ty, i);
-        if (offset < co or offset + size > co + Type.abiSize(ip, sema.memChildType(dest_ty, i))) continue;
-        const elem = (try sema.spliceValue(try sema.elemValue(dest, i), offset - co, val)) orelse return null;
+    if (sema.memChildAt(dest_ty, offset, size)) |i| {
+        const elem = (try sema.spliceValue(try sema.elemValue(dest, i), offset - sema.memChildOffset(dest_ty, i), val)) orelse return null;
         return @as(?Index, try sema.withElem(dest, i, elem));
-    };
+    }
     const n = sema.memChildCount(val_ty) orelse return null;
     var result = dest;
     for (0..n) |i| result = (try sema.spliceValue(result, offset + sema.memChildOffset(val_ty, i), try sema.elemValue(val, i))) orelse return null;

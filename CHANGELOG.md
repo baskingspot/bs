@@ -54,6 +54,7 @@ Changes a user of bs notices, newest first, in the
 - `-mcpu` takes `rtm`, `sgx`, `raoint` and `cf`, which add instructions but are in no CPU model. A build script that spells out the features of a host with transactional memory passes `rtm`, and bs refused it as a feature that changes code generation.
 - A comptime call of a function that returns `!T` may return `.{ ... }` in one place and an enum literal, a constant or an error in another, as in `return switch (t) { 0 => .plain, 1 => .{ .sized = 5 }, else => error.Late };`. bs said that it does not support reinterpreting memory at comptime.
 - Comptime code that compares many strings of equal length with `std.mem.eql`, such as a build of lookup tables, compiles in seconds. After the first such comparison bs ran every other one in its slow path, and some programs took more than ten minutes.
+- Comptime code that copies a large constant as bytes, such as `@memcpy(&buffer, std.mem.asBytes(&table))`, takes time in proportion to its size. It took time in proportion to the square of the size.
 
 ## [0.2.3] - 2026-12-26
 
