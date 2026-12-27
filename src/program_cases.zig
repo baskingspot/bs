@@ -182,6 +182,7 @@ pub const Family = enum {
     mutual,
     widened,
     settled,
+    borrowed,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -349,6 +350,7 @@ pub const Family = enum {
             .mutual => Mutual,
             .widened => Widened,
             .settled => Settled,
+            .borrowed => Borrowed,
         };
     }
 
@@ -8053,6 +8055,68 @@ const Settled = packed struct(u6) {
         try w.print("fn total() u8 {{\n    return weigh(0) + weigh(1) + weigh(2);\n}}\n{s}pub fn main() u8 {{\n    return 4 + {s};\n}}\n", .{
             if (r.at_comptime) "const known = total();\n" else "",
             if (r.at_comptime) "known" else "total()",
+        });
+        return single(a, &source, 42);
+    }
+};
+
+// zigware checks its map after an insertion through a local pointer to a field.
+// The map is passed by value, read from the field when the call is made, after
+// the key was computed: the parent's address has to stay in its register.
+const Borrowed = packed struct(u6) {
+    /// What else keeps the parent's address alive until the call.
+    parent: enum(u2) { nothing, field, address, both },
+    /// Where the key comes from.
+    key: enum(u2) { load, copy, sum, call },
+    nested: bool,
+    direct: bool,
+
+    fn render(r: Borrowed, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const Key = struct {
+            \\    pad: [6]u64 = @splat(0),
+            \\    v: u64,
+            \\    fn view(self: Key) u64 {
+            \\        return self.v;
+            \\    }
+            \\    noinline fn read(self: *const Key) u64 {
+            \\        return self.v;
+            \\    }
+            \\};
+            \\const Map = struct {
+            \\    a: u64,
+            \\    b: u64,
+            \\    c: u64,
+            \\    noinline fn add(self: *Map, n: u64) void {
+            \\        self.a += n;
+            \\    }
+            \\    noinline fn sum(self: Map, key: u64) u64 {
+            \\        return self.a + self.b * 2 + self.c * 3 + key;
+            \\    }
+            \\};
+            \\
+        );
+        const field = if (r.nested) "inner.map" else "map";
+        if (r.nested) try w.writeAll("const Inner = struct { pad: [2]u64 = @splat(0), map: Map };\n");
+        try w.print("const Parent = struct {{\n    n: u64,\n    pad: [4]u64 = @splat(0),\n    {s},\n    noinline fn keep(self: *Parent, key: *const Key) u64 {{\n", .{if (r.nested) "inner: Inner" else "map: Map"});
+        const map = if (r.direct) try std.fmt.allocPrint(a, "self.{s}", .{field}) else "map";
+        if (!r.direct) try w.print("        const map = &self.{s};\n", .{field});
+        try w.print("        {s}.add(1);\n", .{map});
+        if (r.parent == .field or r.parent == .both) try w.print("        {s}.add(self.n);\n", .{map});
+        if (r.parent == .address or r.parent == .both) try w.print("        self.{s}.add(2);\n", .{field});
+        try w.print("        return {s}.sum({s});\n    }}\n}};\n", .{ map, switch (r.key) {
+            .load => "key.v",
+            .copy => "key.view()",
+            .sum => "key.v ^ key.pad[1]",
+            .call => "key.read()",
+        } });
+        const added: u64 = 1 + @as(u64, if (r.parent == .field or r.parent == .both) 4 else 0) + @as(u64, if (r.parent == .address or r.parent == .both) 2 else 0);
+        const init = ".{ .a = 3, .b = 5, .c = 7 }";
+        try w.print("pub fn main() u8 {{\n    var p: Parent = .{{ .n = 4, .{s} }};\n    return @intCast(p.keep(&.{{ .v = {d} }}));\n}}\n", .{
+            if (r.nested) "inner = .{ .map = " ++ init ++ " }" else "map = " ++ init,
+            42 - (3 + added + 10 + 21),
         });
         return single(a, &source, 42);
     }

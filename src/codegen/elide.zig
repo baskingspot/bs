@@ -517,8 +517,9 @@ pub fn deferLoad(cg: anytype, arg: Ref, before: []const Inst.Index, prev: []cons
     if (!found) return;
     const ptr = datas[li].ty_op.operand;
     if (ptr.toIndex()) |p0| {
-        var p = cg.keptPointer(@backingInt(p0)) orelse return;
-        if (fwd[p] != Ssa.no_tie) p = fwd[p];
+        // The pointer a forwarded load reads may be a folded address.
+        const held = if (fwd[@backingInt(p0)] != Ssa.no_tie) fwd[@backingInt(p0)] else @backingInt(p0);
+        const p = cg.keptPointer(held) orelse return;
         if (share[p] != Ssa.no_tie or fate[p] != .normal) return;
         end[p] = @max(end[p], at);
         crosses[p] = crosses[p] or cl[at][0] != cl[def[p]][0] or cl[at][1] != cl[def[p]][1];

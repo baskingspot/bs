@@ -151,8 +151,9 @@ fn candidate(f: *const Ssa, ir: *const Ir, ip: *const InternPool, l: Inst.Index)
     var p = @backingInt(p0);
     // A variable `Ssa.plan` keeps in a register has no memory to read.
     if (ir.instructions.items(.tag)[p] == .alloc and Ssa.wants(live.items(.reg)[p])) return false;
-    if (live.items(.reg)[p] == Ssa.want_fold) return false;
     if (live.items(.fwd)[p] != Ssa.no_tie) p = live.items(.fwd)[p];
+    // Checked after forwarding, whose value may be a folded address.
+    if (live.items(.reg)[p] == Ssa.want_fold) return false;
     return live.items(.share)[p] == Ssa.no_tie and live.items(.fate)[p] == .normal;
 }
 

@@ -7414,3 +7414,40 @@ pub const case_6404 = .{ struct {
         return known + 2;
     }
 }.start, 42 };
+
+// zigware: a field passed by value through a local pointer to it, read when
+// the call is made, after the other argument.
+pub const case_6405 = .{ struct {
+    const Key = struct {
+        pad: [6]u64 = @splat(0),
+        v: u64,
+        fn view(self: Key) u64 {
+            return self.v;
+        }
+    };
+    const Map = struct {
+        a: u64,
+        b: u64,
+        c: u64,
+        noinline fn add(self: *Map, n: u64) void {
+            self.a += n;
+        }
+        noinline fn sum(self: Map, key: u64) u64 {
+            return self.a + self.b + self.c + key;
+        }
+    };
+    const Parent = struct {
+        n: u64,
+        map: Map,
+        noinline fn keep(self: *Parent, key: *const Key) u64 {
+            const map = &self.map;
+            map.add(1);
+            map.add(self.n);
+            return map.sum(key.view());
+        }
+    };
+    pub fn start() u8 {
+        var p: Parent = .{ .n = 4, .map = .{ .a = 3, .b = 5, .c = 7 } };
+        return @intCast(p.keep(&.{ .v = 22 }));
+    }
+}.start, 42 };
