@@ -382,6 +382,20 @@ test "a program without errors is parsed once" {
         \\    while (i < t.len) : (i += 1) t[i] +%= t[i - 1];
         \\    break :blk t;
         \\};
+        \\// Looked up in the evaluator, which takes the errors to the wider set.
+        \\const Set = error{ A, B, C, D, E, F };
+        \\fn find(wanted: anyerror) usize {
+        \\    for ([_]anyerror{ error.F, error.E, error.D, error.C, error.B, error.A }, 0..) |e, i| if (e == wanted) return i;
+        \\    return 9;
+        \\}
+        \\fn place(e: Set) usize {
+        \\    return find(e);
+        \\}
+        \\const found = blk: {
+        \\    var n: usize = 0;
+        \\    for ([_]Set{ error.A, error.B, error.C, error.D, error.E, error.F }) |e| n += place(e);
+        \\    break :blk n;
+        \\};
         \\noinline fn cast(p: *u32) u32 {
         \\    const s: *S = @alignCast(@fieldParentPtr("b", p));
         \\    return s.a;
@@ -395,13 +409,47 @@ test "a program without errors is parsed once" {
         \\pub fn main() u8 {
         \\    var s: S = .{ .a = 1, .b = 2 };
         \\    barrier();
-        \\    return @truncate(cast(&s.b) + vector(@splat(0)) + total + table[s.b] + exported);
+        \\    return @truncate(cast(&s.b) + vector(@splat(0)) + total + found + table[s.b] + exported);
         \\}
     ;
     const built = try build(pool.allocator(), .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }} });
     try testing.expectEqualStrings("", built.errors);
     try testing.expectEqual(0, built.read_again);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 1 + 1 + (7 + 3 + 2 + 6 + 4) + 3 + 1 }, try run(pool.allocator(), built.image.?));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 + 1 + (7 + 3 + 2 + 6 + 4) + (5 + 4 + 3 + 2 + 1) + 3 + 1 }, try run(pool.allocator(), built.image.?));
+}
+
+// The run ends early, since the evaluator does not take an array of errors to
+// another set. That is an error in the callee's file, which has no node with
+// the number of the call's.
+test "a comptime call whose run ends early, in a file shorter than its caller's" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const files = [_]stub.File{
+        .{ .path = main_file, .bytes = "const unused = " ++ @as([400]u8, @splat('~')) ++ "u8;\n" ++
+            \\const lib = @import("lib.zig");
+            \\const total = blk: {
+            \\    var n: u8 = 0;
+            \\    for ([_]lib.Set{ error.A, error.B, error.C, error.D, error.E, error.F }) |e| n += lib.place(.{e});
+            \\    break :blk n;
+            \\};
+            \\pub fn main() u8 {
+            \\    return total;
+            \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Set = error{ A, B, C, D, E, F };
+        \\pub fn place(e: [1]Set) u8 {
+        \\    return find(e);
+        \\}
+        \\fn find(e: [1]anyerror) u8 {
+        \\    return if (e[0] == error.C) 7 else 1;
+        \\}
+        },
+    };
+    const built = try build(arena, .{ .root = main_file, .files = &files });
+    try testing.expectEqualStrings("", built.errors);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 5 + 7 }, try run(arena, built.image.?));
 }
 
 fn link(arena: Allocator, source: []const u8, inputs: []const core.Input) !Built {

@@ -180,6 +180,7 @@ pub const Family = enum {
     inferred,
     unread,
     mutual,
+    widened,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -345,6 +346,7 @@ pub const Family = enum {
             .inferred => Inferred,
             .unread => Unread,
             .mutual => Mutual,
+            .widened => Widened,
         };
     }
 
@@ -7970,5 +7972,52 @@ const Mutual = packed struct(u5) {
             \\
         );
         return single(a, &source, 42);
+    }
+};
+
+// zurl looks each error of a set up in a table of `anyerror` at comptime,
+// through functions of a file that is shorter than their caller's.
+const Widened = packed struct(u4) {
+    kind: enum(u2) { value, optional, result, array },
+    nested: bool,
+    /// The caller's file is the longer one.
+    long: bool,
+
+    fn render(r: Widened, a: Allocator, _: Family) !Program {
+        const narrow: []const u8, const wide: []const u8, const passed: []const u8, const got: []const u8 = switch (r.kind) {
+            .value => .{ "Set", "anyerror", "e", "x" },
+            .optional => .{ "?Set", "?anyerror", "e", "x orelse return 0" },
+            .result => .{ "Set!u8", "anyerror!u8", "e", "if (x) |v| return v else |e| e" },
+            .array => .{ "[1]Set", "[1]anyerror", ".{e}", "x[0]" },
+        };
+        var lib: Io.Writer.Allocating = .init(a);
+        try lib.writer.writeAll(
+            \\pub const Set = error{ A, B, C, D, E, F, G, H };
+            \\const table = [_]anyerror{ error.A, error.B, error.C, error.D, error.E, error.F, error.G, error.H };
+            \\
+        );
+        try lib.writer.print("pub fn code(x: {s}) u8 {{\n    return {s}(x);\n}}\n", .{ narrow, if (r.nested) "same" else "find" });
+        if (r.nested) try lib.writer.print("fn same(x: {s}) u8 {{\n    return find(x);\n}}\n", .{narrow});
+        try lib.writer.print("fn find(x: {s}) u8 {{\n    const wanted = {s};\n    for (table, 1..) |e, n| if (e == wanted) return n;\n    return 0;\n}}\n", .{ wide, got });
+
+        var root: Io.Writer.Allocating = .init(a);
+        if (r.long) for (0..200) |n| try root.writer.print("const unused{d} = {d};\n", .{ n, n });
+        try root.writer.print(
+            \\const lib = @import("lib.zig");
+            \\const total = blk: {{
+            \\    @setEvalBranchQuota(10_000);
+            \\    var sum: u8 = 0;
+            \\    for ([_]lib.Set{{ error.A, error.B, error.C, error.D, error.E, error.F, error.G, error.H }}) |e| sum += lib.code({s});
+            \\    break :blk sum;
+            \\}};
+            \\pub fn main() u8 {{
+            \\    return total + 6;
+            \\}}
+            \\
+        , .{passed});
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try root.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "lib.zig", .bytes = try lib.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
     }
 };

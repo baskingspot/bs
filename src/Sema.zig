@@ -22850,7 +22850,7 @@ fn callComptime(sema: *Sema, caller: *Block, src: Src, func: Index, args: []cons
     // again, which only memoized calls make equal.
     if (sema.bc) |bc| if (bc.depth == 0 and !memoizable) try sema.bcRefuse();
 
-    const result = switch (try sema.bcCall(caller, src, func, args)) {
+    const result = switch (try sema.bcCall(caller, func, args)) {
         .result => |r| r,
         .none => try sema.walkComptimeCall(caller, src, func, args),
         .aborted => |body_key| blk: {
@@ -23732,7 +23732,7 @@ const BcCallResult = union(enum) {
 
 /// Runs comptime call `func(args)` in the evaluator if `func` is lowered,
 /// lowering it first once the walker has run it enough times.
-fn bcCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []const Index) CompileError!BcCallResult {
+fn bcCall(sema: *Sema, caller: *Block, func: Index, args: []const Index) CompileError!BcCallResult {
     const zcu = sema.zcu;
     if (sema.bc != null or zcu.comptime_eval_threshold == 0) return .none;
     const gpa = sema.gpa;
@@ -23792,13 +23792,13 @@ fn bcCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []const Inde
     var buf: [16]BcVal = undefined;
     const vals = if (args.len <= buf.len) buf[0..args.len] else try sema.arena.alloc(BcVal, args.len);
     for (args, vals) |a, *v| v.* = .{ .interned = a };
-    const result = (try sema.bcTryRun(caller, src, func, body, vals)) orelse return .{ .aborted = body_key };
+    const result = (try sema.bcTryRun(caller, func, body, vals)) orelse return .{ .aborted = body_key };
     return .{ .result = try result.box(sema) };
 }
 
 /// Runs `body`; null if the run aborted, with what it changed put back, for
 /// the walker to run the call from the same state.
-fn bcTryRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) Allocator.Error!?BcVal {
+fn bcTryRun(sema: *Sema, caller: *Block, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) Allocator.Error!?BcVal {
     const saved_undo = sema.bc_undo.items.len;
     const saved_first = sema.bc_first_alloc;
     const saved_count = sema.branch_count;
@@ -23806,7 +23806,7 @@ fn bcTryRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu
     const n_errors = sema.zcu.errors.items.len;
     sema.bc_first_alloc = sema.ip.next_comptime_alloc.load(.monotonic);
     defer sema.bc_first_alloc = saved_first;
-    const result = sema.bcRun(caller, src, func, body, args) catch |err| switch (err) {
+    const result = sema.bcRun(caller, func, body, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BcAbort => {
             sema.bcRollback(saved_undo, saved_count, saved_quota, n_errors);
@@ -23848,7 +23848,7 @@ fn bcCallDirect(sema: *Sema, f: *BcFrame, callee: Index, refs: []const Ref) BcEr
     var it = places.iterator(.{});
     while (it.next()) |k| : (n_saved += 1) saved_buf[n_saved] = .init(args_buf[k].place);
     try sema.declareDependency(.{ .func_body = callee });
-    if (try sema.bcTryRun(f.block, f.src, callee, body, args_buf[0..refs.len])) |v| return v;
+    if (try sema.bcTryRun(f.block, callee, body, args_buf[0..refs.len])) |v| return v;
     // As `callComptime`: the walker runs this function from now on.
     for (saved_buf[0..n_saved]) |s| s.restore();
     const now = sema.zcu.comptime_bodies.getPtr(key).?;
@@ -24121,13 +24121,16 @@ const BcExit = union(enum) {
     ret: BcVal,
 };
 
-fn bcRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) BcError!BcVal {
+fn bcRun(sema: *Sema, caller: *Block, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) BcError!BcVal {
     const gpa = sema.gpa;
     const declared = try sema.bcDeclareBody(body);
     const saved: CalleeScope = .enter(sema, func);
     defer saved.leave(sema);
     var block = sema.calleeBlock(caller, func);
     defer block.deinitInsts();
+    // In the callee's file, which is current: the caller's location may not
+    // exist there.
+    const src = block.nodeSrc(.zero);
     // A specialization's arguments, coerced as the walker coerces them;
     // the comptime ones are the specialization's.
     const run_args = if (body.params.len == 0) args else blk: {
@@ -24477,6 +24480,11 @@ fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
             const v = try f.get(data.ty_op.operand);
             // An enum tag's integer, as `@intFromEnum` lowers.
             if (ip.keyTag(v) == .enum_tag and ip.typeOf(ip.keyPayload(.enum_tag, v).int) == ty) return ip.keyPayload(.enum_tag, v).int;
+            // Another error set, as `coerceInMemory` lowers.
+            switch (Type.class(ip, ty)) {
+                .error_set, .error_union, .optional => |class| if (class == Type.class(ip, ip.typeOf(v))) return sema.retypeInMemory(v, ty),
+                else => {},
+            }
             const operand: Ref = .fromInterned(v);
             const r = if (Type.class(ip, ty) == .pointer) try sema.coercePtrTo(f.block, operand, ty) else try sema.bitCast(f.block, f.src, ty, operand);
             return r.toInterned() orelse abort;

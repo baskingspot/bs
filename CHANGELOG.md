@@ -49,6 +49,7 @@ Changes a user of bs notices, newest first, in the
 - A module whose root is a ZON file gives the values of that file when an earlier build had another file for the module, as when a build script tests one program with several `.zon` files. The program could be built with the earlier file's values.
 - x86_64 inline assembly reads and writes control, debug and segment registers, as in `movq %[value], %%cr3` or `mov %%ax, %%ds`. bs called them unknown registers, so that a kernel's own unit tests did not build.
 - An untagged union declared, or made by `@Union`, after `@setRuntimeSafety(false)` in the same block has no safety tag, as with zig, so that storing one field and reading another works. bs panicked with `access of union field`, as in parsers that zitron generates.
+- An error converted to a larger error set in a function that is called many times at comptime, such as a lookup in a table of `anyerror`, no longer crashes bs. It crashed when the function was in a shorter file than its caller.
 
 ## [0.2.3] - 2026-12-26
 
