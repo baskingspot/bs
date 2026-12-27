@@ -84,6 +84,8 @@ errors: std.array_hash_map.Auto(InternPool.String, void),
 /// External symbols the code reads the address of (`@extern`), by name,
 /// and whether every reference is weak. `finish` writes each one's slot.
 externs: std.array_hash_map.String(bool),
+/// What `dataExterns` has read of the program's data.
+data_seen: DataSeen,
 /// For each bound slot at offset 0, its `externAddrKey` and where the
 /// slot binds the symbol, for `link` (`lowerExternSlots`).
 aliases: std.ArrayList(Alias),
@@ -724,7 +726,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .check = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .max_page_size = null, .header_pad = .default, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .extern_data = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .data_seen = .{ .navs = .empty, .constants = .empty }, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .check = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .max_page_size = null, .header_pad = .default, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .extern_data = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -735,6 +737,8 @@ pub fn deinit(emit: *Emit) void {
     emit.navs.deinit(gpa);
     emit.errors.deinit(gpa);
     emit.externs.deinit(gpa);
+    emit.data_seen.navs.deinit(gpa);
+    emit.data_seen.constants.deinit(gpa);
     emit.aliases.deinit(gpa);
     emit.asm_symbols.deinit(gpa);
     emit.asm_labels.deinit(gpa);
@@ -1257,6 +1261,7 @@ fn pullInputs(emit: *Emit, in: anytype) !void {
     var wanted: std.ArrayList([]const u8) = .empty;
     defer wanted.deinit(emit.gpa);
     for (emit.externs.keys()) |slot| try wanted.append(emit.gpa, parseExternSlot(slot)[0]);
+    try emit.dataExterns(&wanted);
     for (emit.force_undefined) |arg| if (emit.forcedName(arg)) |name| try wanted.append(emit.gpa, name);
     try in.pull(wanted.items, ctx);
     var names: std.ArrayList([]const u8) = .empty;
@@ -1268,6 +1273,70 @@ fn pullInputs(emit: *Emit, in: anytype) !void {
     for (names.items) |name| if (!emit.libcFirst(name)) {
         _ = try emit.requestCompilerRtExport(name);
     };
+}
+
+/// The declarations and the constants that pointers in data lead to whose
+/// values `dataExterns` has read.
+const DataSeen = struct {
+    navs: std.AutoHashMapUnmanaged(InternPool.NavIndex, void),
+    constants: std.AutoHashMapUnmanaged(Index, void),
+};
+
+/// Appends to `out` the externs that the program's data refers to and that
+/// no earlier call gave. `finish` lowers data, and so requests these
+/// externs (`externs`), only once analysis is done. By then no archive
+/// member can load, as it may need compiler_rt functions.
+fn dataExterns(emit: *Emit, out: *std.ArrayList([]const u8)) !void {
+    const zcu = emit.zcu;
+    const ip = &zcu.ip;
+    var values: std.ArrayList(Index) = .empty;
+    defer values.deinit(emit.gpa);
+    for (emit.navs.keys()) |nav| try emit.readNavData(nav, &values);
+    for (zcu.placed_navs.items) |nav| try emit.readNavData(nav, &values);
+    for (zcu.exports.items) |x| if (x.target == .nav) try emit.readNavData(x.target.nav, &values);
+    while (values.pop()) |val| switch (ip.keyTag(val)) {
+        .slice => try values.append(emit.gpa, ip.keyPayload(.slice, val).ptr),
+        .opt => if (ip.keyPayload(.opt, val).val != .none) try values.append(emit.gpa, ip.keyPayload(.opt, val).val),
+        .error_union => switch (ip.keyPayload(.error_union, val).val) {
+            .payload => |p| try values.append(emit.gpa, p),
+            .err_name => {},
+        },
+        .un => try values.append(emit.gpa, ip.keyPayload(.un, val).val),
+        .aggregate => switch (ip.keyPayload(.aggregate, val).storage) {
+            .elems => |elems| for (elems) |e| switch (ip.keyTag(e)) {
+                .slice, .opt, .error_union, .un, .aggregate, .ptr => try values.append(emit.gpa, e),
+                else => {},
+            },
+            .repeated_elem => |e| try values.append(emit.gpa, e),
+            .bytes => {},
+        },
+        .ptr => {
+            var root = val;
+            while (true) switch (ip.keyPayload(.ptr, root).base) {
+                .field => |f| root = f.base,
+                .elem => |e| root = e.base,
+                .nav => |nav| break if (ip.getNav(nav).linkage == .@"extern")
+                    try out.append(emit.gpa, try emit.allocator().dupe(u8, ip.stringSlice(ip.getNav(nav).name)))
+                else
+                    try emit.readNavData(nav, &values),
+                .uav => |u| break switch (ip.keyTag(u.val)) {
+                    .extern_var => try out.append(emit.gpa, try emit.allocator().dupe(u8, ip.stringSlice(ip.keyPayload(.extern_var, u.val).name))),
+                    .extern_func => try out.append(emit.gpa, try emit.allocator().dupe(u8, ip.stringSlice(ip.keyPayload(.extern_func, u.val).name))),
+                    else => if (!(try emit.data_seen.constants.getOrPut(emit.gpa, u.val)).found_existing) try values.append(emit.gpa, u.val),
+                },
+                else => break,
+            };
+        },
+        else => {},
+    };
+}
+
+/// Queues the value of `nav` for `dataExterns`, once.
+fn readNavData(emit: *Emit, nav: InternPool.NavIndex, values: *std.ArrayList(Index)) !void {
+    const n = emit.zcu.ip.getNav(nav);
+    if (n.status != .resolved or n.linkage == .@"extern") return;
+    if ((try emit.data_seen.navs.getOrPut(emit.gpa, nav)).found_existing) return;
+    try values.append(emit.gpa, n.val);
 }
 
 /// Link inputs: ELF objects and archives on x86_64-linux, Mach-O ones on

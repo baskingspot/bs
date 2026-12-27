@@ -43,6 +43,7 @@ Changes a user of bs notices, newest first, in the
 - What needs only the type of a `threadlocal` variable is comptime-known, as in `const n = buf.len;`. bs said `unable to resolve comptime value`.
 - Two comptime calls with the same arguments each have their own memory when the function returns a pointer to it in an error union or a union, as a comptime `allocator.alloc(u8, 5)` does. The second call returned the first one's memory, so that its writes changed both, or the build stopped at `comptime variable is not accessible here`.
 - `-z norelro` (`.link_z_relro = false` in a build script) links. bs called it unsupported, though its programs have no segment that becomes read-only after loading.
+- A static library's object links when only data refers to it, as in `var f: F = @extern(F, .{ .name = "tree_sitter_zig" });`. bs called the symbol undefined.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 

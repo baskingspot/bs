@@ -3851,9 +3851,11 @@ value model:
   non-null (its ELF linker refuses the undefined symbol). CodeGen
   requests the slot weak (`useExtern(name, is_weak)`). Stored in data,
   an undefined one is still "undefined symbol".
-- A data-only reference to a symbol that only an unpulled archive member
-  defines is "undefined symbol": archive members are pulled from the
-  slots' names during analysis.
+- Data is lowered after analysis, so `Emit.sync` reads the values of the
+  declarations the program refers to, places or exports, each once, for
+  the externs they point to (`Emit.dataExterns`), and pulls archive
+  members for these too. They are the names whose slots the data's
+  lowering requests, so that a relink pulls the same members.
 - Linker aliases (for the content-atom case above):
   `Elf.Options.aliases` and `MachO.Options.aliases` name keys that
   resolve as another key does, plus an addend (`Elf.Alias`), so a

@@ -629,6 +629,41 @@ test "a weak reference pulls no archive member" {
     try testing.expectEqual(null, findSymbol(built.image.?, "unused_member_fn"));
 }
 
+// Data is lowered when no member can load any more. A member that only an
+// extern's type names stays out: liba2.a's calls `a1`, which nothing defines.
+test "an extern that only data refers to pulls its archive member" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const hooks: core.Input = .{ .name = "libhooks.a", .bytes = cases.hooks, .archive = true };
+    const a2: core.Input = .{ .name = "liba2.a", .bytes = cases.a2, .archive = true };
+    for ([_][]const u8{
+        "var hook: F = @extern(F, .{ .name = \"hook\" });\npub fn main() u8 {\n    return hook();\n}\n",
+        "extern fn hook() callconv(.c) u8;\nvar f: F = &hook;\npub fn main() u8 {\n    return f();\n}\n",
+        \\const Entry = struct { name: []const u8, next: ?*const Entry = null, run: union(enum) { none, hook: error{Unset}!F } };
+        \\const last: Entry = .{ .name = "hook", .run = .{ .hook = @extern(F, .{ .name = "hook" }) } };
+        \\var table: [3]Entry = .{ .{ .name = "", .run = .none }, .{ .name = "", .next = &last, .run = .none }, undefined };
+        \\pub fn main() u8 {
+        \\    const f = table[1].next.?.run.hook catch return 1;
+        \\    return f();
+        \\}
+        \\
+        ,
+        \\export const anchor = [_]F{@extern(F, .{ .name = "hook" })};
+        \\pub fn main() u8 {
+        \\    const p: *const volatile [1]F = &anchor;
+        \\    return p[0]();
+        \\}
+        \\
+        ,
+    }) |code| {
+        const source = try std.mem.concat(pool.allocator(), u8, &.{ "const F = *const fn () callconv(.c) u8;\nextern fn a2(c_int) c_int;\nexport var a2_size: usize = @typeInfo(@TypeOf(a2)).@\"fn\".param_types.len;\n", code });
+        const built = try link(pool.allocator(), source, &.{ hooks, a2 });
+        try testing.expectEqualStrings("", built.errors);
+        try testing.expectEqual(null, findSymbol(built.image.?, "a2"));
+        try testing.expectEqual(std.process.Child.Term{ .exited = 11 }, try run(pool.allocator(), built.image.?));
+    }
+}
+
 // Who defines what an archive's weak and strong members both do, as GNU ld
 // and upstream choose.
 test "weak and strong definitions, by the order of the inputs" {
