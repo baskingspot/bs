@@ -7,6 +7,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Added
 
+- `bs new <path>` creates a small project: a module, a program that uses it, an example test and a random-input test on [testingx](https://github.com/baskingspot/testingx) 0.7.0, an `AGENTS.md`, and the `zig-017` and `design-for-verification` skills.
 - `bs lint` checks a project with [ziglint](https://github.com/baskingspot/ziglint) 0.13.2, which is built into bs. It takes ziglint's options, such as `--fix` and `--explain Z024`, and reads the project's `.ziglint.zon`.
 
 ### Fixed

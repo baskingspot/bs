@@ -61,4 +61,5 @@ test {
     _ = @import("Emit.zig");
     _ = @import("lint/Linter.zig");
     _ = @import("lint/rules.zig");
+    _ = @import("new.zig");
 }

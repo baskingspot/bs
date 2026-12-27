@@ -19,6 +19,7 @@ const Doc = @import("Doc.zig");
 const zig_fmt = @import("fmt.zig");
 const Frontend = @import("Frontend.zig");
 const Gpa = @import("Gpa.zig");
+const new = @import("new.zig");
 const options = @import("options.zig");
 const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
@@ -35,6 +36,7 @@ const usage =
     \\runs its `zig cc` for C. --zig-lib-dir or ZIG_LIB_DIR name another lib directory.
     \\
     \\Commands:
+    \\  new              Create a small project with tests set up
     \\  build            Build project from build.zig
     \\  build-exe        Create executable from source
     \\  build-obj        Create object from source
@@ -84,6 +86,7 @@ pub fn run(init_std: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "build")) return BuildRunner.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "translate-c")) return TranslateC.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "doc")) return Doc.run(init, raw_args[2..]);
+    if (std.mem.eql(u8, cmd, "new")) return new.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "lint")) return runLint(init, raw_args[2..]);
     if (forwarded_commands.has(cmd)) return CSource.forward(arena, init.io, init.environ_map, raw_args[1..]);
     const args = raw_args;

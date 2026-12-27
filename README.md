@@ -52,6 +52,7 @@ C and C++ sources and `-lc` go through upstream's `zig cc`. bs looks for upstrea
 ## Use it
 
 ```sh
+bs new hello        # a small project with tests set up, in ./hello
 bs build-exe main.zig
 bs run main.zig -- arg
 bs test lib.zig
@@ -59,6 +60,8 @@ bs build            # in a project with a build.zig
 bs build -Doptimize=fast   # a release build, which upstream zig compiles
 bs lint             # style and common mistakes, as .ziglint.zon says
 ```
+
+`bs new` writes a module, a program that uses it, tests that run on [testingx](https://github.com/baskingspot/testingx), an `AGENTS.md`, and two of the [baskingspot skills](https://github.com/baskingspot/skills) for coding agents. The project is ordinary Zig, which `zig build` builds too.
 
 `bs lint` is [ziglint](https://github.com/baskingspot/ziglint), built in: it takes ziglint's options and reads the project's `.ziglint.zon`.
 

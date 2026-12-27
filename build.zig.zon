@@ -2,6 +2,11 @@
     .name = .bs,
     .version = "0.2.3",
     .dependencies = .{
+        // Not a Zig package: `bs new` copies files from it.
+        .skills = .{
+            .url = "git+https://github.com/baskingspot/skills#cf6370b4d26ac0561a078d9a0b82dba439fa7c45",
+            .hash = "N-V-__8AAD4HBQBV8PjGkUipw8qNvpc32diS4mIFVt56ugYo",
+        },
         .ziglint = .{
             .url = "git+https://github.com/baskingspot/ziglint#cc69aa24815cbd6a19eee14dbc9032357dc78eee",
             .hash = "ziglint-0.13.2-t0bwL50vDwCuKp7HB8h7PlZ69NV5CKvlyA0yflu63BMp",

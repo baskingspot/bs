@@ -1,0 +1,14 @@
+.{
+    .name = .hello,
+    .version = "0.0.0",
+    .fingerprint = 0x3610a686a90e6ea9,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .testingx = .{
+            .url = "https://baskingspot.dev/testingx/v0.7.0.tar.gz",
+            .hash = "testingx-0.7.0-ib95-4v2AwAmagq2tdbOY0n26AVoHg3I8o-B04Dgstum",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

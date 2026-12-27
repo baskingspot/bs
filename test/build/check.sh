@@ -97,6 +97,16 @@ expect "a.zig:1: function 'Bad' should be camelCase"
 echo '.{ .rules = .{ .Z001 = .{ .enabled = false } } }' >"$work/lint/.ziglint.zon"
 (cd "$work/lint" && "$bs" lint) >"$work/log" 2>&1 || fail "bs lint reads .ziglint.zon"
 
+# `bs new` writes a project that passes what its AGENTS.md asks for. Its tests
+# fetch testingx.
+(cd "$work" && "$bs" new my-app) >"$work/log" 2>&1 || fail "bs new my-app"
+(cd "$work/my-app" && "$bs" build test && "$bs" lint && "$bs" fmt --check build.zig src) >"$work/log" 2>&1 || fail "a new project passes its checks"
+expect "2 passed, 0 failed"
+[ "$(cd "$work/my-app" && printf 'a b\n' | "$bs" build run 2>"$work/log")" = 2 ] || fail "a new project counts words"
+[ -f "$work/my-app/.agents/skills/zig-017/references/style.md" ] || fail "bs new writes the skills"
+if (cd "$work" && "$bs" new my-app) >"$work/log" 2>&1; then fail "bs new writes into a directory that exists"; fi
+expect "error: 'my-app' already exists"
+
 # C's init entries run before Zig's, also in a build that compiles only the C
 # source again.
 cat >"$work/init.zig" <<'EOF'

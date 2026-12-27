@@ -50,7 +50,9 @@ pub fn build(b: *std.Build) void {
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     const rt_code = rtCode(b, zig_lib_dir);
     exe_mod.addImport("rt_code", rt_code);
+    const skills_mod = skills(b);
     exe_mod.addImport("ziglint", ziglint(b, target, optimize));
+    exe_mod.addImport("skills", skills_mod);
 
     const exe = b.addExecutable(.{ .name = "bs", .root_module = exe_mod });
     // Comptime evaluation recurses on the native stack: a 1000-deep
@@ -79,6 +81,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("build_options", options);
     test_mod.addImport("rt_code", rt_code);
     test_mod.addImport("ziglint", ziglint(b, target, optimize));
+    test_mod.addImport("skills", skills_mod);
     addTestInputs(b, test_mod);
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const fast_step = b.step("test-fast", "The default suite: compile and run test/run, test/diag and test/programs in a few compilations");
@@ -89,6 +92,7 @@ pub fn build(b: *std.Build) void {
     core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     core.addImport("rt_code", rt_code);
     core.addImport("ziglint", ziglint(b, target, optimize));
+    core.addImport("skills", skills_mod);
     const stub_lib = stubLib(b, zig_lib_dir);
     // Whole programs compiled by the test itself: from memory, and through
     // the driver and its cache.
@@ -522,6 +526,7 @@ pub fn build(b: *std.Build) void {
     bench_bs_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     bench_bs_mod.addImport("rt_code", rt_code);
     bench_bs_mod.addImport("ziglint", ziglint(b, target, .fast));
+    bench_bs_mod.addImport("skills", skills_mod);
     const bench_bs = b.addExecutable(.{ .name = "bs", .root_module = bench_bs_mod });
     bench_bs.stack_size = exe.stack_size;
     const bench_codegen_run = b.addRunArtifact(bench_bs);
@@ -550,6 +555,28 @@ fn ziglint(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     // It asks git for its version otherwise, which would answer with bs's.
     const dep = b.dependency("ziglint", .{ .target = target, .optimize = optimize, .version = @as([]const u8, "0.13.2") });
     return dep.artifact("ziglint").root_module;
+}
+
+/// The agent skills that `bs new` writes into a project, from
+/// baskingspot/skills: `files`, each a path and its text.
+fn skills(b: *std.Build) *std.Build.Module {
+    const dep = b.dependency("skills", .{});
+    const files = b.addWriteFiles();
+    var root: std.Io.Writer.Allocating = .init(b.allocator);
+    root.writer.writeAll("pub const files = [_]struct { []const u8, []const u8 }{\n") catch @panic("OOM");
+    for ([_][]const u8{
+        "design-for-verification/SKILL.md",
+        "zig-017/SKILL.md",
+        "zig-017/references/linux-raw-layer.md",
+        "zig-017/references/style.md",
+        "zig-017/references/zig-0.17-changes.md",
+        "zig-017/references/zig-0.17.md",
+    }) |path| {
+        _ = files.addCopyFile(dep.path(b.pathJoin(&.{ "skills", path })), path);
+        root.writer.print("    .{{ \"{s}\", @embedFile(\"{s}\") }},\n", .{ path, path }) catch @panic("OOM");
+    }
+    root.writer.writeAll("};\n") catch @panic("OOM");
+    return b.createModule(.{ .root_source_file = files.add("skills.zig", root.written()) });
 }
 
 /// Runs a module's tests, on Linux several at once (test/runner.zig).

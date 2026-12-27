@@ -47,6 +47,12 @@ let
       rev = "ec93c34e2d4a4abcfea52d95ee795940d92936c2";
       hash = "sha256-+I9enntNdqAJ2vp6CpMypYM0QG1iqiS9viRG2hxe/00=";
     };
+    "N-V-__8AAD4HBQBV8PjGkUipw8qNvpc32diS4mIFVt56ugYo" = fetchZigGit {
+      name = "skills";
+      url = "https://github.com/baskingspot/skills";
+      rev = "cf6370b4d26ac0561a078d9a0b82dba439fa7c45";
+      hash = "sha256-rw3MuvoFhHHI8YzWa/ZK83Q2hExAdc6MmAKyAN6MQJE=";
+    };
     "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR" = fetchzip {
       name = "stdx";
       url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz";

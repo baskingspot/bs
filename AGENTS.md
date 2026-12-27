@@ -100,8 +100,11 @@ until then).
   errors carry upstream's text, without the `[code]` prefix or bs's
   notes, so that build scripts matching upstream's errors
   (`expect_errors`) see the same text.
+- `bs new` writes `src/new`, a project named hello that builds where it is,
+  and the skills that `skills` in `build.zig` lists. When testingx releases,
+  bump it in `src/new/build.zig.zon`.
 - `bs lint` runs ziglint, a dependency in `build.zig.zon`, and reads
-  `.ziglint.zon`. After a ziglint bump, run `just zon2nix`. It is apart from
+  `.ziglint.zon`. After a dependency bump, run `just zon2nix`. It is apart from
   the lint below, which reports findings as compile errors.
 - That lint is off for now (owner, 2026-12-23): only `zig build -Dlint` builds a
   bs that enforces it. This is how it works when it is on, and it comes back
