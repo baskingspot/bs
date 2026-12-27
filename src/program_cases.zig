@@ -181,6 +181,7 @@ pub const Family = enum {
     unread,
     mutual,
     widened,
+    settled,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -347,6 +348,7 @@ pub const Family = enum {
             .unread => Unread,
             .mutual => Mutual,
             .widened => Widened,
+            .settled => Settled,
         };
     }
 
@@ -8019,5 +8021,39 @@ const Widened = packed struct(u4) {
         files[0] = .{ .path = "root.zig", .bytes = try root.toOwnedSliceSentinel(0) };
         files[1] = .{ .path = "lib.zig", .bytes = try lib.toOwnedSliceSentinel(0) };
         return .{ .files = files, .expected = 42 };
+    }
+};
+
+// quicksilver maps a tag to a union at comptime. One arm fills the result in
+// place, and the others store a whole one, whose errors are not all known yet.
+const Settled = packed struct(u6) {
+    /// What the first arm returns: a tag alone, a record, a constant, an error.
+    first: enum(u2) { tag, record, constant, failure },
+    inferred: bool,
+    optional: bool,
+    branches: bool,
+    at_comptime: bool,
+
+    fn render(r: Settled, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Kind = union(enum) { plain, sized: struct { n: u8, k: u16 = 2 } };\nconst ready: Kind = .{ .sized = .{ .n = 30 } };\n");
+        try w.print("fn pick(t: u8) {s}!{s}Kind {{\n", .{ if (r.inferred) "" else "error{ Odd, Late }", if (r.optional) "?" else "" });
+        const first = switch (r.first) {
+            .tag => ".plain",
+            .record => ".{ .sized = .{ .n = 30 } }",
+            .constant => "ready",
+            .failure => "error.Odd",
+        };
+        if (r.branches)
+            try w.print("    return if (t == 0) {s} else if (t == 1) .{{ .sized = .{{ .n = 5 }} }} else error.Late;\n}}\n", .{first})
+        else
+            try w.print("    return switch (t) {{\n        0 => {s},\n        1 => .{{ .sized = .{{ .n = 5 }} }},\n        else => error.Late,\n    }};\n}}\n", .{first});
+        try w.print("fn weigh(t: u8) u8 {{\n    const kind = pick(t) catch |e| return if (e == error.Odd) 30 else 3;\n    return switch (kind{s}) {{\n        .plain => 30,\n        .sized => |s| s.n + @as(u8, @intCast(s.k - 2)),\n    }};\n}}\n", .{if (r.optional) ".?" else ""});
+        try w.print("fn total() u8 {{\n    return weigh(0) + weigh(1) + weigh(2);\n}}\n{s}pub fn main() u8 {{\n    return 4 + {s};\n}}\n", .{
+            if (r.at_comptime) "const known = total();\n" else "",
+            if (r.at_comptime) "known" else "total()",
+        });
+        return single(a, &source, 42);
     }
 };

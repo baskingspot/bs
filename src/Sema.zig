@@ -14971,6 +14971,13 @@ fn storedValue(sema: *Sema, block: *Block, src: Src, val: Index, ty: Index) Comp
     const ip = sema.ip;
     const val_ty = ip.typeOf(val);
     if (val_ty == ty) return val;
+    // The slot of a call's result, whose error set is not known yet:
+    // `coerceInner` recorded the errors of `val`.
+    if (ip.keyTag(ty) == .error_union_type and ip.keyTag(val_ty) == .error_union_type) {
+        const slot = ip.keyPayload(.error_union_type, ty);
+        if (slot.error_set_type == .adhoc_inferred_error_set_type and slot.payload_type == ip.keyPayload(.error_union_type, val_ty).payload_type)
+            return try sema.retypeInMemory(val, ty);
+    }
     // As in `comptimeLoadKey`.
     const is_fn = Type.class(ip, ty) == .@"fn" and Type.class(ip, val_ty) == .@"fn";
     if (!try sema.coercibleInMemory(block, src, ty, if (is_fn) try sema.typeNamingIes(.fromInterned(val)) else val_ty, false)) return if (is_fn) val else null;

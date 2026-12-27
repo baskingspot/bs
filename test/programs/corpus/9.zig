@@ -7389,3 +7389,28 @@ pub const case_6403 = .{ struct {
         return 2;
     }
 }.start, 42 };
+
+// quicksilver: the result of a comptime call with an inferred error set, filled
+// in place by one arm and stored whole by the others.
+pub const case_6404 = .{ struct {
+    const Kind = union(enum) { plain, sized: struct { n: u8, k: u16 = 2 } };
+    fn pick(t: u8) !Kind {
+        return switch (t) {
+            0 => .plain,
+            1 => .{ .sized = .{ .n = 5 } },
+            else => error.Late,
+        };
+    }
+    fn weigh(t: u8) u8 {
+        const kind = pick(t) catch |e| return if (e == error.Late) 3 else 100;
+        return switch (kind) {
+            .plain => 30,
+            .sized => |s| s.n + @as(u8, @intCast(s.k)),
+        };
+    }
+    const known = weigh(0) + weigh(1) + weigh(2);
+    pub fn start() u8 {
+        if (@TypeOf(comptime pick(2)) != error{Late}!Kind) return 1;
+        return known + 2;
+    }
+}.start, 42 };

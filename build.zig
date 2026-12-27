@@ -473,7 +473,7 @@ pub fn build(b: *std.Build) void {
     sweep.addFileArg(suite);
     sweep.expectExitCode(0);
     sweep.step.dependOn(&oracle.step);
-    b.step("test-generated", "Check 15,280 generated Zig programs with upstream, then with bs").dependOn(&sweep.step);
+    b.step("test-generated", "Check 15,344 generated Zig programs with upstream, then with bs").dependOn(&sweep.step);
     // What only another program can judge: a loader, an unwinder, upstream's
     // linker, an aarch64 CPU, the build runner.
     const link_step = b.step("test-link", "Programs that other linkers, loaders and CPUs take: aarch64-linux, musl, C++");

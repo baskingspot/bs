@@ -52,6 +52,7 @@ Changes a user of bs notices, newest first, in the
 - An error converted to a larger error set in a function that is called many times at comptime, such as a lookup in a table of `anyerror`, no longer crashes bs. It crashed when the function was in a shorter file than its caller.
 - Inline assembly for x86_64 takes unsigned 64-bit constants, as in `movq $0x8000000000000000, %rax`. bs called them bad immediates. A constant that does not fit the operand of a `mov`, as in `movb $-0x100, %al`, is an error, as with zig; bs dropped its high bits.
 - `-mcpu` takes `rtm`, `sgx`, `raoint` and `cf`, which add instructions but are in no CPU model. A build script that spells out the features of a host with transactional memory passes `rtm`, and bs refused it as a feature that changes code generation.
+- A comptime call of a function that returns `!T` may return `.{ ... }` in one place and an enum literal, a constant or an error in another, as in `return switch (t) { 0 => .plain, 1 => .{ .sized = 5 }, else => error.Late };`. bs said that it does not support reinterpreting memory at comptime.
 
 ## [0.2.3] - 2026-12-26
 
