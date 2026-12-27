@@ -13420,9 +13420,25 @@ fn analyzeAlloc(sema: *Sema, block: *Block, src: Src, ty: Index, is_const: bool,
     if (sema.func_is_naked and Type.hasRuntimeBits(sema.ip, ty)) return sema.fail(block, src, "local variable in naked function", .{});
     try sema.checkFrameSize(block, src, ty);
     const ptr_ty = try sema.ptrType(.{ .child = ty });
+    if (!is_const and sema.isStdTermios()) {
+        const two = try sema.ptrType(.{ .child = try sema.intern(.{ .array_type = .{ .len = 2, .child = ty } }) });
+        const slot = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = two } });
+        return sema.addInst(block, .{ .tag = .bitcast, .data = .{ .ty_op = .{ .ty = ptr_ty, .operand = slot } } });
+    }
     const ref = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
     if (is_const) try sema.const_allocs.put(sema.gpa, ref.toIndex().?, .{ .block = block });
     return ref;
+}
+
+/// Whether the function is `std.posix.tcgetattr` with a libc on Linux.
+/// Its variable has the kernel's 44-byte termios, and glibc writes its own
+/// of 60 bytes there: an std bug, which upstream's frames absorb. The
+/// variable gets room for two.
+fn isStdTermios(sema: *Sema) bool {
+    if (sema.func == .none or !sema.zcu.link_libc or sema.ip.target == .aarch64_macos) return false;
+    const ip = sema.ip;
+    if (!std.mem.eql(u8, ip.stringSlice(ip.getNav(ip.keyPayload(.func, sema.func).owner_nav).name), "tcgetattr")) return false;
+    return std.mem.eql(u8, Io.Dir.path.basename(sema.zcu.file(sema.file).sub_path), "posix.zig") and sema.inLib(sema.file);
 }
 
 /// A local of type `ty` must leave room in a stack frame, whose offsets are

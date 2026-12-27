@@ -7560,16 +7560,12 @@ computes the right one instead of copying the bug:
   bytes), but `system.tcgetattr` is glibc's, which writes glibc's
   `struct termios` (NCCS 32 plus `c_ispeed`/`c_ospeed`, 60 bytes): 16
   bytes past `term`, an upstream std bug. Upstream's frames happen to
-  absorb them: with -fno-llvm `term` sits at `0xb4(%rsp)` and the
-  overflow lands on slots already dead (the handle's copy, the return
-  value before it is stored, the 0xaa fill byte), and with LLVM on
-  padding. In bs's frame the next slot is the spilled result pointer
-  (`-0x28(%rbp)`), which becomes `0x7f0000000000` and faults on the
-  store of the result: libvaxis's example-c-tty (a forked child in
-  `PosixTty.makeRaw`, through the C API) segfaults under bs and passes
-  under both upstream backends. bs does not lay out frames to absorb
-  an out-of-bounds write; the corpus marks the step as expected to
-  fail (tools/corpus/manifest.json).
+  absorb them, in slots already dead or in padding. In bs's frame the
+  next slot is the spilled result pointer, so terminal programs that link
+  libc crashed. bs gives that one variable room for two
+  (`Sema.isStdTermios`; owner, 2026-12-27). A program's own variable that
+  it passes to `std.c.tcgetattr` gets no spare room. The check goes when
+  std sizes termios for glibc.
 
 ### Where upstream supports more
 

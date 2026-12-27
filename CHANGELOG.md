@@ -39,6 +39,7 @@ Changes a user of bs notices, newest first, in the
 - `@Enum`, `@Struct` and `@Union` check field names, and `@Enum` its tag type and values, when the type is used, as with zig. An unused `@Enum(u0, .exhaustive, &.{}, &.{})` was an error.
 - x86_64 inline assembly takes port I/O (`in`, `out`, `ins`, `outs`), `rdmsr`, `wrmsr`, `rdpmc`, `invd`, `invlpg`, `clts`, `swapgs`, `iretq`, `lretq`, `sysenter`, `clac`, `stac`, `int1` and the FS and GS base instructions.
 - Linux objects with 65,280 or more sections link, as GCC and Clang write for C++ files with very many templates. bs called them invalid.
+- `std.posix.tcgetattr` no longer crashes a program that links glibc, which writes 16 bytes more than std's variable holds.
 - The address of a constant that holds a function is the function's: with `const alias = f;`, `&alias == &f` is true. It was false, so that a program could take the other branch.
 - A comptime read that reinterprets a value without a defined layout says so, as zig does, also when it reads past the value's end.
 
