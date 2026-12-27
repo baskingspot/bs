@@ -55,6 +55,7 @@ Changes a user of bs notices, newest first, in the
 - A comptime call of a function that returns `!T` may return `.{ ... }` in one place and an enum literal, a constant or an error in another, as in `return switch (t) { 0 => .plain, 1 => .{ .sized = 5 }, else => error.Late };`. bs said that it does not support reinterpreting memory at comptime.
 - Comptime code that compares many strings of equal length with `std.mem.eql`, such as a build of lookup tables, compiles in seconds. After the first such comparison bs ran every other one in its slow path, and some programs took more than ten minutes.
 - Comptime code that copies a large constant as bytes, such as `@memcpy(&buffer, std.mem.asBytes(&table))`, takes time in proportion to its size. It took time in proportion to the square of the size.
+- `@embedFile` of a module's name embeds the file that this compilation gives the module. When a build script gave two programs a module of one name with different files, the second could get the first one's file from the cache.
 
 ## [0.2.3] - 2026-12-26
 

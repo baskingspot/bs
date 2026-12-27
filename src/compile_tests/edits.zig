@@ -924,6 +924,34 @@ test "a union declared under @setRuntimeSafety(false) has no safety tag" {
     }.check);
 }
 
+// As above for a file that is embedded by its module's name. A Zig file's
+// bytes are embedded, comments too, which are no change to its code.
+test "a donor whose module has another embedded file as its root" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "const data = @embedFile(\"data\");\npub fn main() u8 {\n    return data[2] - '0';\n}\n");
+            for ([_][]const u8{ ".tsv", ".zig" }) |ext| {
+                const a = try p.arena.print("a{s}", .{ext});
+                const b = try p.arena.print("b{s}", .{ext});
+                try p.write(a, "//3\n");
+                try p.write(b, "//4\n");
+                for ([_][]const u8{ a, b }, [_]u8{ 3, 4 }) |path, code| {
+                    try p.expectExit("m.zig", .{ .local = try p.arena.print("l{s}", .{path}), .deps = &.{"data"}, .modules = &.{.{ .name = "data", .path = path, .deps = &.{} }} }, code);
+                }
+                try p.expectLog("replaying donor");
+                try p.write(b, "//5\n");
+                try p.expectExit("m.zig", .{ .local = try p.arena.print("l{s}", .{b}), .deps = &.{"data"}, .modules = &.{.{ .name = "data", .path = b, .deps = &.{} }} }, 5);
+            }
+            // The module is imported as well, so its file is an input twice.
+            try p.write("m.zig", "const data = @embedFile(\"data\");\npub fn main() u8 {\n    return data[2] - '0' + @import(\"data\").n;\n}\n");
+            for ([_]u8{ '5', '6', '7' }) |digit| {
+                try p.write("b.zig", try p.arena.print("//{c}\npub const n = 1;\n", .{digit}));
+                try p.expectExit("m.zig", .{ .local = "both", .deps = &.{"data"}, .modules = &.{.{ .name = "data", .path = "b.zig", .deps = &.{} }} }, digit - '0' + 1);
+            }
+        }
+    }.check);
+}
+
 // `Sema.checkExternLibName` reads the libraries of the command line, and
 // nothing records that it did.
 test "a donor linked with a library that this build does not name" {

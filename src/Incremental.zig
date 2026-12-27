@@ -2063,7 +2063,7 @@ pub fn donorPathsKnown(gpa: Allocator, m: *const Manifest, fe: *const Frontend) 
         const colon = std.mem.findScalar(u8, key, ':') orelse continue;
         const mod = fe.module(keyModule(fe, key[0..colon]) orelse continue);
         const sub = key[colon + 1 ..];
-        try add(gpa, &paths, &.{ mod.root_dir, if (sub.len == 0) mod.root_file else sub });
+        try add(gpa, &paths, &.{ mod.root_dir, mod.keyFile(sub) });
     }
     for (0..m.fileCount()) |i| if (!paths.contains(m.file(@intCast(i)))) return false;
     return true;
@@ -5210,13 +5210,12 @@ pub fn inputKey(gpa: Allocator, buf: *std.ArrayList(u8), fe: *const Frontend, mo
 
 /// `Manifest.Input.key` of an embedded file: its `Zcu.EmbedFile.key` with
 /// the module's `--dep`s after its name, as a file's (`inputKey`), so
-/// that `inputKeyHolds` finds it this build's too. A module with a ZON
-/// file as its root has no other file.
+/// that `inputKeyHolds` finds it this build's too.
 fn embedKey(gpa: Allocator, buf: *std.ArrayList(u8), fe: *const Frontend, module: Frontend.Module.Index, sub_path: []const u8) !void {
     const mod = fe.module(module);
     buf.clearRetainingCapacity();
     const tag = depsTag(fe, mod);
-    try buf.print(gpa, "{s}{s}:{s}", .{ mod.name, std.mem.sliceTo(&tag, 0), if (std.mem.endsWith(u8, mod.root_file, ".zon")) "" else sub_path });
+    try buf.print(gpa, "{s}{s}:{s}", .{ mod.name, std.mem.sliceTo(&tag, 0), mod.embedKeyPath(sub_path) });
 }
 
 /// Whether the ZON file `z` imports is embedded (Sema analyzed the import),
@@ -5258,8 +5257,7 @@ pub fn inputKeyHolds(gpa: Allocator, buf: *std.ArrayList(u8), m: *const Manifest
     // The same `--dep`s too.
     const tag = depsTag(fe, fe.module(mod));
     if (!std.mem.eql(u8, key[fe.module(mod).name.len..colon], std.mem.sliceTo(&tag, 0))) return false;
-    const sub_path = key[colon + 1 ..];
-    try inputPath(gpa, buf, fe, mod, if (sub_path.len == 0) fe.module(mod).root_file else sub_path);
+    try inputPath(gpa, buf, fe, mod, fe.module(mod).keyFile(key[colon + 1 ..]));
     return std.mem.eql(u8, buf.items, m.input(i)[1]);
 }
 
@@ -5275,8 +5273,7 @@ pub fn inputKeyPath(gpa: Allocator, buf: *std.ArrayList(u8), m: *const Manifest,
     const key = m.inputKey(i);
     const colon = std.mem.findScalar(u8, key, ':') orelse return false;
     const mod = keyModule(fe, key[0..colon]) orelse return false;
-    const sub_path = key[colon + 1 ..];
-    try inputPath(gpa, buf, fe, mod, if (sub_path.len == 0) fe.module(mod).root_file else sub_path);
+    try inputPath(gpa, buf, fe, mod, fe.module(mod).keyFile(key[colon + 1 ..]));
     return true;
 }
 

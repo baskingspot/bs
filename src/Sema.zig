@@ -8092,7 +8092,7 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     };
     const file = sema.zcu.file(sema.file);
     const zon_module = dep orelse file.module;
-    const sub_path = if (dep != null) "" else try sema.zcu.fe.pathInModule(sema.arena, file, path) orelse
+    const sub_path = if (dep) |m| sema.zcu.fe.module(m).root_file else try sema.zcu.fe.pathInModule(sema.arena, file, path) orelse
         return sema.fail(block, src, "import of file outside module path: '{s}'", .{path});
     try sema.bcRefuse();
     const index = sema.zcu.embedFile(zon_module, sub_path) catch |err| switch (err) {

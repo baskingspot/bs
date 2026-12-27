@@ -137,6 +137,11 @@ pub const Module = struct {
     /// `name` is `gpa`'s (an extra builtin's, `ModuleArg.builtin_dir`).
     owned_name: bool = false,
 
+    /// What an embedded file's key has for its module's root, in place of
+    /// a path: no file has it (`pathInModule`), and the root's own key as
+    /// a source file is another, since that has no path at all.
+    pub const embedded_root = ".";
+
     pub const Index = enum(u32) {
         root,
         std,
@@ -144,6 +149,17 @@ pub const Module = struct {
         compiler_rt,
         _,
     };
+
+    /// `sub_path` as an embedded file's key has it.
+    pub fn embedKeyPath(mod: *const Module, sub_path: []const u8) []const u8 {
+        return if (std.mem.eql(u8, sub_path, mod.root_file)) embedded_root else sub_path;
+    }
+
+    /// The file in this module that a key's path names, a source file's or
+    /// an embedded one's.
+    pub fn keyFile(mod: *const Module, key_path: []const u8) []const u8 {
+        return if (key_path.len == 0 or std.mem.eql(u8, key_path, embedded_root)) mod.root_file else key_path;
+    }
 };
 
 pub fn safeMode(o: std.lang.Optimize) bool {
