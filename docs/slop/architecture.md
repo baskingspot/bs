@@ -160,7 +160,11 @@ re-analyzed anyway. The key follows the type's identity, which is upstream's:
 the same instruction with equal captures is the same type (two comptime calls
 `F(u8)` and `F(i8)` whose struct captures only `@typeInfo(T).int.bits` return
 one type, as behavior/struct.zig checks), and two identical `struct {}` texts
-are distinct instructions. So the key does not include a comptime call's
+are distinct instructions. One capture is not the source's: an untagged
+auto-layout union made where `@setRuntimeSafety(false)` holds ends with
+`Sema.no_safety_tag`, since its layout then has no safety tag. (Upstream lets
+the first evaluation decide for a declaration evaluated under both settings;
+bs makes two types.) So the key does not include a comptime call's
 arguments or an ordinal among the types a unit creates: either would give one
 type two keys, or two types one. (It must still tell distinct types apart:
 their declarations' keys extend it.) The *display name* is separate from the

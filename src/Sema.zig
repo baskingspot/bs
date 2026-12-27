@@ -1942,6 +1942,7 @@ fn analyzeUnionLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternP
     const src = block.nodeSrc(.zero);
     const cont_src: Src = if (reify_node == null) .{ .base = decl.src_node, .loc = .{ .node = .zero } } else src;
     const arg_src: Src = if (reify_node == null) .{ .base = decl.src_node, .loc = .{ .container_arg = .zero } } else sema.callArgSrc(src, false, 1);
+    const untag = if (reify_node == null) key.captures.len > decl.captures.len else key.captures[key.captures.len - 1] == no_safety_tag;
     var kind: Zir.Inst.UnionDecl.Kind = undefined;
     var arg_ty: Index = .none;
     if (reify_node != null) {
@@ -2052,8 +2053,8 @@ fn analyzeUnionLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternP
                 } }, tag_name);
             },
             // As upstream's `wantSafeTypes`: only where the declaring
-            // module has safety checks.
-            .auto => if (sema.zcu.fe.module(sema.zcu.file(key.file).module).safety) {
+            // module and block have safety checks.
+            .auto => if (sema.zcu.fe.module(sema.zcu.file(key.file).module).safety and !untag) {
                 info.tag_type = try sema.intType(.unsigned, if (n == 0) 0 else std.math.log2_int_ceil(usize, n));
             },
             .@"extern" => {},
@@ -8582,7 +8583,10 @@ fn zirContainerDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index, kind: Zcu.
         },
     };
     const src: Src = .{ .base = src_node, .loc = .{ .node_abs = src_node } };
-    const captures = try sema.arena.alloc(Index, decl_captures.len);
+    const untag = kind == .@"union" and code.getUnionDecl(inst).kind == .auto and sema.unionWithoutSafetyTag(block);
+    const all_captures = try sema.arena.alloc(Index, decl_captures.len + @intFromBool(untag));
+    if (untag) all_captures[decl_captures.len] = no_safety_tag;
+    const captures = all_captures[0..decl_captures.len];
     for (decl_captures, captures) |cap, *out| {
         out.* = switch (cap.unwrap()) {
             .nested => |i| sema.ip.containerType(sema.zcu.namespacePtr(block.namespace).owner_type).?.captures[i],
@@ -8605,9 +8609,20 @@ fn zirContainerDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index, kind: Zcu.
             else => {},
         }
     }
-    const name = try sema.typeName(block, name_strategy, inst, kind, captures);
-    const ty = try sema.createContainerType(kind, sema.file, inst, captures, name.name, name.key, block.namespace, null);
+    const name = try sema.typeName(block, name_strategy, inst, kind, all_captures);
+    const ty = try sema.createContainerType(kind, sema.file, inst, all_captures, name.name, name.key, block.namespace, null);
     return .fromInterned(ty);
+}
+
+/// The extra last capture of an untagged auto-layout union declared or
+/// reified where `@setRuntimeSafety(false)` holds, which has no safety tag
+/// (`analyzeUnionLayout`). As a capture it is part of the type's identity
+/// and stable key, so that the cache sees the setting change. Upstream
+/// gives the type as the first evaluation of the declaration has it.
+const no_safety_tag: Index = .bool_false;
+
+fn unionWithoutSafetyTag(sema: *const Sema, block: *const Block) bool {
+    return !block.want_safety and sema.zcu.fe.module(sema.zcu.file(sema.file).module).safety;
 }
 
 const TypeName = struct {
@@ -16406,6 +16421,8 @@ fn zirReifyContainer(sema: *Sema, block: *Block, inst: Zir.Inst.Index, ext: Zir.
         for (comptime_vals, defaults) |c, d| if (c == .bool_true and d == .none)
             return sema.fail(block, attrs_src, "comptime field without default initialization value", .{});
     }
+    if (kind == .@"union" and layout == .auto and arg_ty_payload == .none and sema.unionWithoutSafetyTag(block))
+        try captures.append(sema.arena, no_safety_tag);
     const name = try sema.typeName(block, @fromBackingInt(@intCast(ext.small)), inst, kind, captures.items);
     const ty = try sema.createContainerType(kind, sema.file, inst, captures.items, name.name, name.key, block.namespace, layout);
     try sema.fillReified(ty);
@@ -16437,7 +16454,8 @@ pub fn fillReifiedInfo(zcu: *Zcu, ty: Index) Allocator.Error!void {
 /// `zirReifyContainer` for the captures: `[tag type, mode, names, values]`
 /// for an enum, and `[layout, backing or tag type, names, types,
 /// defaults..., aligns..., comptime flags...]` for a struct or union, where
-/// the aligns (`?usize`) and flags (`bool`) appear only if one is set.
+/// the aligns (`?usize`) and flags (`bool`) appear only if one is set. A
+/// union has no flags, but may end with `no_safety_tag`.
 fn fillReified(sema: *Sema, ty: Index) Allocator.Error!void {
     const ip = sema.ip;
     const info = ip.structInfo(ty);
@@ -16477,7 +16495,7 @@ fn fillReified(sema: *Sema, ty: Index) Allocator.Error!void {
         info.field_aligns = aligns;
         rest = rest[n..];
     }
-    if (rest.len != 0) {
+    if (rest.len != 0 and ip.keyTag(ty) == .struct_type) {
         const flags = try arena.alloc(bool, n);
         for (flags, rest) |*f, cv| f.* = cv == .bool_true;
         info.field_is_comptime = flags;

@@ -884,6 +884,46 @@ test "a donor whose module has another ZON file as its root" {
     }.check);
 }
 
+// Zitron's parsers declare a union so, to read a field after storing another.
+// The setting is part of the union's identity (`Sema.no_safety_tag`): the
+// types' own source does not change with it.
+test "a union declared under @setRuntimeSafety(false) has no safety tag" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_]bool{ false, true, false }, [_]u8{ 4 + 4 + 4 + 8 + 1, 8 + 8 + 8 + 8 + 1, 4 + 4 + 4 + 8 + 1 }) |safety, code| {
+                try p.write("m.zig", try p.arena.print(
+                    \\const Block = blk: {{
+                    \\    @setRuntimeSafety({0});
+                    \\    break :blk union {{ a: u32, b: f32 }};
+                    \\}};
+                    \\fn Generic(comptime T: type) type {{
+                    \\    @setRuntimeSafety({0});
+                    \\    return union {{ a: T, b: f32 }};
+                    \\}}
+                    \\fn Reified(comptime T: type) type {{
+                    \\    @setRuntimeSafety({0});
+                    \\    return @Union(.auto, null, &.{{ "a", "b" }}, &.{{ T, f32 }}, &.{{ .{{}}, .{{}} }});
+                    \\}}
+                    \\fn Nested() type {{
+                    \\    @setRuntimeSafety({0});
+                    \\    return struct {{ const U = union {{ a: u32, b: f32 }}; }};
+                    \\}}
+                    \\noinline fn read(u: *Block) u32 {{
+                    \\    if ({0}) u.* = .{{ .a = 1 }} else u.a = 1;
+                    \\    return u.a;
+                    \\}}
+                    \\pub fn main() u8 {{
+                    \\    var u: Block = .{{ .b = 0 }};
+                    \\    return @intCast(@sizeOf(Block) + @sizeOf(Generic(u32)) + @sizeOf(Reified(u32)) + @sizeOf(Nested().U) + read(&u));
+                    \\}}
+                    \\
+                , .{safety}));
+                try p.expectExit("m.zig", .{}, code);
+            }
+        }
+    }.check);
+}
+
 // `Sema.checkExternLibName` reads the libraries of the command line, and
 // nothing records that it did.
 test "a donor linked with a library that this build does not name" {
