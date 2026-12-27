@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n3027\n0\n0\n0\n1478\n70\n"
+//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n3027\n0\n0\n0\n1478\n70\n6150817\n"
 // Comptime calls repeated often enough for bs's comptime evaluator to run
 // them from lowered IR instead of the ZIR walker; the results must be the
 // walker's (and upstream's).
@@ -393,6 +393,7 @@ fn main() callconv(.c) noreturn {
     rt.printInt(differ);
     rt.printInt(undone);
     rt.printInt(called_generic);
+    rt.printInt(comptime freshMemory({}));
     rt.exit(0);
 }
 
@@ -422,3 +423,26 @@ fn sumWeights() u32 {
     return total;
 }
 const osr_untaken = sumWeights();
+
+/// Two calls with the same arguments whose results point to comptime memory
+/// through an error union or a union: each call has its own memory.
+const Either = union(enum) { p: *u32, n: u32 };
+fn orError(comptime n: u32) error{A}!*u32 {
+    comptime var x = n;
+    return &x;
+}
+fn orInt(comptime n: u32) Either {
+    comptime var x = n;
+    return .{ .p = &x };
+}
+fn freshMemory(comptime _: void) u32 {
+    const a = orError(5) catch unreachable;
+    a.* += 1;
+    const b = orError(5) catch unreachable;
+    b.* += 10;
+    const c = orInt(7);
+    c.p.* += 1;
+    const d = orInt(7);
+    d.p.* += 10;
+    return a.* * 1_000_000 + b.* * 10_000 + c.p.* * 100 + d.p.*;
+}

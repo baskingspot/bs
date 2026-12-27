@@ -62,6 +62,20 @@ pub fn main() void {
     _ = decl;
 }
 
+// Also as the payload of an error union or a union.
+const in_error_union: error{A}!*u32 = blk: {
+    var x: u32 = 1;
+    break :blk &x;
+};
+const in_union: union(enum) { p: *u32, n: u32 } = blk: {
+    var x: u32 = 1;
+    break :blk .{ .p = &x };
+};
+comptime {
+    _ = &in_error_union;
+    _ = &in_union;
+}
+
 // error
 // comptime_var.zig:6:14: error[comptime-var-escape]: runtime value contains reference to comptime var
 //   | global = &x;
@@ -93,4 +107,10 @@ pub fn main() void {
 //   | return arr[i].*;
 //   note comptime_var.zig:50:15: comptime var pointers are not available at runtime
 //   ref: main comptime_var.zig:55:19 (+3 std frames)
-// 8 errors
+// comptime_var.zig:66:44: error[comptime-var-escape]: global variable contains reference to comptime var
+//   | const in_error_union: error{A}!*u32 = blk: {
+//   ref: comptime comptime_var.zig:75:10
+// comptime_var.zig:70:56: error[comptime-var-escape]: global variable contains reference to comptime var
+//   | const in_union: union(enum) { p: *u32, n: u32 } = blk: {
+//   ref: comptime comptime_var.zig:76:10
+// 10 errors

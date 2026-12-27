@@ -22926,6 +22926,11 @@ fn refersToComptimeAlloc(sema: *Sema, val: Index) bool {
             const o = ip.keyPayload(.opt, val).val;
             return o != .none and sema.refersToComptimeAlloc(o);
         },
+        .error_union => switch (ip.keyPayload(.error_union, val).val) {
+            .payload => |p| sema.refersToComptimeAlloc(p),
+            .err_name => false,
+        },
+        .un => sema.refersToComptimeAlloc(ip.keyPayload(.un, val).val),
         else => false,
     };
 }
