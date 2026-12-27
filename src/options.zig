@@ -404,9 +404,10 @@ const LinkSetting = struct {
             else
                 !opts.link_libc or opts.musl or std.mem.eql(u8, s.value, Glibc.interp(if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64)),
             .@"--image-base" => !executable and !opts.dynamic,
-            // ELF only, and how bs links: no image needs text relocations,
-            // and an executable leaves no name undefined.
-            .@"-z" => macos or (!executable and !opts.dynamic) or for ([_][]const u8{ "relro", "now", "notext", "undefs", "common-page-size=4096" }) |same| {
+            // ELF only, and how bs links: no image needs text relocations or
+            // has a segment that becomes read-only (PT_GNU_RELRO), and an
+            // executable leaves no name undefined.
+            .@"-z" => macos or (!executable and !opts.dynamic) or for ([_][]const u8{ "relro", "norelro", "now", "notext", "undefs", "common-page-size=4096" }) |same| {
                 if (std.mem.eql(u8, s.value, same)) break true;
             } else maxPageSize(s.value) != null or (executable and std.mem.eql(u8, s.value, "defs")),
             // What bs's code needs of its addresses.
@@ -1475,7 +1476,7 @@ test "an option bs has no code for is refused where it would change the output" 
         .{ .args = &.{ "--image-base", "0x400000" }, .command = .build_lib, .refused = false },
         .{ .args = &.{ "--image-base", "0x400000", "-dynamic" }, .command = .build_lib },
         .{ .args = &.{ "-z", "now", "-z", "relro" }, .refused = false },
-        .{ .args = &.{ "-z", "now", "-z", "norelro" } },
+        .{ .args = &.{ "-z", "now", "-z", "norelro" }, .refused = false },
         .{ .args = &.{ "-z", "lazy", "-dynamic" }, .command = .build_lib },
         .{ .args = &.{ "-z", "defs" }, .command = .build_obj, .refused = false },
         .{ .args = &.{ "-z", "lazy" }, .target = &macos, .refused = false },
