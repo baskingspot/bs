@@ -8101,7 +8101,7 @@ const Borrowed = packed struct(u6) {
         const field = if (r.nested) "inner.map" else "map";
         if (r.nested) try w.writeAll("const Inner = struct { pad: [2]u64 = @splat(0), map: Map };\n");
         try w.print("const Parent = struct {{\n    n: u64,\n    pad: [4]u64 = @splat(0),\n    {s},\n    noinline fn keep(self: *Parent, key: *const Key) u64 {{\n", .{if (r.nested) "inner: Inner" else "map: Map"});
-        const map = if (r.direct) try std.fmt.allocPrint(a, "self.{s}", .{field}) else "map";
+        const map = if (r.direct) try a.print("self.{s}", .{field}) else "map";
         if (!r.direct) try w.print("        const map = &self.{s};\n", .{field});
         try w.print("        {s}.add(1);\n", .{map});
         if (r.parent == .field or r.parent == .both) try w.print("        {s}.add(self.n);\n", .{map});
