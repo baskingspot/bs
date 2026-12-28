@@ -58,11 +58,12 @@ const usage =
     \\
 ;
 
-/// Upstream's tools that `zig build` runs itself (`objcopy`, for
+/// Upstream's commands that `zig build` runs itself (`objcopy`, for
 /// `b.addObjCopy`) or build scripts run as `b.graph.zig_exe` (bs under
-/// `bs build`), such as ghostty's `zig ar -M` and winbin's `zig dlltool`:
+/// `bs build`), such as ghostty's `zig ar -M`, winbin's `zig dlltool` and
+/// temporal-sdk-zig's `zig fetch` (owner, 2026-12-28):
 /// bs execs upstream zig with the same arguments (`CSource.forward`).
-const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"}, .{"objcopy"}, .{"objdump"}, .{"dlltool"}, .{"lib"}, .{"rc"}, .{"libc"}, .{"targets"}, .{"ld.lld"}, .{"lld-link"}, .{"wasm-ld"} });
+const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"}, .{"objcopy"}, .{"objdump"}, .{"dlltool"}, .{"lib"}, .{"rc"}, .{"libc"}, .{"targets"}, .{"fetch"}, .{"ld.lld"}, .{"lld-link"}, .{"wasm-ld"} });
 
 pub fn run(init_std: std.process.Init) !void {
     var init = init_std;
@@ -114,7 +115,7 @@ pub fn run(init_std: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try Io.File.stdout().writeStreamingAll(init.io, usage);
         return;
-    } else diag.fatal("unknown command: {s} (`bs help` lists bs's commands; for zig's others, such as init and fetch, run upstream zig)", .{cmd});
+    } else diag.fatal("unknown command: {s} (`bs help` lists bs's commands; for zig's others, such as init, run upstream zig)", .{cmd});
 
     for (args[2..]) |a| {
         if (std.mem.eql(u8, a, "--")) break;

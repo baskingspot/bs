@@ -51,7 +51,8 @@ until then).
   release mode (the root module's decides; owner, 2026-12-25; bs refused
   them for a day, and had its own LLVM step from 2026-12-23 to 2026-12-24),
   any Debug compilation with
-  `-fllvm` (what `.use_llvm = true` becomes; owner, 2026-11-14), and
+  `-fllvm` (what `.use_llvm = true` becomes; owner, 2026-11-14) or
+  `-fsanitize-thread` (owner, 2026-12-28), and
   `-ffuzz` for a target other than x86_64-linux, where bs places no coverage
   points. bs says so: a `note: upstream zig compiles …` on the command line,
   and one `note: upstream zig 0.17.1 compiled N steps: …` after `bs build`.

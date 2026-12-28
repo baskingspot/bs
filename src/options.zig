@@ -110,6 +110,9 @@ pub const Options = struct {
     /// runner inherit, and `builtin.fuzz` reports; other modules have
     /// theirs in `modules`.
     root_fuzz: bool = false,
+    /// `-fsanitize-thread` on any module: upstream zig compiles the program
+    /// (`handOff`), since bs has no ThreadSanitizer.
+    sanitize_thread: bool = false,
     /// The root module's `-O` (Debug or ReleaseSafe), `-ferror-tracing`
     /// and `-fvalgrind`, resolved as upstream's: std and the test runner
     /// inherit them, other modules have theirs in `modules`.
@@ -280,12 +283,13 @@ pub const Options = struct {
     /// Why upstream zig of the same release compiles this rather than bs,
     /// as the flag that asks for it, or null: a release mode (owner,
     /// 2026-12-25), a Debug build with `-fllvm` (owner, 2026-11-14: "any
-    /// step with -fllvm or use_llvm goes to zig"), or coverage points that
-    /// bs does not place.
+    /// step with -fllvm or use_llvm goes to zig"), ThreadSanitizer (owner,
+    /// 2026-12-28), or coverage points that bs does not place.
     pub fn handOff(opts: *const Options) ?[]const u8 {
         if (opts.codegen == .own) return null;
         if (releaseFlag(opts.optimize)) |flag| return flag;
         if (opts.use_llvm == true) return "-fllvm";
+        if (opts.sanitize_thread) return "-fsanitize-thread";
         // Only bs's x86_64-linux code has coverage points; upstream fuzzes
         // on aarch64 in Debug, with LLVM.
         return if (opts.fuzz and opts.bs_target != .x86_64_linux) "-ffuzz" else null;
@@ -372,9 +376,8 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fno-lto"},                    .{"-fno-sanitize-coverage-trace-pc-guard"},
     .{"-fincremental"},               .{"-fno-incremental"},
     .{"--debug-rt"},                  .{"-fno-dll-export-fns"},
-    .{"-fno-sanitize-thread"},        .{"-fno-emit-implib"},
     .{"-fno-emit-llvm-bc"},           .{"-fno-emit-llvm-ir"},
-    .{"-fno-emit-h"},
+    .{"-fno-emit-implib"},            .{"-fno-emit-h"},
 });
 
 /// Ignored options that take a parameter.
@@ -457,7 +460,6 @@ const foreign_extensions: std.StaticStringMap(void) = .initComptime(.{
 /// message.
 const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "-fno-entry", "bs does not build executables without an entry point yet ('-fno-entry')" },
-    .{ "-fsanitize-thread", "bs has no ThreadSanitizer ('-fsanitize-thread'); build this step with upstream zig" },
     .{ "-femit-implib", "bs does not emit import libraries ('-femit-implib')" },
     .{ "-femit-llvm-bc", "bs has no LLVM backend ('-femit-llvm-bc')" },
     .{ "-femit-llvm-ir", "bs has no LLVM backend ('-femit-llvm-ir')" },
@@ -504,6 +506,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // the last one left.
     var fuzz: ?bool = null;
     var root_fuzz: ?bool = null;
+    // So is `-fsanitize-thread`, which one module asks for on behalf of all.
+    var sanitize_thread = false;
     // So are `-O`, `-ferror-tracing`, `-fvalgrind` and `-fstrip`.
     var mode: Mode = .{};
     var root_mode: Mode = .{};
@@ -621,6 +625,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             fuzz = true;
         } else if (std.mem.eql(u8, arg, "-fno-fuzz")) {
             fuzz = false;
+        } else if (std.mem.eql(u8, arg, "-fsanitize-thread") or std.mem.eql(u8, arg, "-fno-sanitize-thread")) {
+            sanitize_thread = arg[2] == 's';
         } else if (std.mem.eql(u8, arg, "-ferror-tracing") or std.mem.eql(u8, arg, "-fno-error-tracing")) {
             mode.error_tracing = arg[2] == 'e';
         } else if (std.mem.eql(u8, arg, "-fvalgrind") or std.mem.eql(u8, arg, "-fno-valgrind")) {
@@ -707,6 +713,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                 }),
             }
             fuzz = null;
+            opts.sanitize_thread = opts.sanitize_thread or sanitize_thread;
+            sanitize_thread = false;
             mode = .{};
             for (c_files.items[c_owned..]) |*f| {
                 f.cc_argv = module_cc;
@@ -1124,6 +1132,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // to upstream zig (`handOff`); this is what `BS_FALLBACK=off` gives.
     if (opts.fuzz and opts.bs_target != .x86_64_linux)
         setUnsupported(&opts, "bs does not instrument code for fuzzing on {s} yet ('-ffuzz'); build this step with upstream zig", arena, .{opts.bs_target.name()});
+    opts.sanitize_thread = opts.sanitize_thread or sanitize_thread;
+    if (opts.sanitize_thread)
+        setUnsupported(&opts, "bs has no ThreadSanitizer ('-fsanitize-thread'); build this step with upstream zig", arena, .{});
     // As upstream's `Compilation.create` resolves `any_sanitize_c`: each
     // module's `-fsanitize-c`, else the root's, else its mode's default.
     const root_sanitize = (root_c_flags orelse CSource.Flags{}).sanitize_c;
@@ -1424,6 +1435,7 @@ test "upstream zig compiles the release modes and what else bs does not" {
     defer arena.deinit();
     const a = arena.allocator();
     const env: std.process.Environ.Map = .init(a);
+    const no_tsan = "bs has no ThreadSanitizer ('-fsanitize-thread'); build this step with upstream zig";
     const Case = struct { args: []const []const u8, backend: std.lang.CompilerBackend = .stage2_x86_64, refused: ?[]const u8 = null, handed: ?[]const u8 = null };
     for ([_]Case{
         .{ .args = &.{"main.zig"} },
@@ -1442,6 +1454,12 @@ test "upstream zig compiles the release modes and what else bs does not" {
         .{ .args = &.{ "main.c", "-Osmall", "-target", "s390x-linux-musl", "-Mroot", "-lc" }, .refused = "bs does not support the target 's390x-linux-musl'; it supports x86_64-linux, aarch64-linux, and aarch64-macos", .handed = "-OReleaseSmall" },
         .{ .args = &.{ "-ffuzz", "-target", "aarch64-linux", "main.zig" }, .backend = .stage2_llvm, .refused = "bs does not instrument code for fuzzing on aarch64-linux yet ('-ffuzz'); build this step with upstream zig", .handed = "-ffuzz" },
         .{ .args = &.{ "-ffuzz", "main.zig" } },
+        // Any module's, the last one given for it, also in a program of C.
+        .{ .args = &.{ "-fsanitize-thread", "main.zig" }, .refused = no_tsan, .handed = "-fsanitize-thread" },
+        .{ .args = &.{ "-fsanitize-thread", "-lc", "-target", "x86_64-linux-gnu", "main.c" }, .refused = no_tsan, .handed = "-fsanitize-thread" },
+        .{ .args = &.{ "-fsanitize-thread", "-fno-sanitize-thread", "main.zig" } },
+        .{ .args = &.{ "--dep", "dep", "-Mroot=main.zig", "-fsanitize-thread", "-Mdep=dep.zig" }, .refused = no_tsan, .handed = "-fsanitize-thread" },
+        .{ .args = &.{ "--dep", "dep", "-fsanitize-thread", "-Mroot=main.zig", "-fno-sanitize-thread", "-Mdep=dep.zig" }, .refused = no_tsan, .handed = "-fsanitize-thread" },
     }) |case| {
         // A case's own target comes later, and wins.
         const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, case.args });

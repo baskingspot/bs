@@ -160,6 +160,8 @@ fn donorOptions(opts: *const options.Options, main_is_std: bool) u64 {
             => {},
             // Such builds do not use the cache (`Job.cacheable`).
             .dump_ir, .pic, .pie, .dynamic, .c_only => {},
+            // Upstream zig compiles it (`Options.handOff`).
+            .sanitize_thread => {},
             // Only the link, C, or what is done with the output.
             .codegen,
             .args,

@@ -43,6 +43,7 @@ expect "compile lib shared debug native cached"
 "$bs" libc | grep -q '^include_dir=' || fail "bs libc names include_dir"
 printf 'LIBRARY k.dll\nEXPORTS\nf\n' > k.def
 "$bs" dlltool -m i386:x86-64 -d k.def -l k.lib && [ -s k.lib ] || fail "bs dlltool writes an import library"
+"$bs" fetch . | grep -q '^hello-' || fail "bs fetch prints the package's hash"
 "$bs" build-exe --show-builtin | grep -q "^pub const output_mode: std.lang.OutputMode = .Exe;" || fail "--show-builtin prints builtin"
 
 # An edit, then the run and test steps: the test runner speaks the build

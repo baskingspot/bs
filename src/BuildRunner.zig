@@ -165,7 +165,7 @@ pub fn startHandoffs(arena: Allocator, io: Io, env: *std.process.Environ.Map, gl
 }
 
 /// After the runner: names the steps that upstream zig compiled (a release
-/// mode, `-fllvm` or `-ffuzz`), each with that flag, so that a user sees which of
+/// mode, `-fllvm`, `-fsanitize-thread` or `-ffuzz`), each with that flag, so that a user sees which of
 /// the build's binaries bs did not make, and removes the directory.
 pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8) void {
     defer Io.Dir.cwd().deleteTree(io, dir_path) catch {}; // ziglint-ignore: Z026 -- a leftover temporary directory is harmless

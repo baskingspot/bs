@@ -65,7 +65,7 @@ bs lint             # style and common mistakes, as .ziglint.zon says
 
 `bs lint` is [ziglint](https://github.com/baskingspot/ziglint), built in: it takes ziglint's options and reads the project's `.ziglint.zon`.
 
-`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. A release mode such as `-OReleaseFast` goes to upstream `zig`, and so does `-fllvm`, which `.use_llvm = true` in a `build.zig` becomes. bs names what `zig` compiled. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
+`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. A release mode such as `-OReleaseFast` goes to upstream `zig`, and so do `-fsanitize-thread` and `-fllvm`, which `.use_llvm = true` in a `build.zig` becomes. bs names what `zig` compiled. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
 
 ## Work on it
 

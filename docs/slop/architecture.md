@@ -6923,6 +6923,8 @@ musl statically, as upstream does.
 - **A Debug build with `-fllvm`,** which `.use_llvm = true` becomes, after
   the last of `-fllvm` and `-fno-llvm`. Owner, 2026-11-14: "The rule is
   simple: any step with -fllvm or use_llvm goes to zig".
+- **`-fsanitize-thread`** on any module, as bs has no ThreadSanitizer
+  (owner, 2026-12-28).
 - **`-ffuzz`** for a target other than x86_64-linux, where bs places no
   coverage points.
 

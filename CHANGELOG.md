@@ -64,6 +64,8 @@ Changes a user of bs notices, newest first, in the
 - An inline function can return from a comptime expression after a runtime return, as in `const v = x orelse return 1; const w = comptime y orelse return 2;`. bs said that it does not support this. The return happens when the code around it runs, also in a branch of a runtime `if`, where bs always took it. zig 0.17.1 always takes it, and drops the runtime code before it.
 - A struct passed by value through a local pointer to it, as in `const map = &self.map; map.contains(key.view())`, is no longer read from a wrong address. When something else in the function also read `self`, bs could reuse its register for another argument before it copied the struct, and the program crashed.
 - `bs build` of a project whose outputs pass the 4 GB limit of the local cache no longer deletes a program that a later step of the same build runs. The step failed with `checking cache failed: file_open FileNotFound`. An output stays for an hour after its last use, so the cache of such a project can pass the limit meanwhile.
+- bs hands a compilation with `-fsanitize-thread`, which `.sanitize_thread = true` in a `build.zig` becomes, to upstream zig, as it does release builds. bs refused it.
+- `bs fetch` runs upstream zig's, so that a build script that calls `b.graph.zig_exe` with `fetch` works.
 
 ## [0.2.3] - 2026-12-26
 
