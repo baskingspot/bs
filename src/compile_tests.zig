@@ -35,6 +35,7 @@ const Program = struct {
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
     output: core.Builtin.OutputMode = .Exe,
+    accept_fails: bool = false,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
@@ -76,6 +77,7 @@ fn build(arena: Allocator, program: Program) !Built {
         },
         .target = target,
         .output = program.output,
+        .accept_fails = program.accept_fails,
         .inputs = program.inputs,
     });
     const read_again = files.reopened.load(.monotonic);
@@ -842,6 +844,7 @@ fn observe(arena: Allocator, target: std.Target.Query, list: []const pass_progra
         .root = main_file,
         .files = &.{.{ .path = main_file, .bytes = source.written() }},
         .target = target,
+        .accept_fails = true,
     });
     const image = built.image orelse {
         if (!quiet) print("{s}\n", .{built.errors});

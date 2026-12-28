@@ -55,7 +55,9 @@ const Zcu = @import("Zcu.zig");
 /// and `s` or `n` for strip. ('=' is in no module's name.)
 /// Atoms inlined other than by default (`inlining`) get entries of their
 /// own too, as `+inline<budget>` and `s` for the safe variant, and
-/// atoms with every check kept (`BS_PROVE=off`) as `+noprove`, and
+/// atoms with every check kept (`BS_PROVE=off`) as `+noprove`, those of
+/// builds that accept checks that always fail (`BS_FAILS=off`), which a
+/// build that rejects them must not reuse, as `+nofails`, and
 /// without memory forwarding (`BS_FORWARD=off`) as `+noforward`. A CPU
 /// other than the target's default (`-mcpu`), which changes builtin and the code
 /// generated for every function, follows the target as `@<model>` and its
@@ -92,7 +94,8 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
     if (opts.no_builtin) try s.appendSlice(arena, "=nobuiltin");
     for (opts.modules) |m| if (m.no_builtin.? != opts.no_builtin) try s.print(arena, "={s}:{s}", .{ m.name, if (m.no_builtin.?) "nobuiltin" else "builtin" });
     if (inl.budget != inline_ir.budget or inl.safe) try s.print(arena, "+inline{d}{s}", .{ inl.budget, if (inl.safe) "s" else "" });
-    if (!proving(env)) try s.appendSlice(arena, "+noprove");
+    if (!proving(env, "BS_PROVE")) try s.appendSlice(arena, "+noprove");
+    if (!proving(env, "BS_FAILS")) try s.appendSlice(arena, "+nofails");
     if (!forwarding(env)) try s.appendSlice(arena, "+noforward");
     return s.items;
 }
@@ -213,13 +216,14 @@ fn sharesBuiltin(opts: *const options.Options, m: Frontend.ModuleArg) bool {
     return m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind and m.strip.? == opts.strip;
 }
 
-/// Whether checks that facts prove are removed (docs/slop/architecture.md,
-/// "Proving checks"): `BS_PROVE=off` keeps them all.
-fn proving(env: *const std.process.Environ.Map) bool {
-    const v = env.get("BS_PROVE") orelse return true;
+/// Whether environment variable `name` leaves a part of "Proving checks"
+/// (docs/slop/architecture.md) on: `BS_PROVE=off` keeps every check, and
+/// `BS_FAILS=off` lets code compile whose checks always fail.
+fn proving(env: *const std.process.Environ.Map, name: []const u8) bool {
+    const v = env.get(name) orelse return true;
     if (std.mem.eql(u8, v, "off")) return false;
     if (std.mem.eql(u8, v, "on")) return true;
-    diag.fatal("invalid BS_PROVE '{s}': expected 'on' or 'off'", .{v});
+    diag.fatal("invalid {s} '{s}': expected 'on' or 'off'", .{ name, v });
 }
 
 /// Whether copies and loads are forwarded through memory
@@ -1246,7 +1250,8 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     emit.strip = opts.strip;
     emit.entry_name = opts.entry;
     emit.fuzz = opts.fuzz;
-    emit.prove_on = proving(job.environ_map);
+    emit.prove_on = proving(job.environ_map, "BS_PROVE");
+    emit.fails_on = proving(job.environ_map, "BS_FAILS");
     emit.forward_on = forwarding(job.environ_map);
     // Executables and shared libraries link glibc: an object or a static
     // library with -lc is an ordinary one, as upstream's.

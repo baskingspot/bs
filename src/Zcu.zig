@@ -954,18 +954,19 @@ pub fn diagnostics(zcu: *const Zcu, arena: Allocator, paths: diag.Paths) ![]diag
         fn lessThan(z: *const Zcu, a: ErrorMsg, b: ErrorMsg) bool {
             if (a.file != b.file) return std.mem.order(u8, z.file(a.file).display_path, z.file(b.file).display_path) == .lt;
             if (a.span.main != b.span.main) return a.span.main < b.span.main;
+            if (a.notes.len != b.notes.len) return a.notes.len < b.notes.len;
             return std.mem.order(u8, a.msg, b.msg) == .lt;
         }
     }.lessThan);
-    for (errors, 0..) |e, k| {
+    var kept: ?ErrorMsg = null;
+    for (errors) |e| {
         // Once each: the backend reports an error in inline assembly in
         // every function the inliner copied it into. Sema's repeats (one
         // per vector element or operand) stay, as upstream reports them.
-        if (k != 0 and e.codegen) {
-            const p = errors[k - 1];
-            if (p.codegen and p.file == e.file and p.embed == e.embed and std.meta.eql(p.span, e.span) and p.code == e.code and
-                p.notes.len == 0 and e.notes.len == 0 and std.mem.eql(u8, p.msg, e.msg)) continue;
-        }
+        // A check that always fails does so in each copy of its function.
+        if (kept) |p| if (e.codegen and p.codegen and p.file == e.file and p.embed == e.embed and std.meta.eql(p.span, e.span) and p.code == e.code and p.notes.len == 0 and
+            (e.code == .@"always-fails" or (e.notes.len == 0 and std.mem.eql(u8, p.msg, e.msg)))) continue;
+        kept = e;
         var notes: std.ArrayList(diag.Note) = try .initCapacity(arena, e.notes.len + 1);
         for (e.notes) |en| notes.appendAssumeCapacity(.{ .loc = if (en.no_loc) null else try zcu.diagLocIn(arena, paths, en.file, en.embed, en.span), .msg = en.msg, .count = en.count, .call = en.call, .decl = en.decl });
         var raw_fix = e.fix;

@@ -22,6 +22,7 @@ const cache = @import("cache.zig");
 const CodeGenA64 = @import("codegen/aarch64/CodeGen.zig");
 const deadblock = @import("codegen/deadblock.zig");
 const Dispatch = @import("codegen/Dispatch.zig");
+const fails = @import("codegen/fails.zig");
 const forward = @import("codegen/forward.zig");
 const global_asm = @import("codegen/global_asm.zig");
 const inline_ir = @import("codegen/inline.zig");
@@ -299,6 +300,8 @@ forward_scratch: std.ArrayList(u32),
 /// Whether `prove.run` removes the checks it proves (`BS_PROVE=off`
 /// turns it off, to compare a program's behavior with and without).
 prove_on: bool,
+/// Whether a check that always fails is an error (`BS_FAILS=off` accepts it).
+fails_on: bool,
 /// Whether `forward.run` forwards copies and loads (`BS_FORWARD=off`
 /// turns it off, to compare a program's behavior with and without).
 forward_on: bool,
@@ -726,7 +729,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .data_seen = .{ .navs = .empty, .constants = .empty }, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .check = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .max_page_size = null, .header_pad = .default, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .extern_data = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .data_seen = .{ .navs = .empty, .constants = .empty }, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .check = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .max_page_size = null, .header_pad = .default, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .extern_data = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .fails_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -820,6 +823,7 @@ pub fn startPool(emit: *Emit, fuzz: ?u64, late: bool) !void {
         w.own_mem = emit.own_mem;
         w.fuzz = emit.fuzz;
         w.prove_on = emit.prove_on;
+        w.fails_on = emit.fails_on;
         w.forward_on = emit.forward_on;
         w.pic = emit.pic;
         w.shared = emit.shared;
@@ -1542,6 +1546,7 @@ fn generateFunction(emit: *Emit, ir: *const Ir) Allocator.Error!void {
     const t1 = Io.Timestamp.now(io, .awake);
     emit.codegen_stats.forward_ns += @intCast(t0.durationTo(t1).nanoseconds);
     const st: prove.Stats = if (!emit.prove_on) .{} else try prove.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.prove_scratch, emit.fuzz);
+    if (emit.prove_on and emit.fails_on and emit.prove_scratch.fails.items.len != 0) try fails.report(emit, ir, emit.prove_scratch.fails.items);
     // A block whose value only a check read loses it when prove decides the check.
     if (st.proven_other != 0) _ = try deadblock.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.deadblock_scratch);
     emit.codegen_stats.prove_ns += @intCast(t1.durationTo(.now(io, .awake)).nanoseconds);
@@ -1661,6 +1666,7 @@ fn mergeOut(emit: *Emit, w: *const Emit, out: Out) Allocator.Error!void {
     for (w.codegen_errors.items[out.start.errors..out.end.errors]) |e| {
         var copy = e;
         copy.msg = try zcu.arena.allocator().dupe(u8, e.msg);
+        copy.notes = try zcu.arena.allocator().dupe(Zcu.ErrorMsg.Note, e.notes);
         try zcu.errors.append(zcu.gpa, copy);
     }
     if (out.failed) emit.failed = true;
@@ -1745,6 +1751,11 @@ pub fn addError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, comptime f
     return emit.appendError(.{ .file = file_index, .span = span, .msg = undefined }, fmt, args);
 }
 
+/// Reports a check that fails whenever it runs (`codegen/fails.zig`).
+pub fn failError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, notes: []const Zcu.ErrorMsg.Note, comptime fmt: []const u8, args: anytype) !void {
+    return emit.appendError(.{ .file = file_index, .span = span, .msg = undefined, .code = .@"always-fails", .notes = notes, .unit = emit.owner.unit }, fmt, args);
+}
+
 /// Reports an error of the link, which is at no place in the source, or at
 /// the `extern` declaration of `symbol` if the user's files have one.
 pub fn linkError(emit: *Emit, symbol: ?[]const u8, comptime fmt: []const u8, args: anytype) !void {
@@ -1769,7 +1780,7 @@ fn appendError(emit: *Emit, err: Zcu.ErrorMsg, comptime fmt: []const u8, args: a
     const arena = if (emit.is_worker) emit.allocator() else zcu.arena.allocator();
     var e = err;
     e.msg = try arena.print(fmt, args);
-    e.code = comptime Diag.formatCode(fmt);
+    if (e.code == .unclassified) e.code = comptime Diag.formatCode(fmt);
     e.codegen = true;
     if (e.symbol) |name| e.symbol = try arena.dupe(u8, name);
     if (emit.is_worker) try emit.codegen_errors.append(emit.gpa, e) else try zcu.errors.append(zcu.gpa, e);
@@ -1788,6 +1799,7 @@ pub fn benchCodegen(emit: *Emit, runs: u32) !void {
         defer e.deinit();
         e.fuzz = emit.fuzz;
         e.prove_on = emit.prove_on;
+        e.fails_on = false;
         e.forward_on = emit.forward_on;
         for (irs.items) |*ir| try e.generateFunction(ir);
         const s = e.codegen_stats;

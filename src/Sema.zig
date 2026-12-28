@@ -25842,6 +25842,9 @@ const ProvePrograms = struct {
     /// Checks never seen to fail, and those of them proven.
     safe: usize = 0,
     proven: usize = 0,
+    /// Checks never seen to pass, and those of them `prove` says always fail.
+    doomed: usize = 0,
+    reported: usize = 0,
     seen: usize = 0,
     wrong: usize = 0,
 
@@ -25879,17 +25882,22 @@ const ProvePrograms = struct {
         // A check Sema decided itself is not there to begin with.
         var before: [prove_programs.max_sites]bool = @splat(false);
         var left = before;
+        var fails = before;
         var line: u32 = 0;
-        remaining(ir, ir.mainBody(), &line, sites, &before);
+        remaining(ir, ir.mainBody(), &line, sites, null, &before);
         if (self.forwards) _ = try forward.run(testing.allocator, &z.ip, ir, &self.words);
         _ = try prove.run(testing.allocator, &z.ip, ir, &self.scratch, false);
-        remaining(ir, ir.mainBody(), &line, sites, &left);
+        remaining(ir, ir.mainBody(), &line, sites, null, &left);
+        remaining(ir, ir.mainBody(), &line, sites, self.scratch.fails.items, &fails);
         var failed: [prove_programs.max_sites]bool = undefined;
-        prove_programs.run(&self.programs[k], &failed);
+        var passed: [prove_programs.max_sites]bool = undefined;
+        prove_programs.run(&self.programs[k], &failed, &passed);
         for (sites, 0..) |site, i| {
             if (!before[i]) continue;
             const bad: ?[]const u8 = if (failed[i] and !left[i])
                 "fails for some input, but prove removed it"
+            else if (passed[i] and fails[i])
+                "passes for some input, but prove says it always fails"
             else if (site.want == .gone and left[i])
                 "should go"
             else if (site.want == .kept and !left[i])
@@ -25908,28 +25916,32 @@ const ProvePrograms = struct {
             }
             self.safe += @intFromBool(!failed[i]);
             self.proven += @intFromBool(!left[i]);
+            self.doomed += @intFromBool(failed[i] and !passed[i]);
+            self.reported += @intFromBool(fails[i]);
         }
     }
 
-    /// Sets in `left` the sites whose check still branches.
-    fn remaining(ir: *const Ir, insts: []const Ir.Inst.Index, line: *u32, sites: []const prove_programs.Site, left: *[prove_programs.max_sites]bool) void {
+    /// Sets in `left` the sites whose check still branches, or is in `only`.
+    fn remaining(ir: *const Ir, insts: []const Ir.Inst.Index, line: *u32, sites: []const prove_programs.Site, only: ?[]const prove.Fail, left: *[prove_programs.max_sites]bool) void {
         for (insts) |inst| {
             const data = ir.instructions.items(.data)[@backingInt(inst)];
             switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
                 .dbg_stmt => line.* = data.dbg_stmt.line,
                 .block, .loop => {
                     const x = ir.extraData(Ir.Block, data.ty_pl.payload);
-                    remaining(ir, ir.bodySlice(x.end, x.data.body_len), line, sites, left);
+                    remaining(ir, ir.bodySlice(x.end, x.data.body_len), line, sites, only, left);
                 },
                 .cond_br => {
                     const x = ir.extraData(Ir.CondBr, data.pl_op.payload);
                     const then_body = ir.bodySlice(x.end, x.data.then_body_len);
                     const else_body = ir.bodySlice(x.end + then_body.len, x.data.else_body_len);
-                    if (data.pl_op.operand.toIndex() != null and (cold(ir, then_body) or cold(ir, else_body))) for (sites, 0..) |site, i| {
+                    if (data.pl_op.operand.toIndex() != null and (cold(ir, then_body) or cold(ir, else_body)) and (only == null or for (only.?) |f| {
+                        if (f.inst == inst) break true;
+                    } else false)) for (sites, 0..) |site, i| {
                         if (site.line == line.*) left[i] = true;
                     };
-                    remaining(ir, then_body, line, sites, left);
-                    remaining(ir, else_body, line, sites, left);
+                    remaining(ir, then_body, line, sites, only, left);
+                    remaining(ir, else_body, line, sites, only, left);
                 },
                 else => {},
             }
@@ -25962,6 +25974,7 @@ test "prove: random programs' checks agree with running them" {
     const r: ProvePrograms = try .check(programs, true);
     // Enough are proven that a wrong rule would show.
     try testing.expect(r.proven * 3 > r.safe);
+    try testing.expect(r.reported * 4 > r.doomed);
 }
 
 test "prove: an empty range or a field compared with a tag does not crash it" {

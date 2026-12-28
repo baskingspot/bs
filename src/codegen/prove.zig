@@ -121,8 +121,8 @@ pub const Scratch = struct {
     /// Per instruction the scan reached: how many it had reached with it,
     /// else 0.
     place: std.ArrayList(u32) = .empty,
-    /// The steps the scan counted, for the ends of branches (`Path`).
-    paths: std.ArrayList(Path) = .empty,
+    /// The steps the scan counted, for the ends of branches (`Steps`).
+    paths: std.ArrayList(Steps) = .empty,
     /// Per instruction: how many were walked before it (`Walker.seq`).
     order: std.ArrayList(u32) = .empty,
     /// What open blocks' exits have in common so far (`Exit.joins`), and
@@ -136,8 +136,14 @@ pub const Scratch = struct {
     places: std.AutoHashMapUnmanaged(Step, u32) = .empty,
     /// Per alloc stored once: the instruction that stores to it.
     init_store: std.ArrayList(u32) = .empty,
+    /// The checks that fail whenever they run (`Walker.failing`).
+    fails: std.ArrayList(Fail) = .empty,
+    /// `Walker.path` at the start of each open inlined call.
+    frames: std.ArrayList(Path) = .empty,
 
     pub fn deinit(s: *Scratch, gpa: Allocator) void {
+        s.fails.deinit(gpa);
+        s.frames.deinit(gpa);
         s.locs.deinit(gpa);
         s.places.deinit(gpa);
         s.init_store.deinit(gpa);
@@ -177,6 +183,19 @@ pub const Scratch = struct {
         s.* = undefined;
     }
 };
+
+/// A check that fails whenever it runs: its `cond_br`, and what is known
+/// of the first two integers its handler gets (an index and a length).
+/// `branched`: a branch of the function chose the path to it, so in one of
+/// several copies of its code (an unrolled loop's) it need not run.
+pub const Fail = struct { inst: Inst.Index, args: [2]?i128, branched: bool };
+
+/// How the walk came to a point: `straight` from the function's start,
+/// through a `branch`, or through one in code that is a `copy` for one
+/// caller: an inlined call, or an instance of a generic function. Such a
+/// branch may be there for other callers, so what follows it need not run
+/// in this copy, even if the facts do not show that.
+const Path = enum(u2) { straight, branch, copy };
 
 /// `constant`: a `*const` alloc stored at most once (`stored_once` while
 /// `classify` counts). `field`: a field pointer that stands for a place
@@ -354,6 +373,10 @@ const Exit = struct {
     clock: u32 = 0,
     seq: u32 = 0,
     closed: bool = false,
+    /// Whether a path that may run leaves the block by a `br` to it, and
+    /// whether one leaves it for a place after it.
+    live: bool = false,
+    escaped: bool = false,
 };
 
 /// At most, or at least, `x + k`.
@@ -581,7 +604,7 @@ const LoopVar = struct {
 
 /// A change of `LoopVar.total` in the scan: of variable `v` of loop
 /// `loop`, from `old`, and to `new` at the end of the branch it is in.
-const Path = struct { loop: u32, v: u8, old: u64, new: u64 = 0 };
+const Steps = struct { loop: u32, v: u8, old: u64, new: u64 = 0 };
 
 /// `gcd(a, b)`, with 0 standing for no value.
 fn gcd0(a: u64, b: u64) u64 {
@@ -605,12 +628,14 @@ const Offset = struct { x: Term, c: u64, bits: u16 };
 /// `fuzz`: under `-ffuzz`, branches the user wrote are coverage points
 /// and stay.
 pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fuzz: bool) Allocator.Error!Stats {
+    scratch.fails.clearRetainingCapacity();
     // No branch, no check.
     if (std.mem.findScalar(Inst.Tag, ir.instructions.items(.tag), .cond_br) == null) return .{};
     const n = ir.instructions.len;
     try scratch.kind.resize(gpa, n);
     try scratch.version.resize(gpa, n);
     try scratch.value.resize(gpa, n);
+    scratch.frames.clearRetainingCapacity();
     scratch.facts.clearRetainingCapacity();
     scratch.exits.clearRetainingCapacity();
     scratch.results.clearRetainingCapacity();
@@ -647,7 +672,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fu
     try scratch.place.resize(gpa, n);
     @memset(scratch.place.items, 0);
     classify(ip, ir, scratch.kind.items, scratch.init_store.items);
-    var w: Walker = .{ .gpa = gpa, .ip = ip, .ir = ir, .s = scratch, .fuzz = fuzz };
+    var w: Walker = .{ .gpa = gpa, .ip = ip, .ir = ir, .s = scratch, .fuzz = fuzz, .instance = ip.keyPayload(.func, ir.func).generic_owner != .none };
     try w.body(ir.mainBody());
     return w.stats;
 }
@@ -835,6 +860,11 @@ const Walker = struct {
     /// another pointer than its root, and those on any path walked.
     writes: Writes = .{},
     writes_any: Writes = .{},
+    /// Whether the facts show that no input reaches this point.
+    dead: bool = false,
+    path: Path = .straight,
+    /// Whether the function is an instance of a generic one.
+    instance: bool = false,
 
     fn tick(w: *Walker) u32 {
         w.clock += 1;
@@ -895,7 +925,47 @@ const Walker = struct {
     }
 
     fn body(w: *Walker, insts: []const Inst.Index) Allocator.Error!void {
+        const frames = w.s.frames.items.len;
         for (insts) |inst| try w.instruction(inst);
+        // A body that does not return leaves its inlined calls open.
+        w.closeFrames(frames);
+    }
+
+    fn closeFrames(w: *Walker, n: usize) void {
+        if (w.s.frames.items.len <= n) return;
+        w.path = w.s.frames.items[n];
+        w.s.frames.shrinkRetainingCapacity(n);
+    }
+
+    /// A branch that is not a check.
+    fn guard(w: *Walker) void {
+        if (w.instance or w.s.frames.items.len != 0) w.path = .copy else if (w.path == .straight) w.path = .branch;
+    }
+
+    /// Paths leave the open blocks from `n` on for code after them.
+    fn escape(w: *Walker, n: usize) void {
+        if (!w.dead) for (w.s.exits.items[n..]) |*e| {
+            e.escaped = true;
+        };
+    }
+
+    /// Notes check `inst`, which the facts decide toward its failing side
+    /// `cold`, unless this copy of it may never run.
+    fn failing(w: *Walker, inst: Inst.Index, cold: []const Inst.Index) Allocator.Error!void {
+        if (w.dead or w.path == .copy or !isPanic(w.ir, cold)) return;
+        var f: Fail = .{ .inst = inst, .args = @splat(null), .branched = w.path == .branch };
+        for (cold) |i| if (w.ir.instructions.items(.tag)[@backingInt(i)] == .call) {
+            const x = w.ir.extraData(Ir.Call, w.ir.instructions.items(.data)[@backingInt(i)].pl_op.payload);
+            const args = w.ir.refSlice(x.end, x.data.args_len);
+            var n: usize = 0;
+            for (args) |a| if (w.intInfo(a)) |info| {
+                if (n == f.args.len) break;
+                const b = w.range(w.term(a), info);
+                if (b.lo == b.hi) f.args[n] = b.lo;
+                n += 1;
+            };
+        };
+        try w.s.fails.append(w.gpa, f);
     }
 
     /// Forgets the values of the variables stored since `from` in
@@ -1014,8 +1084,12 @@ const Walker = struct {
                     .seq = w.seq,
                     .writes = w.writes,
                 });
+                const path = w.path;
                 try w.body(insts);
                 const exit = s.exits.pop().?;
+                w.dead = !exit.live and insts.len != 0 and ir.typeOfIndex(insts[insts.len - 1], w.ip) == .noreturn_type;
+                w.path = path;
+                if (exit.escaped) w.guard();
                 s.facts.shrinkRetainingCapacity(depth);
                 // A block exited by one `br` has its value. (A walk of it
                 // under other assumptions may have left another.)
@@ -1120,6 +1194,7 @@ const Walker = struct {
             // hold for the variable's value here, the next iteration's
             // start (`repeatHolds`).
             .repeat => {
+                w.escape(0);
                 var spec = w.spec;
                 while (spec) |sp| : (spec = sp.outer) if (sp.loop == data.repeat.loop_inst) {
                     for (s.cands.items[sp.first..][0..sp.n], 0..) |g, k| if (!w.repeatHolds(g)) {
@@ -1127,7 +1202,16 @@ const Walker = struct {
                     };
                 };
             },
+            .ret => w.escape(0),
             .br => {
+                var k = s.exits.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    if (s.exits.items[k].block != data.br.block_inst) continue;
+                    if (!w.dead) s.exits.items[k].live = true;
+                    w.escape(k + 1);
+                    break;
+                }
                 try w.exitTo(data.br.block_inst, data.br.operand);
                 try w.result(data.br.block_inst, data.br.operand);
             },
@@ -1150,7 +1234,10 @@ const Walker = struct {
                 // A failing side that can break out leads to code after this,
                 // where the value may have wrapped.
                 const op = if (check and isPanic(ir, if (then_cold) then_body else else_body)) w.checkedOp(cond, then_cold, fresh) else null;
-                if (check) if (w.decide(cond)) |c| if (!isCold(ir, if (c) then_body else else_body)) {
+                const known = w.decide(cond);
+                const fails = check and if (known) |c| isCold(ir, if (c) then_body else else_body) and !isCold(ir, if (c) else_body else then_body) else false;
+                if (fails) try w.failing(inst, if (known.?) then_body else else_body);
+                if (check) if (known) |c| if (!fails and !isCold(ir, if (c) then_body else else_body)) {
                     // The check passes (never decided toward its failure).
                     w.stats.proven += 1;
                     switch (ir.instructions.items(.tag)[@backingInt(cond.toIndex().?)]) {
@@ -1184,8 +1271,12 @@ const Walker = struct {
                 const nlen = s.numbers.log.items.len;
                 // Not in the failing side, which reads the wrapped value.
                 if (op) |o| s.exact.setValue(o, !then_cold);
+                const dead = w.dead;
+                if (!check) w.guard();
+                w.dead = dead or known == false;
                 try w.assume(cond, true);
                 try w.side(then_body);
+                w.dead = dead or known == true;
                 if (op) |o| s.exact.setValue(o, then_cold);
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
@@ -1214,6 +1305,8 @@ const Walker = struct {
                 const clock = w.clock;
                 const log = s.vlog.items.len;
                 const nlen = s.numbers.log.items.len;
+                const dead = w.dead;
+                w.guard();
                 const op = data.pl_op.operand;
                 // A switch on an undefined value decides nothing.
                 const info = if (w.isUndef(op)) null else w.intInfo(op);
@@ -1228,6 +1321,7 @@ const Walker = struct {
                             try s.facts.append(w.gpa, fact(.cmp_lte, t, r[1], i));
                         }
                     };
+                    w.dead = dead or if (info) |i| w.empty(t, i) else false;
                     try w.side(c.body);
                     s.facts.shrinkRetainingCapacity(depth);
                     w.dropNumbers(nlen);
@@ -1253,16 +1347,25 @@ const Walker = struct {
                         }
                     }
                 }
+                w.dead = dead or if (info) |i| w.empty(t, i) else false;
                 try w.side(it.elseBody());
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
                 w.mergeMem(clock);
                 try w.merge(from);
             },
+            .dbg_inline_begin => try s.frames.append(w.gpa, w.path),
+            .dbg_inline_end => w.closeFrames(s.frames.items.len -| 1),
             // Writes through a pointer: into one place, or anywhere.
             .set_union_tag, .optional_payload_ptr_set, .errunion_payload_ptr_set => |tag| try w.write(if (tag == .set_union_tag) data.bin_op.lhs else data.ty_op.operand, .none),
             else => |tag| if (writesMemory(tag)) w.changeMem() else try w.number(inst, tag, data),
         }
+    }
+
+    /// Whether the facts leave `t` no value.
+    fn empty(w: *const Walker, t: Term, info: Type.IntInfo) bool {
+        const b = w.range(t, info);
+        return b.lo > b.hi;
     }
 
     /// The least and the largest value of a switch's case, if all are
@@ -3014,6 +3117,9 @@ const Walker = struct {
         const log = s.vlog.items.len;
         const nlen = s.numbers.log.items.len;
         const writes = w.writes;
+        const fails = s.fails.items.len;
+        const dead = w.dead;
+        const path = w.path;
         // A candidate with no offset is a fact, which every rule reads.
         for (s.cands.items[first..]) |g| switch (g.kind) {
             .upper => if (g.c == 0) try s.facts.append(gpa, .{ .op = g.op, .signed = false, .bits = g.bits, .a = g.base, .b = g.y }),
@@ -3046,6 +3152,9 @@ const Walker = struct {
         }
         s.undo.shrinkRetainingCapacity(undo);
         w.stats = stats;
+        s.fails.shrinkRetainingCapacity(fails);
+        w.dead = dead;
+        w.path = path;
         s.facts.shrinkRetainingCapacity(depth);
         // Blocks push and pop their exits in balance.
         @memcpy(s.exits.items, s.saved_exits.items[saved..]);
@@ -3618,6 +3727,7 @@ const Walker = struct {
                             w.checked_op = op;
                             return !true_if_ovf;
                         }
+                        if (w.overflows(op)) return true_if_ovf;
                         const r = w.proves(fact(tag, w.term(lhs), w.term(rhs), info), info) orelse return null;
                         if (r != true_if_ovf) w.checked_op = op;
                         return r;
@@ -3670,6 +3780,24 @@ const Walker = struct {
         const b = w.proves(.{ .op = .eq, .signed = false, .bits = 1, .a = c, .b = .konst(1) }, .{ .signedness = .unsigned, .bits = 1 });
         w.checked_op = null;
         return b;
+    }
+
+    /// Whether addition or subtraction `op` overflows whatever its operands
+    /// are within their bounds.
+    fn overflows(w: *const Walker, op: Inst.Index) bool {
+        const ir = w.ir;
+        const tag = ir.instructions.items(.tag)[@backingInt(op)];
+        if (tag != .add_with_overflow and tag != .sub_with_overflow) return false;
+        const bin = ir.extraData(Ir.Bin, ir.instructions.items(.data)[@backingInt(op)].ty_pl.payload).data;
+        const info = w.intInfo(bin.lhs) orelse return false;
+        if (w.isUndef(bin.lhs) or w.isUndef(bin.rhs)) return false;
+        const a = w.range(w.term(bin.lhs), info);
+        const b = w.range(w.term(bin.rhs), info);
+        // The facts contradict: this never runs.
+        if (a.lo > a.hi or b.lo > b.hi) return false;
+        const lim = limits(info);
+        const add = tag == .add_with_overflow;
+        return (if (add) a.lo + b.lo else a.lo - b.hi) > lim.hi or (if (add) a.hi + b.hi else a.hi - b.lo) < lim.lo;
     }
 
     /// Whether overflow operation `op` provably does not overflow.

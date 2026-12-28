@@ -7,6 +7,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Added
 
+- Code that is certain to panic if it runs is a compile error, as in `if (i >= s.len) return s[i];`: `error[always-fails]: this index is always out of bounds`. It covers the safety checks and `assert`s that bs can decide from the code around them, in the program's own files. zig compiles such a program. `BS_FAILS=off` in the environment does too, for programs that panic on purpose.
 - `bs new <path>` creates a small project: a module, a program that uses it, an example test and a random-input test on [testingx](https://github.com/baskingspot/testingx) 0.7.0, an `AGENTS.md`, and the `zig-017` and `design-for-verification` skills.
 - `bs lint` checks a project with [ziglint](https://github.com/baskingspot/ziglint) 0.13.2, which is built into bs. It takes ziglint's options, such as `--fix` and `--explain Z024`, and reads the project's `.ziglint.zon`.
 

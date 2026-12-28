@@ -58,6 +58,8 @@ pub const Code = enum(u16) {
     @"bad-init",
 
     // Sema, the linker and the backends (`formatCode`).
+    /// A safety check that fails whenever it runs (`codegen/fails.zig`).
+    @"always-fails",
     unsupported,
     @"not-pub",
     @"no-member",

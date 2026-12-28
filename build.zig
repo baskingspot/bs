@@ -813,6 +813,8 @@ fn addPrograms(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step
     if (set != .static) compile.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
     // Nothing builds it again but after an edit of a program.
     compile.setEnvironmentVariable("BS_CACHE", "off");
+    // Many of the programs panic on purpose.
+    compile.setEnvironmentVariable("BS_FAILS", "off");
     compile.addArg("build-exe");
     compile.addArgs(switch (set) {
         .static => &.{ "-mcpu", "baseline" },

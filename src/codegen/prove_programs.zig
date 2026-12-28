@@ -412,9 +412,11 @@ pub const prelude =
 const wide_inputs = [16]i128{ 0, 1, 2, 3, 4, 5, 6, 7, 1 << 63, (1 << 63) - 1, (1 << 63) - 2, (1 << 63) + 1, (1 << 64) - 1, (1 << 64) - 2, (1 << 64) - 3, 1 << 32 };
 
 /// Runs `p` on every input of a wide enough sample, and sets in `failed`
-/// the checks that fail for one, by site.
-pub fn run(p: *const Program, failed: *[max_sites]bool) void {
+/// the checks that fail for one, and in `passed` those that pass for one,
+/// by site.
+pub fn run(p: *const Program, failed: *[max_sites]bool, passed: *[max_sites]bool) void {
     failed.* = @splat(false);
+    passed.* = @splat(false);
     var n: [4]usize = @splat(1);
     for (n[0..p.inputs], p.types[0..p.inputs]) |*x, t| x.* = @as(usize, 1) << @min(t.bits, 4);
     // Programs of more inputs do without most lengths and coins.
@@ -423,7 +425,7 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
     for (0..n[0] * n[1] * n[2] * n[3]) |k| for (lens) |len| {
         var read_len = false;
         for (all_coins) |coins| {
-            var r: Run = .{ .p = p, .failed = failed, .vars = undefined, .len = len, .coins = coins };
+            var r: Run = .{ .p = p, .failed = failed, .passed = passed, .vars = undefined, .len = len, .coins = coins };
             var rest = k;
             for (&r.vars, n, p.types) |*v, of, t| {
                 v.* = t.wrap(if (t.bits == 64) wide_inputs[rest % of] else @intCast(rest % of));
@@ -443,6 +445,7 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
 const Run = struct {
     p: *const Program,
     failed: *[max_sites]bool,
+    passed: *[max_sites]bool,
     vars: [4]i128,
     len: i128,
     coins: u8,
@@ -569,7 +572,10 @@ const Run = struct {
     }
 
     fn check(r: *Run, ok: bool, site: usize) Exit {
-        if (ok) return .next;
+        if (ok) {
+            r.passed[site] = true;
+            return .next;
+        }
         r.failed[site] = true;
         return .stop;
     }

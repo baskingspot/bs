@@ -2572,6 +2572,25 @@ user branches are coverage points and are only learned from.
   instructions), becomes a void block with a single `br`; its body's
   values and the compares only it read are dropped, and `dbg_stmt`s go
   only with that code. sort runs 3.2% fewer instructions with it.
+- **Checks that always fail** (`src/codegen/fails.zig`). A check that the
+  facts decide toward its failing side is certain to panic if it runs, and is
+  the error `always-fails` in the program's own files (owner, 2026-12-28).
+  The walk reports none on a path the facts show to be dead (`Walker.dead`).
+  A dead path it cannot see is the source of false alarms, and those come
+  from copies: a branch in a function serves some callers and not others. So
+  in an inlined call or a generic instance, only a check that no branch of
+  that copy precedes counts (`Walker.path`), and behind any branch, only one
+  that fails in every copy an unrolled loop makes. A loop walked with
+  candidates that fail drops what that walk found. An explicit `@panic` or
+  exit is no check. Code that no input reaches for reasons outside the
+  function is still an error, since the message says only what happens if it
+  runs. Without the filter, std's tests, `test/behavior` and bs gave nine
+  false alarms; with it, none. Upstream accepts these programs, and 14 of its
+  111 `test/cases/safety` programs, which panic on purpose, are errors.
+  `BS_FAILS=off` accepts them (its own cache target, `+nofails`), as the
+  tests of panics and of random programs do. The interpreter in
+  `prove_programs.zig` checks that no input passes a check reported;
+  `test/diag/always_fails.zig` holds the near misses.
 - **Turning it off.** `BS_PROVE=off` keeps every check (its own cache
   target, `+noprove`). A program whose output or panic differs between
   on and off has found a bug in a proof, with no oracle needed. (A mode
@@ -7116,7 +7135,8 @@ knows them, in a form a program can parse. The owner settled (2026-11-03):
    compile cycles are fine.
 4. No error limit.
 5. No bs-only checks other than the opt-in ziglint rules ("ziglint's
-   rules as compile errors", below), and no `-fanalyze-unreferenced`.
+   rules as compile errors", below) and safety checks that always fail
+   ("Proving checks"), and no `-fanalyze-unreferenced`.
 6. A failing build commits the manifest for the units that succeeded, so
    the build after an error isn't cold. This is not built (see "Errors and
    the cache").
@@ -7344,7 +7364,8 @@ The accepted design for recording failing builds (decision 6) is not built:
 
 ### Rejected: bs-only checks
 
-The owner decided against checks that upstream lacks (2026-11-03). A check
+The owner decided against checks that upstream lacks (2026-11-03), and
+accepted one since: safety checks that always fail ("Proving checks"). A check
 that fails a build must be nearly free of false positives, as the vet checks
 `go test` runs are. These were counted on std, upstream's compiler, libvaxis
 and `test/behavior`:
