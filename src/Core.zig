@@ -35,7 +35,7 @@ pub const Options = struct {
     /// One of `Target.of`, with its CPU.
     target: std.Target,
     /// Accepts checks that always fail (`Emit.fails_on`).
-    accept_fails: bool = false,
+    accept_fails: bool,
     output: Builtin.OutputMode,
     /// An executable's objects and archives, in link order.
     inputs: []const Input,
