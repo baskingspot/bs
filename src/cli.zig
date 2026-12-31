@@ -10,8 +10,8 @@ const build_options = @import("build_options");
 const ziglint = @import("ziglint");
 
 const ast_check = @import("ast_check.zig");
-const BuildRunner = @import("BuildRunner.zig");
-const BuildWeb = @import("BuildWeb.zig");
+const BuildRunner = @import("build_runner.zig");
+const BuildWeb = @import("build_web.zig");
 const compilation = @import("compilation.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
@@ -23,7 +23,7 @@ const new = @import("new.zig");
 const options = @import("options.zig");
 const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
-const TranslateC = @import("TranslateC.zig");
+const TranslateC = @import("translate_c.zig");
 
 /// Upstream's (src/main.zig).
 const thread_stack_size = 60 << 20;

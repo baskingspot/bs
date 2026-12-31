@@ -13,7 +13,7 @@ const testing = std.testing;
 
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Elf = @import("Elf.zig");
+const Elf = @import("elf.zig");
 
 /// The section an atom is in, and the file and ZIR instruction that declare
 /// it, which order a section's functions ("" and 0 for an object's). `zig`:

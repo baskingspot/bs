@@ -17,7 +17,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const Builtin = @import("Builtin.zig");
+const Builtin = @import("builtin.zig");
 const cache = @import("cache.zig");
 const CodeGenA64 = @import("codegen/aarch64/CodeGen.zig");
 const deadblock = @import("codegen/deadblock.zig");
@@ -43,21 +43,21 @@ const Ir = @import("Ir.zig");
 const IrPrint = @import("Ir/print.zig");
 const Atom = @import("link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Elf = @import("link/Elf.zig");
-const ElfDynamic = @import("link/ElfDynamic.zig");
+const Elf = @import("link/elf.zig");
+const ElfDynamic = @import("link/elf_dynamic.zig");
+const ElfObject = @import("link/elf_object.zig");
 const ElfInput = @import("link/ElfInput.zig");
-const ElfObject = @import("link/ElfObject.zig");
 const ElfShared = @import("link/ElfShared.zig");
 const Glibc = @import("link/Glibc.zig");
-const MachO = @import("link/MachO.zig");
+const MachO = @import("link/macho.zig");
+const MachOObject = @import("link/macho_object.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
-const MachOObject = @import("link/MachOObject.zig");
-const Sections = @import("link/Sections.zig");
+const Sections = @import("link/sections.zig");
 const VersionScript = @import("link/VersionScript.zig");
 const RtCode = @import("RtCode.zig");
 const Sema = @import("Sema.zig");
-const Type = @import("Type.zig");
+const Type = @import("type.zig");
 const Zcu = @import("Zcu.zig");
 
 const Emit = @This();
@@ -175,7 +175,7 @@ macos_sdk: ?std.SemanticVersion = null,
 /// `-fstrip`: link no debug info.
 strip: bool,
 /// Where `link` puts the bytes of an ELF object or static executable, owned
-/// by the caller, instead of writing a file (Core.zig).
+/// by the caller, instead of writing a file (core.zig).
 image: ?*[]u8 = null,
 /// `-fentry=<symbol>`, if given.
 entry_name: ?[]const u8 = null,
@@ -203,7 +203,7 @@ force_undefined: []const []const u8,
 /// archive after libc leaves them (`memset`, `memcpy`, libm's functions).
 libc_first: bool,
 /// On aarch64-macos: the names libSystem's stub exports to arm64, without
-/// the leading underscore (link/Tbd.zig). Null when no stub was read, and
+/// the leading underscore (link/tbd.zig). Null when no stub was read, and
 /// then every name counts as libSystem's.
 libsystem: ?*const std.StringHashMapUnmanaged(void) = null,
 /// `-fallow-shlib-undefined` on aarch64-macos: a name nothing in the link

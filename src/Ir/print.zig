@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 
 pub fn dump(ir: *const Ir, ip: *const InternPool, w: *Writer) Writer.Error!void {
     const func = ip.keyPayload(.func, ir.func);

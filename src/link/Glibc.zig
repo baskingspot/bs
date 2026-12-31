@@ -14,8 +14,8 @@ const Allocator = std.mem.Allocator;
 const Version = std.SemanticVersion;
 const testing = std.testing;
 
-const ElfDynamic = @import("ElfDynamic.zig");
-const ElfObject = @import("ElfObject.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
+const ElfObject = @import("elf_object.zig");
 const ElfShared = @import("ElfShared.zig");
 
 pub const Arch = @import("Atom.zig").Unwind.Arch;

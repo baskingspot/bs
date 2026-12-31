@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 const Ssa = @import("Ssa.zig");
 
 const none = std.math.maxInt(u32);

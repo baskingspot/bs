@@ -16,16 +16,16 @@ const print = std.debug.print;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
 
-const Archive = @import("Archive.zig");
+const Archive = @import("archive.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Elf = @import("Elf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
+const Elf = @import("elf.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
 const ElfInput = @import("ElfInput.zig");
-const MachO = @import("MachO.zig");
+const MachO = @import("macho.zig");
 const raw_mark = MachO.raw_mark;
-const MachOMerge = @import("MachOMerge.zig");
-const MachOObject = @import("MachOObject.zig");
+const MachOMerge = @import("macho_merge.zig");
+const MachOObject = @import("macho_object.zig");
 
 const MachOInput = @This();
 
@@ -1267,7 +1267,7 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // test/link_input/macho_*.c, compiled for aarch64-macos by build.zig's
-    // `addTestInputs`; Archive.zig's tests check the archive itself.
+    // `addTestInputs`; archive.zig's tests check the archive itself.
     const lib = @embedFile("macho_input_lib.a");
     var in: MachOInput = .init(arena);
     try in.addObject("main.o", @embedFile("macho_input_main.o"));

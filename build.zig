@@ -41,11 +41,11 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     exe_mod.addOptions("build_options", options);
-    // The autodocs viewer `-femit-docs` writes (src/Docs.zig).
+    // The autodocs viewer `-femit-docs` writes (src/docs.zig).
     const docs_wasm = docsWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     // The build runner's web UI client, which `zig build --fuzz` serves
-    // (src/BuildWeb.zig).
+    // (src/build_web.zig).
     const build_web_wasm = buildWebWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     const rt_code = rtCode(b, zig_lib_dir);
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const fast_step = b.step("test-fast", "The default suite: compile and run test/run, test/diag and test/programs in a few compilations");
     // The compiler and its driver, for tests that compile in their own process.
-    const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize });
+    const core = b.createModule(.{ .root_source_file = b.path("src/core.zig"), .target = target, .optimize = optimize });
     core.addOptions("build_options", options);
     core.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
@@ -626,7 +626,7 @@ fn addLinkTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
         }
     }
     // An object merged from Zig, C and C++ with repeated COMDAT groups
-    // (link/ElfMerge.zig): exceptions unwind through upstream's link of it.
+    // (link/elf_merge.zig): exceptions unwind through upstream's link of it.
     const merge = b.addRunArtifact(bs);
     merge.step.dependOn(first);
     merge.setEnvironmentVariable("BS_ZIG", zig);
@@ -722,7 +722,7 @@ fn addBuildTest(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
 }
 
 /// Upstream's programs that bs compiles for itself, which take a Debug bs
-/// 15 s: CI runs this, and test/build/check.sh and src/TranslateC.zig check
+/// 15 s: CI runs this, and test/build/check.sh and src/translate_c.zig check
 /// what bs does with them.
 fn addToolTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step) void {
     const runner = b.addRunArtifact(bs);
@@ -1582,7 +1582,7 @@ fn addDirectoryInputs(b: *std.Build, run: *std.Build.Step.Run, sub_path: []const
     }
 }
 
-/// Mach-O inputs for src/link/MachOInput.zig's and Archive.zig's tests,
+/// Mach-O inputs for src/link/MachOInput.zig's and archive.zig's tests,
 /// as upstream's Clang and llvm-ar write them for aarch64-macos: an object
 /// and a Darwin archive of two more, as the imports `macho_input_main.o`
 /// and `macho_input_lib.a`; and an ELF object for ElfInput.zig's.

@@ -39,10 +39,10 @@ const Index = InternPool.Index;
 const Ir = @import("Ir.zig");
 const Ref = Ir.Inst.Ref;
 const IrPrint = @import("Ir/print.zig");
-const Sections = @import("link/Sections.zig");
+const Sections = @import("link/sections.zig");
 const Linter = @import("lint/Linter.zig");
 const lint_rules = @import("lint/rules.zig");
-const Type = @import("Type.zig");
+const Type = @import("type.zig");
 const Zcu = @import("Zcu.zig");
 
 const Sema = @This();

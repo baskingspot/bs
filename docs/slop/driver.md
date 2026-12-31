@@ -4,8 +4,8 @@ One driver takes every command, on every target. Until 2026-12-23 there were two
 
 | Part | Where | What it does |
 |---|---|---|
-| Driver | `src/cli.zig`, `options.zig`, `compilation.zig`, `protocol.zig`, `BuildRunner.zig` | The command line, one compilation with its cache and link, the compiler protocol, `build` |
-| Core | `src/Core.zig` | Compiling from memory, for tests |
+| Driver | `src/cli.zig`, `options.zig`, `compilation.zig`, `protocol.zig`, `build_runner.zig` | The command line, one compilation with its cache and link, the compiler protocol, `build` |
+| Core | `src/core.zig` | Compiling from memory, for tests |
 
 Two things changed for people who used `bs` before:
 

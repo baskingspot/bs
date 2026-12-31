@@ -34,7 +34,7 @@ const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 const Ssa = @import("Ssa.zig");
 
 /// Before liveness, in a function that returns through memory: an `alloc`

@@ -38,9 +38,9 @@ const testing = std.testing;
 
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Elf = @import("Elf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
-const MachO = @import("MachO.zig");
+const Elf = @import("elf.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
+const MachO = @import("macho.zig");
 
 pub const Export = ElfDynamic.Export;
 pub const Import = ElfDynamic.Import;
@@ -534,7 +534,7 @@ test "an object and a Darwin archive of it read back with MachOInput" {
     const gpa = testing.allocator;
     const io = testing.io;
     const MachOInput = @import("MachOInput.zig");
-    const Archive = @import("Archive.zig");
+    const Archive = @import("archive.zig");
     const entry: SymbolKey = .fromName("entry");
     const helper: SymbolKey = .fromName("helper");
     const code: SymbolKey = .fromName("error.Code");

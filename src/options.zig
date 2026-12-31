@@ -6,14 +6,14 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
-const Builtin = @import("Builtin.zig");
+const Builtin = @import("builtin.zig");
 const cpu_mod = @import("cpu.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
 const Glibc = @import("link/Glibc.zig");
-const MachO = @import("link/MachO.zig");
+const MachO = @import("link/macho.zig");
 
 pub const Command = enum {
     build_exe,
@@ -54,7 +54,7 @@ pub const Options = struct {
     root_dir: ?[]const u8 = null,
     name: ?[]const u8 = null,
     emit_bin: union(enum) { default, path: []const u8, none } = .default,
-    /// `-femit-docs[=path]`: the autodocs directory (Docs.zig).
+    /// `-femit-docs[=path]`: the autodocs directory (docs.zig).
     emit_docs: union(enum) { default, path: []const u8, none } = .none,
     target: ?[]const u8 = null,
     /// `-mcpu`, resolved (`cpu.resolve`), as `builtin.cpu` reports it;

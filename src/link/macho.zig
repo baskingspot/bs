@@ -2,7 +2,7 @@
 //! (`Options.dylib`), dynamically linked against libSystem and ad-hoc code
 //! signed. Takes the whole set of Atoms,
 //! lays out sections, resolves relocations, and writes the executable in one
-//! pass into one buffer, like `Elf.zig`, whose thread pool, symbol table,
+//! pass into one buffer, like `elf.zig`, whose thread pool, symbol table,
 //! and output buffers it shares.
 //!
 //! File layout, with every segment starting on a 16 KiB page and the
@@ -81,7 +81,7 @@ const patchAdrp = a64.patchAdrp;
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Dwarf = @import("Dwarf.zig");
-const Elf = @import("Elf.zig");
+const Elf = @import("elf.zig");
 const parallel = Elf.parallel;
 const SymbolTable = Elf.SymbolTable;
 const writeStruct = Elf.writeStruct;

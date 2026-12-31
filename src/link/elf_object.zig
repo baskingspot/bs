@@ -51,8 +51,8 @@ const a64_fields = @import("aarch64.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Dwarf = @import("Dwarf.zig");
-const Elf = @import("Elf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
+const Elf = @import("elf.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
 
 /// A symbol the object defines for other objects: the atom `key`, as
 /// `name`.

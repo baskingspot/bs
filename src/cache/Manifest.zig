@@ -77,7 +77,7 @@ const Hash = cache.Hash;
 const Pack = @import("Pack.zig");
 const result_codec = @import("results.zig");
 
-pub const NumberedAtom = @import("../link/Elf.zig").NumberedAtom;
+pub const NumberedAtom = @import("../link/elf.zig").NumberedAtom;
 
 const Manifest = @This();
 

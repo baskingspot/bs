@@ -5,7 +5,7 @@
 //! binary from `<cache dir>/o/<digest>/build-web.wasm`. bs has no wasm
 //! backend, so bs's build compiles the client with upstream zig from bs's
 //! default zig lib directory and embeds it (`build_web_wasm`), as
-//! `-femit-docs` embeds the docs viewer (src/Docs.zig), and bs answers
+//! `-femit-docs` embeds the docs viewer (src/docs.zig), and bs answers
 //! that one command with it.
 
 const std = @import("std");

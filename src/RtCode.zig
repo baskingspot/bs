@@ -23,9 +23,9 @@ const cache = @import("cache.zig");
 const compilation = @import("compilation.zig");
 const exports = @import("compiler_rt_exports.zig").exports;
 const Atom = @import("link/Atom.zig");
+const ElfObject = @import("link/elf_object.zig");
 const ElfInput = @import("link/ElfInput.zig");
-const ElfObject = @import("link/ElfObject.zig");
-const ToolRecord = @import("ToolRecord.zig");
+const ToolRecord = @import("tool_record.zig");
 const Entry = ToolRecord.Entry;
 const Zcu = @import("Zcu.zig");
 

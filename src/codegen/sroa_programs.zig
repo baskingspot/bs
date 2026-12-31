@@ -10,7 +10,7 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 
 pub const prelude =
     \\const P = struct { a: u32, b: u32 };

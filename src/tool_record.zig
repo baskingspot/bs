@@ -2,7 +2,7 @@
 //! Zig files, Clang's objects): `<local cache>/bs/tc/<key>` lists every
 //! file the tool read (from its `-MD` depfile) with its stat and content
 //! hash, the files that must not exist because the tool would have read
-//! them instead (`CInclude.zig`), and the output's hash; the output is
+//! them instead (`c_include.zig`), and the output's hash; the output is
 //! `<local cache>/o/<key>/`.
 //! The key covers the tool, its arguments and the source path, not the
 //! files' contents, so the output keeps its path across header edits, and
@@ -15,8 +15,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const CInclude = @import("c_include.zig");
 const cache = @import("cache.zig");
-const CInclude = @import("CInclude.zig");
 
 /// A record: `Header`, `n` `Entry`s, their paths, then `Missing`'s fields.
 const record_magic = "ZAPTC006".*;

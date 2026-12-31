@@ -39,8 +39,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Atom = @import("link/Atom.zig");
-const Elf = @import("link/Elf.zig");
-const MachO = @import("link/MachO.zig");
+const Elf = @import("link/elf.zig");
+const MachO = @import("link/macho.zig");
 
 const n_text = 80_000;
 const n_rodata = 15_000;

@@ -22,15 +22,15 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const CInclude = @import("c_include.zig");
 const cache = @import("cache.zig");
-const CInclude = @import("CInclude.zig");
 const cpu_mod = @import("cpu.zig");
 const diag = @import("diag.zig");
 const Incremental = @import("Incremental.zig");
-const ar = @import("link/Archive.zig");
-const Musl = @import("Musl.zig");
+const ar = @import("link/archive.zig");
+const Musl = @import("musl.zig");
+const ToolRecord = @import("tool_record.zig");
 const toolchain = @import("toolchain.zig");
-const ToolRecord = @import("ToolRecord.zig");
 
 const CSource = @This();
 
@@ -185,7 +185,7 @@ pub const Options = struct {
     /// `link_libc` musl's headers, no PIC and libc++'s musl configuration.
     musl: bool = false,
     /// An executable linking musl (`options.Options.musl`): build (or find)
-    /// musl's crt1.o and libc.a (Musl.zig) and link them, as upstream
+    /// musl's crt1.o and libc.a (musl.zig) and link them, as upstream
     /// does, but crt1.o after the C objects (`objectPaths`) and libc.a
     /// after the other libraries.
     musl_libc: bool = false,
@@ -1314,7 +1314,7 @@ fn nonsharedJobs(arena: Allocator, out: *std.ArrayList(RuntimeJob), common: Comm
     };
 }
 
-/// musl's crt1.o and libc.a (Musl.zig), linked into every executable of
+/// musl's crt1.o and libc.a (musl.zig), linked into every executable of
 /// a musl target (`Options.musl_libc`).
 const musl_crt1: RuntimeLib = .{ .name = "crt1", .dir = "libc/musl", .files = &.{"crt/crt1.c"}, .object = true, .musl = true };
 const musl_libc: RuntimeLib = .{ .name = "c", .dir = "libc", .files = &.{}, .musl = true };

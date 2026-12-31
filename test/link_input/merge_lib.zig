@@ -1,5 +1,5 @@
 //! An object of Zig, C (merge.c) and a C object (tls.c), merged by
-//! `bs build-obj` (link/ElfMerge.zig); merge_main.zig links it.
+//! `bs build-obj` (link/elf_merge.zig); merge_main.zig links it.
 pub const panic = @import("std").debug.no_panic;
 
 extern fn c_add(a: c_int, b: c_int) c_int;

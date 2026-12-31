@@ -22,7 +22,7 @@ const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
 const Tag = Inst.Tag;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 const sroa = @import("sroa.zig");
 const Ssa = @import("Ssa.zig");
 

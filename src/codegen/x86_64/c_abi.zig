@@ -5,7 +5,7 @@ const std = @import("std");
 
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
-const Type = @import("../../Type.zig");
+const Type = @import("../../type.zig");
 
 /// The SysV class of one eightbyte of a value (the psABI's INTEGER, SSE,
 /// SSEUP, X87, X87UP, and NO_CLASS). One of class MEMORY puts the whole

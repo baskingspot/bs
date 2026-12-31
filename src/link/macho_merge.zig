@@ -42,9 +42,9 @@ const assert = std.debug.assert;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
 
-const Archive = @import("Archive.zig");
+const Archive = @import("archive.zig");
 const Atom = @import("Atom.zig");
-const ElfMerge = @import("ElfMerge.zig");
+const ElfMerge = @import("elf_merge.zig");
 const MachOInput = @import("MachOInput.zig");
 
 pub const Input = ElfMerge.Input;

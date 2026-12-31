@@ -18,7 +18,7 @@ const testing = std.testing;
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 
 const Ssa = @This();
 

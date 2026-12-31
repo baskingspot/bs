@@ -1,5 +1,5 @@
 //! An `Io` whose files are a program's in memory, for the compiler
-//! (src/Core.zig). Everything but reading files is `Io.Threaded`'s.
+//! (src/core.zig). Everything but reading files is `Io.Threaded`'s.
 
 const std = @import("std");
 const Io = std.Io;

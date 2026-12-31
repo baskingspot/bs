@@ -25,9 +25,9 @@ const testing = std.testing;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
-const BuildRunner = @import("BuildRunner.zig");
+const BuildRunner = @import("build_runner.zig");
+const CInclude = @import("c_include.zig");
 const cache = @import("cache.zig");
-const CInclude = @import("CInclude.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
@@ -35,8 +35,8 @@ const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const options = @import("options.zig");
 const protocol = @import("protocol.zig");
+const ToolRecord = @import("tool_record.zig");
 const toolchain = @import("toolchain.zig");
-const ToolRecord = @import("ToolRecord.zig");
 
 const Request = struct {
     source: []const u8,

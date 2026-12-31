@@ -8,28 +8,28 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const build_options = @import("build_options");
 
-const Builtin = @import("Builtin.zig");
+const Builtin = @import("builtin.zig");
 const cache = @import("cache.zig");
 const inline_ir = @import("codegen/inline.zig");
 const cpu_mod = @import("cpu.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
-const Docs = @import("Docs.zig");
+const Docs = @import("docs.zig");
 const Emit = @import("Emit.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
 const IrPrint = @import("Ir/print.zig");
-const Archive = @import("link/Archive.zig");
+const Archive = @import("link/archive.zig");
+const ElfMerge = @import("link/elf_merge.zig");
 const ElfInput = @import("link/ElfInput.zig");
-const ElfMerge = @import("link/ElfMerge.zig");
 const ElfShared = @import("link/ElfShared.zig");
 const Glibc = @import("link/Glibc.zig");
+const MachOMerge = @import("link/macho_merge.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
-const MachOMerge = @import("link/MachOMerge.zig");
-const Tbd = @import("link/Tbd.zig");
+const Tbd = @import("link/tbd.zig");
 const VersionScript = @import("link/VersionScript.zig");
 const LintConfig = @import("lint/Config.zig");
 const Linter = @import("lint/Linter.zig");
@@ -37,8 +37,8 @@ const minimum_zig = @import("minimum_zig.zig");
 const options = @import("options.zig");
 const RtCode = @import("RtCode.zig");
 const Sema = @import("Sema.zig");
+const ToolRecord = @import("tool_record.zig");
 const toolchain = @import("toolchain.zig");
-const ToolRecord = @import("ToolRecord.zig");
 const Zcu = @import("Zcu.zig");
 
 /// The target as the cache keys it, salting the store seed and so the
@@ -913,7 +913,7 @@ fn readInput(init: std.process.Init, path: []const u8) ![]u8 {
 
 /// Writes the object merging the Zig object `zig_obj` (if any), the object
 /// and archive inputs and the C objects, in that order, as upstream's `build-obj`
-/// does (link/ElfMerge.zig, link/MachOMerge.zig; on aarch64-macos a
+/// does (link/elf_merge.zig, link/macho_merge.zig; on aarch64-macos a
 /// single input is copied as it is, debug info included, as upstream
 /// copies it). Returns why it could not, or null.
 fn writeMerged(init: std.process.Init, bin_path: []const u8, zig_obj: ?[]const u8, link_inputs: []const []const u8, c_objects: []const CSource.Object, target: InternPool.Target) !?diag.Diagnostic {
@@ -1438,7 +1438,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     var lock = if (inc_opt == null) outputLock(init.io, job, bin_path) else null;
     defer if (lock) |*l| l.deinit(init.io);
     if (lazy_linked == null) if (inc_opt) |i| i.startRecord(&fe, &zcu, &emit, Io.Dir.cwd(), bin_path);
-    // A static library is its object in an archive (link/Archive.zig); an
+    // A static library is its object in an archive (link/archive.zig); an
     // object with object inputs or C sources merges them (`writeMerged`).
     // A lazy edit build writes either itself.
     const archive = opts.command == .build_lib and !opts.dynamic;

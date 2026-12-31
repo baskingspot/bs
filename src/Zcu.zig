@@ -27,7 +27,7 @@ const Linter = @import("lint/Linter.zig");
 const lint_rules = @import("lint/rules.zig");
 const Replay = @import("Replay.zig");
 const Sema = @import("Sema.zig");
-const Type = @import("Type.zig");
+const Type = @import("type.zig");
 
 const Zcu = @This();
 

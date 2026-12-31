@@ -19,7 +19,7 @@ const Inst = Ir.Inst;
 const Ref = Inst.Ref;
 const Atom = @import("../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 const Ssa = @import("Ssa.zig");
 
 pub const Error = Allocator.Error || error{CodegenFail};

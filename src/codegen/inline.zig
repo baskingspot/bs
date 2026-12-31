@@ -13,7 +13,7 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Type = @import("../Type.zig");
+const Type = @import("../type.zig");
 const Zcu = @import("../Zcu.zig");
 
 /// The most instructions with hot code (`Scan.size`) a body inlined at a

@@ -35,10 +35,10 @@ const print = std.debug.print;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 
-const Archive = @import("Archive.zig");
+const Archive = @import("archive.zig");
 const Atom = @import("Atom.zig");
+const ElfObject = @import("elf_object.zig");
 const ElfInput = @import("ElfInput.zig");
-const ElfObject = @import("ElfObject.zig");
 
 pub const Input = struct { path: []const u8, bytes: []const u8 };
 

@@ -18,17 +18,17 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const Archive = @import("Archive.zig");
+const Archive = @import("archive.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Elf = @import("Elf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
-const ElfMerge = @import("ElfMerge.zig");
-const ElfObject = @import("ElfObject.zig");
+const Elf = @import("elf.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
+const ElfMerge = @import("elf_merge.zig");
+const ElfObject = @import("elf_object.zig");
 const ElfShared = @import("ElfShared.zig");
+const MachOObject = @import("macho_object.zig");
 const MachOInput = @import("MachOInput.zig");
-const MachOObject = @import("MachOObject.zig");
-const Sections = @import("Sections.zig");
+const Sections = @import("sections.zig");
 
 const ElfInput = @This();
 

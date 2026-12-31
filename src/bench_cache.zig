@@ -26,7 +26,7 @@ const Manifest = cache.Manifest;
 const Pack = cache.Pack;
 const Store = cache.Store;
 const Atom = @import("link/Atom.zig");
-const Elf = @import("link/Elf.zig");
+const Elf = @import("link/elf.zig");
 
 const n_text = 80_000;
 const n_rodata = 15_000;

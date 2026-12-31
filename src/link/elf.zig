@@ -67,8 +67,8 @@ const a64 = @import("aarch64.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Dwarf = @import("Dwarf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
-const Sections = @import("Sections.zig");
+const ElfDynamic = @import("elf_dynamic.zig");
+const Sections = @import("sections.zig");
 
 const Elf = @This();
 

@@ -37,7 +37,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Atom = @import("Atom.zig");
-const ref = @import("Elf.zig").ref;
+const ref = @import("elf.zig").ref;
 
 const Dwarf = @This();
 

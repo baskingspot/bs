@@ -2630,8 +2630,8 @@ user branches are coverage points and are only learned from.
 
 A linker takes the set of Atoms, lays out sections, resolves relocations, and
 writes the output once. There is no incremental patching of output files: a
-relink is a memcpy-dominated pass over cached Atoms. `Elf.zig` writes
-x86_64-linux and aarch64-linux (`Options.arch`), `MachO.zig` aarch64-macos.
+relink is a memcpy-dominated pass over cached Atoms. `elf.zig` writes
+x86_64-linux and aarch64-linux (`Options.arch`), `macho.zig` aarch64-macos.
 They share the thread pool, symbol table, output buffers and DWARF passes
 (`Dwarf.zig`).
 
@@ -2887,7 +2887,7 @@ functions without `Debug` (runtime helpers) get none.
 
 `bs build-obj` and the objects of `build-lib` come from the same Atoms.
 
-- **ELF** (`ElfObject.zig`): the object is the executable image `Elf.emit` lays
+- **ELF** (`elf_object.zig`): the object is the executable image `Elf.emit` lays
   out (with no entry, and imports resolved to 0), kept at the same file offsets,
   plus a new tail: a RELA section per section with relocations, and the object's
   symbol table. So the executable link path does not change, and an object costs
@@ -2895,7 +2895,7 @@ functions without `Debug` (runtime helpers) get none.
   writes its own), and an empty .note.GNU-stack is added. .debug_str is
   SHF_MERGE|SHF_STRINGS as compilers write it (upstream's linker mis-sizes the
   output's .debug_str otherwise).
-- **Mach-O** (`MachOObject.zig`): one unnamed segment of the sections that have
+- **Mach-O** (`macho_object.zig`): one unnamed segment of the sections that have
   atoms, with a `__compact_unwind` entry per function. It has no debug info, so
   frames from such an object have symbols but no lines.
 - Symbols: a local symbol per atom; a global symbol per export (weak for weak
@@ -3068,7 +3068,7 @@ and protected ones; a shared object leaves hidden exports out of
 **Shared objects** (`build-lib -dynamic`): `Elf.emit`
 with `Options.dynamic` (`ElfDynamic.Options`: exports, imports, soname).
 The output is ET_DYN at base 0, written once like the executable.
-`src/link/ElfDynamic.zig` builds the dynamic tables, which depend only on
+`src/link/elf_dynamic.zig` builds the dynamic tables, which depend only on
 names, before layout, and Elf fills in the exports' values after it.
 - Layout. R: ELF header, program headers, .dynsym, .dynstr, .hash,
   .gnu.hash, .rela.dyn, .rodata, .eh_frame, .eh_frame_hdr. RX: .plt,
@@ -3956,7 +3956,7 @@ them, if output size ever matters.
   `__objc_nlcatlist`, `__objc_protolist`, `__objc_imageinfo`,
   `__objc_selrefs`, `__objc_classrefs`, `__objc_superrefs`,
   `__objc_protorefs`) become `Atom.Section.objc` atoms named
-  `.<section>`, and MachO.zig gives each its own output section where
+  `.<section>`, and macho.zig gives each its own output section where
   ld64 puts it: the lists and image info in __DATA_CONST, the
   references the runtime rewrites (selector uniquing, class remapping)
   in __DATA. One `Atom.Section` kind and the name, rather than a kind
@@ -4004,7 +4004,7 @@ BRANCH26 after it; UNSIGNED keeps its addend in the field.
   with a pointer, so `__DATA_CONST,__const`) holding the target (`gotSlot`, as ELF's C GOT slots;
   a bind for an import, a rebase otherwise), with addend 0: the field
   holds minus its own offset from the assembler, not an addend, and
-  ld64 and upstream compute G − P. MachO.zig applies `aarch64_prel32`
+  ld64 and upstream compute G − P. macho.zig applies `aarch64_prel32`
   and `aarch64_prel64` (S + A − P) to image addresses, which no slide
   changes.
 - AUTHENTICATED_POINTER (arm64e) is an error.
@@ -4090,7 +4090,7 @@ Two ways were compared:
 
 **Tests.** build.zig's `addTestInputs` has upstream's Clang compile
 test/link_input/macho_*.c for aarch64-macos and `zig ar
---format=darwin` archive two of them, and Archive.zig's and
+--format=darwin` archive two of them, and archive.zig's and
 MachOInput.zig's tests embed the results, so they run on Linux too. The
 test module adds those imports; bs itself does not depend on them.
 
@@ -4110,7 +4110,7 @@ atom. translate-c takes aarch64-macos too (the same query, headers and
 `link_libc`).
 
 **Objects, libraries and dylibs.**
-- `src/link/MachOObject.zig` writes MH_OBJECT for `build-obj` and
+- `src/link/macho_object.zig` writes MH_OBJECT for `build-obj` and
   static libraries from the same Atoms as an executable (its header
   comment has the sections, symbols and relocations). Objects carry no
   DWARF, so Zig frames in a library linked from them have symbols
@@ -4120,7 +4120,7 @@ atom. translate-c takes aarch64-macos too (the same query, headers and
   `build-lib` does: a `__.SYMDEF` index (every external symbol that is
   defined or COMMON, private externals too) and `#1/<n>` member names padded
   so that every member's contents start 8-aligned, which ld64 requires.
-- `build-lib -dynamic` links an MH_DYLIB through MachO.zig
+- `build-lib -dynamic` links an MH_DYLIB through macho.zig
   (`Options.dylib`): the executable's layout without __PAGEZERO, LC_MAIN
   and LC_LOAD_DYLINKER, an LC_ID_DYLIB from `-install_name` (else the
   output path, as upstream's) and `--version`, and an exports trie of
@@ -5975,7 +5975,7 @@ What it settled, for whoever takes it up:
   bs emits asynchronous tables for each, which serve every request.
   `-lc` links glibc and `bs translate-c` translates headers (see "C
   interop").
-- **`bs build`** (`src/BuildRunner.zig`) does what upstream's `zig build`
+- **`bs build`** (`src/build_runner.zig`) does what upstream's `zig build`
   does, with bs as the compiler. It compiles upstream's build runner,
   `<zig lib>/compiler/Maker.zig`, into `<global cache>/bs/o/<hash>/maker`,
   the hash taken from bs's identity (`Incremental.compilationKey`'s store
@@ -6086,10 +6086,10 @@ What it settled, for whoever takes it up:
   renderer (`--error-format`).
 - **Libraries and docs.** `build-lib` (static, upstream's default) writes
   a GNU ar archive of the library's object with a `/SYM64/` index of its
-  defined globals, as upstream does (`src/link/Archive.zig`); `-dynamic`
+  defined globals, as upstream does (`src/link/archive.zig`); `-dynamic`
   writes a shared object (see "Position-independent code and shared
   libraries"). `-femit-docs` writes upstream's autodocs directory
-  (`src/Docs.zig`; `<name>-docs` next to the output under `--listen=-`,
+  (`src/docs.zig`; `<name>-docs` next to the output under `--listen=-`,
   `docs/` otherwise): `index.html` and `main.js` from the zig lib
   directory, `sources.tar` with the .zig files of the module graph (byte
   for byte upstream's), and the viewer `main.wasm`. The viewer is
@@ -6284,7 +6284,7 @@ zero".
   (ReleaseFast, stripped: 0.4 MB) and embeds it; bs answers that one
   command (`build-exe -target wasm32-freestanding --name build-web`
   with root `build-web/main.zig`, over `--listen=-`) by writing it to
-  `<cache dir>/o/<digest>/build-web.wasm` (src/BuildWeb.zig). With
+  `<cache dir>/o/<digest>/build-web.wasm` (src/build_web.zig). With
   another `--zig-lib-dir` the client stays the embedded one.
 - **The fuzzer's hot loop.** Each run, the fuzzer reads the counters 64
   at a time (`PcBitsetIterator.next`:
@@ -6454,7 +6454,7 @@ upstream.
 
 ### Translating headers
 
-- **`bs translate-c`** (`src/TranslateC.zig`): the CLI prints the
+- **`bs translate-c`** (`src/translate_c.zig`): the CLI prints the
   translation, as upstream; `--listen=-` answers each update with
   `file_system_inputs` (the source and every header) and `emit_digest`,
   or with translate-c's ErrorBundle, passed through as it came. `-O` is
@@ -6472,7 +6472,7 @@ upstream.
   `aro`, on Aro and so without LLVM. bs compiles it into `<global
   cache>/bs/o/<hash>/` as ReleaseFast, as upstream does
   (`BuildRunner.compileTool`), so every project shares it.
-- **Records** (`ToolRecord.zig`, `<local cache>/bs/tc/<key>`): each
+- **Records** (`tool_record.zig`, `<local cache>/bs/tc/<key>`): each
   translation's record holds the output's content hash and every file Aro read
   (the source and each header from its `-MD` depfile) with its stat (inode,
   size, ctime, under the frontend index's racy-ctime rule) and content hash,
@@ -6564,7 +6564,7 @@ clang`, then one link by bs. `CSource.zig` runs the compiles.
   compiler_rt are pulled for them as for `.o` inputs. C sources root ubsan_rt
   and ssp (`Frontend.Options.c_runtimes`) as object inputs do, since Debug C
   calls `__ubsan_handle_*`.
-- **Records** are translate-c's (`ToolRecord.zig`): the key
+- **Records** are translate-c's (`tool_record.zig`): the key
   covers upstream zig's path and stat, Clang's arguments without the
   depfile and output paths, the source's absolute path, the working
   directory and the zig lib directory, and not bs's identity, so a new
@@ -6627,7 +6627,7 @@ equal upstream's for the same CPU.
 ### Libraries, objects and programs of C
 
 - **Relocatable links** (`build-obj` with object inputs or C sources;
-  `link/ElfMerge.zig`), as upstream's `flushObject`:
+  `link/elf_merge.zig`), as upstream's `flushObject`:
   the Zig object (written by `ElfObject`), then the object
   inputs, then the C objects, merged as `ld -r` merges them. An archive
   input stands for its members that define a name the inputs need, pulled
@@ -6650,7 +6650,7 @@ equal upstream's for the same CPU.
   C++ COMDATs and exceptions, and bs's) and keeps C and Zig lines in
   traces. The cache relinks the Zig object and merges again
   (`Incremental.linkFrom`; `src/compile_tests/edits.zig`).
-- **Mach-O relocatable links** (`link/MachOMerge.zig`), as upstream's
+- **Mach-O relocatable links** (`link/macho_merge.zig`), as upstream's
   `MachO/relocatable.zig`: a single input (one C source, no Zig code) is
   copied as it is, debug info included, as upstream copies it, since
   merging drops `__DWARF`. Several are merged as ElfMerge merges them:
@@ -6769,7 +6769,7 @@ equal upstream's for the same CPU.
   is 33 KB instead of 1.29 MB. Its names bind to libSystem before compiler_rt
   as glibc's
   do (`Emit.libsystem`: the names lib/libc/darwin/libSystem.tbd, upstream's
-  stub, exports to arm64, read by link/Tbd.zig; matched as spelled, so
+  stub, exports to arm64, read by link/tbd.zig; matched as spelled, so
   `reallocarray$DARWIN_EXTSN` and not `reallocarray`), so a dylib
   imports `_sin` and `_cos` as upstream's does. The root then
   sets `panic = std.debug.no_panic`: upstream's crt1.o and compiler_rt
@@ -6875,7 +6875,7 @@ equal upstream's for the same CPU.
 `x86_64-linux` and `aarch64-linux`, whose default ABI is musl) links
 musl statically, as upstream does.
 
-- **libc.a and crt1.o** (`src/Musl.zig`, copied from upstream's
+- **libc.a and crt1.o** (`src/musl.zig`, copied from upstream's
   `src/libs/musl.zig` with its notice): the source list (generated
   into src/upstream_lists.zig; 1053 files on
   x86_64, where an architecture's directory replaces the generic source
@@ -6975,7 +6975,7 @@ bs's own backend took 0.25 s and 0.03 s for them.
 
 ## `builtin` and conformance
 
-- bs generates the `builtin` module itself (`src/Builtin.zig`).
+- bs generates the `builtin` module itself (`src/builtin.zig`).
   `zig_backend` is the backend that compiles (**Backend flags**):
   `.stage2_x86_64` on x86_64-linux, `.stage2_llvm` on aarch64-macos
   and aarch64-linux, `.stage2_aarch64` there with
