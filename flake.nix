@@ -28,6 +28,7 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = with inputs.baskingspot.flakeModules; [
         base
+        shed
         shell
       ];
 
@@ -58,6 +59,7 @@
           devShells.default = pkgs.mkShell {
             inputsFrom = [
               config.devShells.base
+              config.devShells.shed
               config.devShells.shell
             ];
             packages = [
