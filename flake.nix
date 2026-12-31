@@ -78,6 +78,8 @@
             ];
             env = {
               ZIG_DEBUG_CMD = "1";
+              # bs needs the upstream compiler, not the shell's cache wrapper.
+              BS_ZIG = "${toolchain.zig}/bin/zig";
               ZIG_SRC = toolchain.zigSrc;
             };
             shellHook = ''
